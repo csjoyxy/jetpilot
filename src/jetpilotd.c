@@ -242,7 +242,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.8.7"
+#define JP_VERSION   "0.8.8"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -354,6 +354,10 @@ enum { DIAG_OFF = 0, DIAG_BASIC = 1, DIAG_DETAILED = 2, DIAG_FULL = 3 };
 #define DIAG_DEDUP_SLOTS  64
 #define DIAG_DEDUP_KEY_SZ 160
 #define DIAG_SKIP_LATCH_N 16
+/* v0.8.8 BL-015: JETSAM_STATE 常规取证行的独立日预算。取证结论已拿到，
+ * 该行不再挤占 PULSE 的 PLS_SKIP/PLS_FINAL 共享 300/日额度；
+ * 40 行/日 × 最长 ~512B < 20KB，自身即有字节上界，不共用 180KB 软闸。 */
+#define DIAG_JETSAM_DAY_CAP 40
 
 /* 固定原因码枚举（不含任何用户数据；diag.txt 原文绝不入日志） */
 #define DSK_INVALID_ARG       "invalid_arg"
@@ -398,6 +402,7 @@ static pthread_mutex_t s_diag_mutex     = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int     g_diag_level     = DIAG_OFF;   /* 全局单值 0..3 */
 static int             g_diag_events    = 0;          /* 当日事件计数 (s_diag_mutex) */
 static unsigned long   g_diag_bytes     = 0;          /* 当日字节计数 (s_diag_mutex) */
+static int             g_diag_jetsam_events = 0;      /* v0.8.8 BL-015: JETSAM_STATE 独立日计数 (s_diag_mutex) */
 /* v0.8.6 C2: 单一 dropped 拆两路——闩锁/去重抑制 vs 预算丢弃；
  * diag_dropped_now() 仍返回两者之和，兼容所有现有日志字段。 */
 static _Atomic int     g_diag_latch_suppressed = 0;  /* 闩锁/去重抑制 */
@@ -473,6 +478,7 @@ static void diag_reset_day(void) {
     pthread_mutex_lock(&s_diag_mutex);
     g_diag_events = 0;
     g_diag_bytes = 0;
+    g_diag_jetsam_events = 0;   /* v0.8.8 BL-015: 独立预算同步跨日清零 */
     atomic_store_explicit(&g_diag_latch_suppressed, 0, memory_order_relaxed);
     atomic_store_explicit(&g_diag_budget_dropped, 0, memory_order_relaxed);
     g_diag_stats_hour = -1;
@@ -544,6 +550,84 @@ static void diag_log_emit(int minlv, const char *fmt, ...) {
     } \
 } while (0)
 
+/* v0.8.8 BL-015: JETSAM_STATE 专用输出通道——等级闸与 off 语义不变，
+ * 但事件数只扣 g_diag_jetsam_events / DIAG_JETSAM_DAY_CAP，不碰
+ * g_diag_events / g_diag_bytes（即不再挤占 PULSE PLS_SKIP/PLS_FINAL 的
+ * 共享 300/日与 180KB）。超限与共享通道一样只累加 g_diag_budget_dropped，
+ * 保持 diag_dropped == latch + budget 的既有语义。 */
+static void diag_log_emit_jetsam(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void diag_log_emit_jetsam(const char *fmt, ...) {
+    if (diag_level_now() < DIAG_DETAILED) return;
+    char scratch[DIAG_LINE_BUDGET];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(scratch, sizeof(scratch), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+
+    int allowed = 0;
+    pthread_mutex_lock(&s_diag_mutex);
+    if (diag_level_now() >= DIAG_DETAILED) {
+        if (g_diag_jetsam_events >= DIAG_JETSAM_DAY_CAP) {
+            atomic_fetch_add_explicit(&g_diag_budget_dropped, 1, memory_order_relaxed);
+        } else {
+            g_diag_jetsam_events++;
+            allowed = 1;
+        }
+    }
+    pthread_mutex_unlock(&s_diag_mutex);
+    if (allowed) jp_log_write("%s", scratch);
+}
+
+#define DIAGLOG_JETSAM(...) do { \
+    if (diag_level_now() >= DIAG_DETAILED) { \
+        diag_log_emit_jetsam(__VA_ARGS__); \
+    } \
+} while (0)
+
+/* v0.8.8 BL-016/BL-017: 普通 JPLOG 的「同一 (bid,tag) 每天一行」纯观测限流。
+ * 与 DIAG 等级/预算/闩锁完全解耦，也不参与任何判定；跨日自动放行，
+ * 环形表满则回收最旧槽。返回 1 表示本次应输出。仅主线程/低频路径调用，
+ * 借 s_diag_mutex 做叶锁保护（调用点均不持有该锁）。 */
+#define OBS_ONCE_PER_DAY_SLOTS 32
+typedef struct {
+    char bid[128];
+    char tag[24];             /* 容纳完整 "over_restart_thr"(16) + NUL */
+    int  day;                 /* 本地日 YYYYMMDD */
+} obs_once_slot_t;
+static obs_once_slot_t g_obs_once_slots[OBS_ONCE_PER_DAY_SLOTS];
+static unsigned g_obs_once_head = 0;
+
+static int obs_log_once_per_day(const char *bid, const char *tag) {
+    if (!bid || !bid[0]) return 0;
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    int day = (tm_now.tm_year + 1900) * 10000 +
+              (tm_now.tm_mon + 1) * 100 + tm_now.tm_mday;
+    int emit = 0;
+    pthread_mutex_lock(&s_diag_mutex);
+    for (int i = 0; i < OBS_ONCE_PER_DAY_SLOTS; i++) {
+        obs_once_slot_t *s = &g_obs_once_slots[i];
+        if (s->bid[0] && strcmp(s->bid, bid) == 0 &&
+            strcmp(s->tag, tag ? tag : "") == 0) {
+            if (s->day != day) { s->day = day; emit = 1; }
+            pthread_mutex_unlock(&s_diag_mutex);
+            return emit;
+        }
+    }
+    unsigned slot = g_obs_once_head++ % OBS_ONCE_PER_DAY_SLOTS;
+    obs_once_slot_t *s = &g_obs_once_slots[slot];
+    strncpy(s->bid, bid, sizeof(s->bid) - 1);
+    s->bid[sizeof(s->bid) - 1] = '\0';
+    strncpy(s->tag, tag ? tag : "", sizeof(s->tag) - 1);
+    s->tag[sizeof(s->tag) - 1] = '\0';
+    s->day = day;
+    emit = 1;
+    pthread_mutex_unlock(&s_diag_mutex);
+    return emit;
+}
+
 static void diag_jetsam_state_note(pid_t pid, const char *bid, int32_t band,
                                    uint32_t state, unsigned long round_epoch) {
     if (diag_level_now() < DIAG_DETAILED) return;   /* off/basic 零开销 */
@@ -598,7 +682,7 @@ static void diag_jetsam_state_note(pid_t pid, const char *bid, int32_t band,
     char key[96], s_state[24];
     snprintf(key, sizeof(key), "%d|%d|%u", (int)pid, (int)band, (unsigned)state);
     snprintf(s_state, sizeof(s_state), "0x%x", (unsigned)state);
-    DIAGLOG(DIAG_DETAILED,
+    DIAGLOG_JETSAM(
             "DIAG event=JETSAM_STATE bid=%s pid=%d band=%d state=%s state_raw=0x%x dedup_key=%s diag_dropped=%d diag_latch=%d diag_budget=%d",
             (bid && bid[0]) ? bid : "-", (int)pid, (int)band, s_state, (unsigned)state, key,
             latch + budget, latch, budget);
@@ -1102,21 +1186,32 @@ static int jp_is_candidate(int32_t band) {
  * 仅当自然档位 == BAND_FREEZER(75)、持有实时读取的 state（state_known!=0）、
  * 同时置位 Suspended(0x1)|Frozen(0x2) 且无 Assertion(0x40)|Active(0x80) 时放行；
  * 缺状态或带活跃断言一律返回 0（fail-closed）。 */
-static int jp_is_frozen_idle(int32_t natural_band, uint32_t state, int state_known) {
+static int jp_is_frozen_idle(int32_t natural_band, uint32_t state, int state_known,
+                             const char *bid, pid_t pid) {
     if (!state_known || natural_band != BAND_FREEZER) return 0;
     const uint32_t req_mask = JP_MEMSTAT_SUSPENDED | JP_MEMSTAT_FROZEN;
     const uint32_t forbid_mask = JP_MEMSTAT_ASSERTION | JP_MEMSTAT_ACTIVE;
-    return ((state & req_mask) == req_mask) && ((state & forbid_mask) == 0);
+    int ok = ((state & req_mask) == req_mask) && ((state & forbid_mask) == 0);
+    /* v0.8.8 BL-017 / HO-AUD #3: 观察行落在共用判定（非 bgkill 分支），
+     * Swiftgram 等无 kill 规则样本也可判读边界。只在 band==75 且带
+     * Assertion(0x40)|Active(0x80) 且 fail-closed 时输出，每 bid 每天一行。
+     * 纯观测：不改 ok、不放行 kill、不动任何门槛。 */
+    if (!ok && (state & forbid_mask) != 0 &&
+        obs_log_once_per_day(bid, "frozen_assert")) {
+        JPLOG(JP_INFO, "FROZEN_OBS skip=assertion bid=%s pid=%d band=%d state=0x%x",
+              (bid && bid[0]) ? bid : "-", (int)pid, (int)natural_band, (unsigned)state);
+    }
+    return ok;
 }
 
-static int jp_kill_allowed_with_state(int32_t natural_band, uint32_t state, int state_known) {
+static int jp_kill_allowed_with_state(int32_t natural_band, uint32_t state, int state_known,
+                                      const char *bid, pid_t pid) {
     if (natural_band <= BAND_BACKGROUND) return 1;
-    return jp_is_frozen_idle(natural_band, state, state_known);
+    return jp_is_frozen_idle(natural_band, state, state_known, bid, pid);
 }
 
-static inline int jp_kill_allowed(int32_t natural_band) {
-    return jp_kill_allowed_with_state(natural_band, 0, 0);
-}
+/* v0.8.8 O-1: 删除死代码 jp_kill_allowed()（三个调用点早已全部改用
+ * _with_state 版本）；留着会给后来者一个静默绕过 fail-closed 的入口。 */
 
 /* 归属判定可信条件：有明确来源（E1 身份缓存或旧实例 CLAIM）
  * 且本次 band 观察在 TTL 内（或深睡醒后经内核启动时间核验为同一进程实例）。
@@ -1134,7 +1229,7 @@ static int32_t jp_natural_band(pid_t pid, int32_t cur_now) {
     /* v0.8.6 A1（安全侧 S2/S3）：保护档长期稳定 >240s 时 applied_observe_band
      * 只续 band_seen_mono、不续 orig_seen_mono，旧链会掉到 read-current-band
      * 读回我方保护档。归属可信 + cur==band + orig 已知时直接取 orig，绕过 TTL；
-     * fresh sys_band 仍优先，jp_kill_allowed 门槛与 applied 生命周期均不改。 */
+     * fresh sys_band 仍优先，jp_kill_allowed_with_state 门槛与 applied 生命周期均不改。 */
     if (a && cur_now == a->band && a->orig_known &&
         jp_attribution_trusted(a, now))
         return a->orig;
@@ -2065,6 +2160,7 @@ typedef struct {
     char   last_kill_hhmm[8];
     time_t last_skip_mono;
     char   last_skip_reason[16];
+    int    daymax_logged;  /* v0.8.8 BL-017: 本日已输出过 BGK skip=daymax 行 */
 } bgkill_rule_state_t;
 
 static bgkill_rule_t g_bgkill_rules[BGKILL_MAX_RULES];
@@ -2629,10 +2725,12 @@ static void diag_stats_emit(void) {
     }
     int events = g_diag_events;
     unsigned long bytes = g_diag_bytes;
+    int jetsam_events = g_diag_jetsam_events;   /* v0.8.8 BL-015: 独立预算占用，便于验收 */
     int dropped = diag_dropped_now();
     pthread_mutex_unlock(&s_diag_mutex);
-    jp_log_write("DIAG event=DIAG_STATS level=%s events=%d bytes=%lu dropped=%d diag_latch=%d diag_budget=%d day=%s hh=%s",
-                 diag_level_to_str(lv), events, bytes, dropped, diag_latch_now(), diag_budget_now(), day, hh);
+    jp_log_write("DIAG event=DIAG_STATS level=%s events=%d bytes=%lu jetsam_events=%d/%d dropped=%d diag_latch=%d diag_budget=%d day=%s hh=%s",
+                 diag_level_to_str(lv), events, bytes, jetsam_events, DIAG_JETSAM_DAY_CAP,
+                 dropped, diag_latch_now(), diag_budget_now(), day, hh);
 }
 
 /* DIAG2: 感知 diag.txt 变更并解析等级。
@@ -3707,14 +3805,21 @@ static int pulse_check_candidate(const pulse_rule_t *rule, pulse_app_state_t *st
         return 0;
     }
 
-    /* 条件 6: 有重启规则时，fp 不能超过重启阈值 (超过则交由 0.7.7 重启规则处理) */
+    /* 条件 6 (v0.8.8 BL-016): 超过重启阈值不再跳过 pulse —— 重启规则仍独立兜底。
+     * 修法二选一已定：采用「逐点普通 JPLOG(bid/pid/band/fp/thr)」，
+     * 不把 DSK_OVER_RESTART_THR 加进 diag_is_final_reason()：本路径已不再
+     * 调 diag_skip_note，终态集方案不会产生任何可见行。两个调用点
+     * (pulse_check_candidate / pulse_revalidate_conditions) 必须同改。
+     * 25s 死线 / 熔断 / daymax / kill 门槛一概不放宽。 */
     for (int r = 0; r < g_nrestart_rules; r++) {
         if (strcmp(g_restart_rules[r].bid, rule->bid) == 0) {
-            if (fp_mb > (uint64_t)g_restart_rules[r].thr_mb) {
-                diag_skip_note(dbid, dseq, DSK_OVER_RESTART_THR, drnd, delp, (int)cur);
-                return 0; /* 超过重启阈值，跳过 pulse */
+            if (fp_mb > (uint64_t)g_restart_rules[r].thr_mb &&
+                obs_log_once_per_day(rule->bid, "over_restart_thr")) {
+                JPLOG(JP_INFO, "PULSE " DSK_OVER_RESTART_THR " bid=%s pid=%d band=%d fp=%llu thr=%d (proceed)",
+                      rule->bid, (int)pid, (int)cur, (unsigned long long)fp_mb,
+                      (int)g_restart_rules[r].thr_mb);
             }
-            break;
+            break; /* 超过阈值不再 return 0：继续走下面的死线/频控判定 */
         }
     }
 
@@ -3855,16 +3960,24 @@ static int pulse_revalidate_conditions(pid_t pid, const char *bid, uint64_t *out
      * break 又落到循环外 unlock，双重 unlock 属 POSIX 未定义行为） */
     pthread_rwlock_rdlock(&s_rule_lock);
     int over_thr = 0;
+    int over_thr_mb = -1;
     for (int r = 0; r < g_nrestart_rules; r++) {
         if (strcmp(g_restart_rules[r].bid, bid) == 0) {
             over_thr = (cur_fp > (uint64_t)g_restart_rules[r].thr_mb);
+            if (over_thr) over_thr_mb = (int)g_restart_rules[r].thr_mb;
             break;
         }
     }
     pthread_rwlock_unlock(&s_rule_lock);
-    if (over_thr) {
-        diag_skip_note(dbid, dseq, DSK_OVER_RESTART_THR, drnd, delp, -1);
-        return 0;
+    /* v0.8.8 BL-016: 与 pulse_check_candidate 同改——超阈值不再 return 0，
+     * 重启规则仍独立兜底；可见性同一路径走逐点普通 JPLOG（每 bid 每天一行）。
+     * 判定顺序（25s 死线在前、熔断/daymax 在前）一概不变。 */
+    if (over_thr && obs_log_once_per_day(bid, "over_restart_thr")) {
+        int32_t log_band = -1;
+        uint32_t log_state = 0;
+        if (jp_read_current_entry(pid, &log_band, &log_state) != 0) log_band = -1;
+        JPLOG(JP_INFO, "PULSE " DSK_OVER_RESTART_THR " bid=%s pid=%d band=%d fp=%llu thr=%d (proceed)",
+              bid, (int)pid, (int)log_band, (unsigned long long)cur_fp, over_thr_mb);
     }
 
     if (out_fp) *out_fp = cur_fp;
@@ -6838,7 +6951,8 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
         /* 判定 2: 系统自然档位（<= BAND_BACKGROUND 或 BAND_FREEZER 挂起冷冻态允许杀） */
         int32_t sys_band = jp_natural_band(main_pid, main_cur);
 
-        if (!skip_reason && !jp_kill_allowed_with_state(sys_band, main_state, main_state_known)) {
+        if (!skip_reason && !jp_kill_allowed_with_state(sys_band, main_state, main_state_known,
+                                                        rule->bid, main_pid)) {
             skip_reason = "band";
             r_state->sample_count = 0;
         }
@@ -6919,7 +7033,7 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
                 continue;
             }
             int32_t rechk_nat = jp_natural_band(main_pid, rechk_band);
-            if (!jp_kill_allowed_with_state(rechk_nat, rechk_state, 1)) {
+            if (!jp_kill_allowed_with_state(rechk_nat, rechk_state, 1, rule->bid, main_pid)) {
                 r_state->sample_count = 0;
                 restart_log_skip(rule, r_state, "band", rechk_nat, now_mono);
                 continue;
@@ -7016,6 +7130,7 @@ static void bgkill_check_date_reset(bgkill_rule_state_t *st, const struct tm *tm
         st->today_y = y;
         st->today_m = m;
         st->today_d = d;
+        st->daymax_logged = 0;   /* v0.8.8 BL-017: 新的一天允许再出一行 daymax */
         strncpy(st->last_kill_hhmm, "-", sizeof(st->last_kill_hhmm) - 1);
     }
 }
@@ -7380,7 +7495,14 @@ static void bgkill_log_skip(const bgkill_rule_t *rule, bgkill_rule_state_t *st,
                             const char *reason, time_t now_mono,
                             int32_t sys_band, int32_t cur_band) {
     int should_log = 0;
-    if (st->last_skip_mono == 0 || now_mono - st->last_skip_mono >= 60) {
+    /* v0.8.8 BL-017: daymax 由「每轮/60s 一行」收敛为「每 bid 每天一行」。
+     * 只用独立 daymax_logged 标记，不碰 today_count / last_kill_hhmm，
+     * status.txt 的 today/last 语义完全不变。 */
+    if (reason && strcmp(reason, "daymax") == 0) {
+        if (st->daymax_logged) return;
+        st->daymax_logged = 1;
+        should_log = 1;
+    } else if (st->last_skip_mono == 0 || now_mono - st->last_skip_mono >= 60) {
         should_log = 1;
     } else if (strcmp(st->last_skip_reason, reason) != 0) {
         should_log = 1;
@@ -7507,7 +7629,7 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
             }
         }
 
-        /* 如果在前台快筛区，不触发也不打日志（真门槛在条件 6 的 jp_kill_allowed） */
+        /* 如果在前台快筛区，不触发也不打日志（真门槛在条件 6 的 jp_kill_allowed_with_state） */
         if (main_cur >= BAND_PROTECT_DEFAULT || !st->in_bg) {
             continue;
         }
@@ -7570,7 +7692,8 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         int32_t sys_band = cur_band;
         if (g_bgkill_bandgate) {
             sys_band = jp_natural_band(main_pid, cur_band);
-            if (!jp_kill_allowed_with_state(sys_band, cur_state, cur_state_known)) {
+            if (!jp_kill_allowed_with_state(sys_band, cur_state, cur_state_known,
+                                            rule->bid, main_pid)) {
                 st->in_bg = 0;
                 st->bg_start_mono = 0;
                 st->bg_rounds = 0;

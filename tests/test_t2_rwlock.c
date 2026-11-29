@@ -23,22 +23,26 @@ static restart_rule_t g_restart_rules[RESTART_MAX_RULES];
 static int g_nrestart_rules = 0;
 static pthread_rwlock_t s_rule_lock = PTHREAD_RWLOCK_INITIALIZER;
 
-/* === 提取自 src/jetpilotd.c pulse_revalidate_conditions（修复后） === */
+/* === 提取自 src/jetpilotd.c pulse_revalidate_conditions（修复后，v0.8.8 BL-016 同步） === */
 static int check_restart_thr(const char *bid, uint64_t cur_fp) {
 /* H2: 重启规则数组读锁——锁内只读值、锁外判断，保证单次 unlock。
      * （复审修复：原写法在「匹配且 fp ≤ thr_mb」路径下循环内 unlock 后
      * break 又落到循环外 unlock，双重 unlock 属 POSIX 未定义行为） */
     pthread_rwlock_rdlock(&s_rule_lock);
     int over_thr = 0;
+    int over_thr_mb = -1;
     for (int r = 0; r < g_nrestart_rules; r++) {
         if (strcmp(g_restart_rules[r].bid, bid) == 0) {
             over_thr = (cur_fp > (uint64_t)g_restart_rules[r].thr_mb);
+            if (over_thr) over_thr_mb = (int)g_restart_rules[r].thr_mb;
             break;
         }
     }
     pthread_rwlock_unlock(&s_rule_lock);
-    if (over_thr) return 1;  /* over_thr -> 被阈值拦截，包装为 0/1：1=拦截 0=放行 */
-    return 0;
+    /* v0.8.8 BL-016: 返回值只表示「是否超阈值」的观测，不再代表拦截；
+     * 生产代码此处改为逐点 JPLOG 后继续后续判定，本 harness 只验锁平衡。 */
+    (void)over_thr_mb;
+    return over_thr;
 }
 
 /* === 旧（双解锁 bug）变体，仅用于负向验证，不被调用 === */
@@ -87,7 +91,7 @@ int main(void) {
 
     /* 三路径单次语义检查 */
     assert(check_restart_thr("com.a.one", 50)    == 0); /* 匹配且 fp<=thr：放行 */
-    assert(check_restart_thr("com.a.one", 99999) == 1); /* 匹配且 fp>thr：拦截 */
+    assert(check_restart_thr("com.a.one", 99999) == 1); /* 匹配且 fp>thr：超阈值（v0.8.8 仅观测，不再拦截） */
     assert(check_restart_thr("com.c.none", 50)   == 0); /* 无匹配：放行 */
     printf("[1] three paths semantics OK\n");
 

@@ -19,6 +19,8 @@ theos 真实 SDK，见 `.github/workflows/build-jetpilot.yml`），也不进入 
 | `test_e1e4.c` | 批次2 E1/E4（+P2/P3 修复） | A applied 语义回归（set/set_ex/find/prune/remove/creates 计数）；B/B2 快轮漂移矩阵（RAISE/DEMOTE/系统抬档 SKIP/无身份只确认存活）与 sys_band 动作前记录；C/C2 cmd3 立即与**部分进度**异常降级（seen 残留清零、不 prune、下一轮死条目剪除）；D listscan（只遍历已知 pid、get_list 失败→SLEEP）；E 启动探测与 JP_E4_PROBE_FAIL / JP_FAST_SCAN 注入；F SLEEP/LEGACY 纯休眠分发；G P2 恢复路径（慢轮成功回升 LISTSCAN、env 强制除外） |
 | `test_v083.c` | v0.8.3 审计返工（自包含逻辑模型） | Ltarget 窗口守卫（含返工前 95%L 首秒 ABORT 负向对照）、self_written 魔数与非法值拒绝、delay_s=0 判定、按 bid 恢复熔断 streak、门控快轮开合。非源码逐字提取，真机行为仍需真机验收 |
 | `test_v086_batch1.c` | v0.8.6-batch1（自包含逻辑模型 + 负向对照） | A1 回退链（TTL 过期 + trusted + cur==band 各真假组合）、A2 只取证行格式与零判定字段、A3 慢轮收尾重算后休眠钳 <=5s、A4 off 规则无 BG_EST/rule_off、B0 delay 起点与 too_late 不互相污染、`bg_lag_max=0` 渲染非 NA、C2 两路计数和值兼容、C3 epoch 缓存复用/失效；每项均有"修复前"负向对照。不替代真机日志验收 |
+| `test_v087_appmon.c` | v0.8.7 APPMON（自包含逻辑模型） | 零轮询事件订阅名单过滤、空数组订阅语义、fallback 路径、慢轮与 APPMON 事件协同 |
+| `test_v088_batch1.c` | v0.8.8 第一批（自包含可观测性模型 + 负向对照） | BL-016 两处 over_thr 放行 + 25s 死线不放宽 + 原因每 bid 每天可见；BL-015 JETSAM 独立 40/日预算不挤占 PULSE 300/日；BL-017 daymax 每 bid 每天一行且 status today 不变；`FROZEN_OBS` 只在 75/0x40\|0x80 fail-closed 时输出且不放行 kill |
 
 ## 二、负向 / 文档性用例
 
@@ -62,6 +64,12 @@ gcc -O2 -std=gnu11 -Wall -Wextra -Wno-unused-variable -Wno-unused-function \
 # --- v0.8.6-batch1 逻辑模型 + 负向对照 ---
 gcc -O2 -std=gnu11 -Wall -Wextra test_v086_batch1.c -o /tmp/jp_test_bin/v086
 /tmp/jp_test_bin/v086          # ALL v0.8.6-batch1 MODEL TESTS OK
+
+# --- v0.8.7 APPMON / v0.8.8 第一批可观测性模型 ---
+gcc -O2 -std=gnu11 -Wall -Wextra test_v087_appmon.c -o /tmp/jp_test_bin/v087
+/tmp/jp_test_bin/v087          # ALL v0.8.7 APPMON TESTS OK
+gcc -O2 -std=gnu11 -Wall -Wextra test_v088_batch1.c -o /tmp/jp_test_bin/v088
+/tmp/jp_test_bin/v088          # ALL v0.8.8 BATCH1 MODEL TESTS OK
 
 # --- 批次2 P2 文档性用例 ---
 gcc -O2 -std=gnu11 -Wall -Wextra jp_stale_seen.c -o /tmp/jp_test_bin/stale
