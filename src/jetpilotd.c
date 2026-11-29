@@ -404,9 +404,12 @@ static int             g_diag_events    = 0;          /* 当日事件计数 (s_d
 static unsigned long   g_diag_bytes     = 0;          /* 当日字节计数 (s_diag_mutex) */
 static int             g_diag_jetsam_events = 0;      /* v0.8.8 BL-015: JETSAM_STATE 独立日计数 (s_diag_mutex) */
 /* v0.8.6 C2: 单一 dropped 拆两路——闩锁/去重抑制 vs 预算丢弃；
- * diag_dropped_now() 仍返回两者之和，兼容所有现有日志字段。 */
+ * diag_dropped_now() 仍返回两者之和，兼容所有现有日志字段。
+ * v0.8.8 R1 P2-1: JETSAM_STATE 独立通道的超限另计 g_diag_jetsam_dropped，
+ * 不再挤进 g_diag_budget_dropped，使 diag_budget 只反映 PLS 共享路径。 */
 static _Atomic int     g_diag_latch_suppressed = 0;  /* 闩锁/去重抑制 */
-static _Atomic int     g_diag_budget_dropped   = 0;  /* 事件数/字节预算丢弃 */
+static _Atomic int     g_diag_budget_dropped   = 0;  /* 共享 PLS 事件数/字节预算丢弃 */
+static _Atomic int     g_diag_jetsam_dropped   = 0;  /* JETSAM_STATE 独立通道超限丢弃 */
 static int             g_diag_stats_hour = -1;        /* 上次小时汇总的小时 (s_diag_mutex) */
 static char            g_diag_day[16]   = {0};        /* 当日 YYYY-MM-DD (s_diag_mutex) */
 static diag_dedup_t    g_diag_dedup[DIAG_DEDUP_SLOTS];
@@ -430,6 +433,12 @@ static inline int diag_latch_now(void) {
 
 static inline int diag_budget_now(void) {
     return atomic_load_explicit(&g_diag_budget_dropped, memory_order_relaxed);
+}
+
+/* v0.8.8 R1 P2-1: JETSAM 独立通道超限丢弃单独读数，只用于 DIAG_STATS
+ * 显式呈现；不并入 diag_budget（该字段专用于 PLS 共享路径）。 */
+static inline int diag_jetsam_dropped_now(void) {
+    return atomic_load_explicit(&g_diag_jetsam_dropped, memory_order_relaxed);
 }
 
 static const char *diag_level_to_str(int lv) {
@@ -481,6 +490,7 @@ static void diag_reset_day(void) {
     g_diag_jetsam_events = 0;   /* v0.8.8 BL-015: 独立预算同步跨日清零 */
     atomic_store_explicit(&g_diag_latch_suppressed, 0, memory_order_relaxed);
     atomic_store_explicit(&g_diag_budget_dropped, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_diag_jetsam_dropped, 0, memory_order_relaxed);  /* v0.8.8 R1 P2-1: JETSAM 超限独立计数跨日清零 */
     g_diag_stats_hour = -1;
     memset(g_diag_dedup, 0, sizeof(g_diag_dedup));
     g_diag_dedup_head = 0;
@@ -550,11 +560,11 @@ static void diag_log_emit(int minlv, const char *fmt, ...) {
     } \
 } while (0)
 
-/* v0.8.8 BL-015: JETSAM_STATE 专用输出通道——等级闸与 off 语义不变，
+/* v0.8.8 BL-015 / R1 P2-1: JETSAM_STATE 专用输出通道——等级闸与 off 语义不变，
  * 但事件数只扣 g_diag_jetsam_events / DIAG_JETSAM_DAY_CAP，不碰
  * g_diag_events / g_diag_bytes（即不再挤占 PULSE PLS_SKIP/PLS_FINAL 的
- * 共享 300/日与 180KB）。超限与共享通道一样只累加 g_diag_budget_dropped，
- * 保持 diag_dropped == latch + budget 的既有语义。 */
+ * 共享 300/日与 180KB）。超限只累加独立的 g_diag_jetsam_dropped：
+ * 不再误计 g_diag_budget_dropped，使 DIAG_STATS diag_budget 真实反映 PLS 路径。 */
 static void diag_log_emit_jetsam(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void diag_log_emit_jetsam(const char *fmt, ...) {
     if (diag_level_now() < DIAG_DETAILED) return;
@@ -569,7 +579,7 @@ static void diag_log_emit_jetsam(const char *fmt, ...) {
     pthread_mutex_lock(&s_diag_mutex);
     if (diag_level_now() >= DIAG_DETAILED) {
         if (g_diag_jetsam_events >= DIAG_JETSAM_DAY_CAP) {
-            atomic_fetch_add_explicit(&g_diag_budget_dropped, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_diag_jetsam_dropped, 1, memory_order_relaxed);
         } else {
             g_diag_jetsam_events++;
             allowed = 1;
@@ -585,11 +595,16 @@ static void diag_log_emit_jetsam(const char *fmt, ...) {
     } \
 } while (0)
 
-/* v0.8.8 BL-016/BL-017: 普通 JPLOG 的「同一 (bid,tag) 每天一行」纯观测限流。
- * 与 DIAG 等级/预算/闩锁完全解耦，也不参与任何判定；跨日自动放行，
- * 环形表满则回收最旧槽。返回 1 表示本次应输出。仅主线程/低频路径调用，
- * 借 s_diag_mutex 做叶锁保护（调用点均不持有该锁）。 */
-#define OBS_ONCE_PER_DAY_SLOTS 32
+/* v0.8.8 BL-016/BL-017 / R1 P2-2: 普通 JPLOG 的「同一 (bid,tag) 每天一行」纯观测限流。
+ * 与 DIAG 等级/预算/闩锁完全解耦，也不参与任何判定；跨日自动放行。
+ * v0.8.8 R1 P2-2: 32 槽不足（最大可达 64–96 个 (bid,tag) 键，第 33 键即驱逐
+ * 最旧槽、同键当日重复输出）。扩到 128 槽，并明确新键落位策略：
+ *   1) 同 (bid,tag) 已在本日登记 → 直接返回 0（去重，不重复输出）；
+ *   2) 新键优先占空槽，其次优先回收「非当日」的过期槽；
+ *   3) 仅当 128 槽全部为当日键（超出配置上限）才按环序回收最旧槽。
+ * 128 >= 96 上限，正常配置下同键当日绝不重复。返回 1 表示本次应输出。
+ * 仅主线程/低频路径调用，借 s_diag_mutex 做叶锁保护（调用点均不持有该锁）。 */
+#define OBS_ONCE_PER_DAY_SLOTS 128
 typedef struct {
     char bid[128];
     char tag[24];             /* 容纳完整 "over_restart_thr"(16) + NUL */
@@ -616,7 +631,20 @@ static int obs_log_once_per_day(const char *bid, const char *tag) {
             return emit;
         }
     }
-    unsigned slot = g_obs_once_head++ % OBS_ONCE_PER_DAY_SLOTS;
+    /* v0.8.8 R1 P2-2: 新键落位——空槽/过期槽优先，全为当日键才环覆盖最旧槽。
+     * 前面的查表已保证同 (bid,tag) 当日不会走到这里，故不会重复输出。 */
+    unsigned slot = g_obs_once_head % OBS_ONCE_PER_DAY_SLOTS;
+    int reuse_found = 0;
+    for (unsigned k = 0; k < OBS_ONCE_PER_DAY_SLOTS; k++) {
+        unsigned idx = (g_obs_once_head + k) % OBS_ONCE_PER_DAY_SLOTS;
+        if (!g_obs_once_slots[idx].bid[0] || g_obs_once_slots[idx].day != day) {
+            slot = idx;
+            reuse_found = 1;
+            break;
+        }
+    }
+    if (!reuse_found) slot = g_obs_once_head % OBS_ONCE_PER_DAY_SLOTS;
+    g_obs_once_head = (slot + 1) % OBS_ONCE_PER_DAY_SLOTS;
     obs_once_slot_t *s = &g_obs_once_slots[slot];
     strncpy(s->bid, bid, sizeof(s->bid) - 1);
     s->bid[sizeof(s->bid) - 1] = '\0';
@@ -1182,25 +1210,44 @@ static int jp_is_candidate(int32_t band) {
     return band >= BAND_IDLE && band <= BAND_MAX_PROTECT;
 }
 
+/* v0.8.8 R1 P1: FROZEN_OBS 纯观测辅助——从 kill 判定中剥离为独立函数，
+ * 由两条路径消费：
+ *   (a) 慢轮全表扫描（按 list[i].state，覆盖所有用户 App，含只有 pulse 规则、
+ *       没有 bgkill/restart 规则的样本，如 Swiftgram），以及 5–21s 窗口在规则
+ *       gate 之前就已出现的情形；
+ *   (b) kill 链共用判定 jp_is_frozen_idle（restart/bgkill 的即时采样）。
+ * 只在 band==BAND_FREEZER(75) 且带实时 state、断言/活跃位导致 fail-closed 时
+ * 输出，每 (bid,tag) 每天一行（obs_log_once_per_day 去重，两路径不会重复）。
+ * 纯观测：不改 ok、不放行 kill、不动任何门槛。 */
+static void jp_frozen_obs_note(int32_t band, uint32_t state, int state_known,
+                               const char *bid, pid_t pid) {
+    if (!state_known || band != BAND_FREEZER) return;
+    const uint32_t req_mask = JP_MEMSTAT_SUSPENDED | JP_MEMSTAT_FROZEN;
+    const uint32_t forbid_mask = JP_MEMSTAT_ASSERTION | JP_MEMSTAT_ACTIVE;
+    int ok = ((state & req_mask) == req_mask) && ((state & forbid_mask) == 0);
+    if (!ok && (state & forbid_mask) != 0 &&
+        obs_log_once_per_day(bid, "frozen_assert")) {
+        JPLOG(JP_INFO, "FROZEN_OBS skip=assertion bid=%s pid=%d band=%d state=0x%x",
+              (bid && bid[0]) ? bid : "-", (int)pid, (int)band, (unsigned)state);
+    }
+}
+
 /* XNU 冷冻室闲置态判定（真机 121 进程全集实测核实）：
  * 仅当自然档位 == BAND_FREEZER(75)、持有实时读取的 state（state_known!=0）、
  * 同时置位 Suspended(0x1)|Frozen(0x2) 且无 Assertion(0x40)|Active(0x80) 时放行；
- * 缺状态或带活跃断言一律返回 0（fail-closed）。 */
+ * 缺状态或带活跃断言一律返回 0（fail-closed）。
+ * v0.8.8 R1 P1: 本函数是 restart/bgkill kill 链上的判定入口（调用点仅
+ * :jp_kill_allowed_with_state），并非所有 App 的观测入口；全量观测由慢轮
+ * 全表扫描直接调 jp_frozen_obs_note 完成，二者不互相依赖。 */
 static int jp_is_frozen_idle(int32_t natural_band, uint32_t state, int state_known,
                              const char *bid, pid_t pid) {
     if (!state_known || natural_band != BAND_FREEZER) return 0;
     const uint32_t req_mask = JP_MEMSTAT_SUSPENDED | JP_MEMSTAT_FROZEN;
     const uint32_t forbid_mask = JP_MEMSTAT_ASSERTION | JP_MEMSTAT_ACTIVE;
     int ok = ((state & req_mask) == req_mask) && ((state & forbid_mask) == 0);
-    /* v0.8.8 BL-017 / HO-AUD #3: 观察行落在共用判定（非 bgkill 分支），
-     * Swiftgram 等无 kill 规则样本也可判读边界。只在 band==75 且带
-     * Assertion(0x40)|Active(0x80) 且 fail-closed 时输出，每 bid 每天一行。
-     * 纯观测：不改 ok、不放行 kill、不动任何门槛。 */
-    if (!ok && (state & forbid_mask) != 0 &&
-        obs_log_once_per_day(bid, "frozen_assert")) {
-        JPLOG(JP_INFO, "FROZEN_OBS skip=assertion bid=%s pid=%d band=%d state=0x%x",
-              (bid && bid[0]) ? bid : "-", (int)pid, (int)natural_band, (unsigned)state);
-    }
+    /* 纯观测：kill 链同轮采一份，与慢轮扫描按 (bid,tag) 去重；
+     * 不改 ok、不放行 kill、不动任何门槛。 */
+    jp_frozen_obs_note(natural_band, state, state_known, bid, pid);
     return ok;
 }
 
@@ -2728,9 +2775,10 @@ static void diag_stats_emit(void) {
     int jetsam_events = g_diag_jetsam_events;   /* v0.8.8 BL-015: 独立预算占用，便于验收 */
     int dropped = diag_dropped_now();
     pthread_mutex_unlock(&s_diag_mutex);
-    jp_log_write("DIAG event=DIAG_STATS level=%s events=%d bytes=%lu jetsam_events=%d/%d dropped=%d diag_latch=%d diag_budget=%d day=%s hh=%s",
+    jp_log_write("DIAG event=DIAG_STATS level=%s events=%d bytes=%lu jetsam_events=%d/%d dropped=%d diag_latch=%d diag_budget=%d diag_jetsam_drop=%d day=%s hh=%s",
                  diag_level_to_str(lv), events, bytes, jetsam_events, DIAG_JETSAM_DAY_CAP,
-                 dropped, diag_latch_now(), diag_budget_now(), day, hh);
+                 dropped, diag_latch_now(), diag_budget_now(),
+                 diag_jetsam_dropped_now(), day, hh);
 }
 
 /* DIAG2: 感知 diag.txt 变更并解析等级。
@@ -8731,6 +8779,13 @@ int main(int argc, char *argv[]) {
                     const char *diag_bid = app_bid ? app_bid : app_bid_for_path(path);
                     diag_jetsam_state_note(pid, diag_bid, cur, list[i].state, s_round_epoch);
                 }
+                /* v0.8.8 R1 P1: 慢轮全表扫描纯观测——按 JETSAM list[i].state 采
+                 * FROZEN_OBS 边界样本。此路径不依赖任何 kill 规则，Swiftgram 这类
+                 * 只有 pulse 规则、没有 bgkill/restart 规则的 App 也能产出观察行，
+                 * 且 5–21s 窗口出现在规则 gate 之前也不会错过。
+                 * once/bid/day 去重，纯观测不改任何判定/门槛/动作。 */
+                jp_frozen_obs_note(cur, list[i].state, 1,
+                                   app_bid ? app_bid : app_bid_for_path(path), pid);
                 if (path_matches(path, app_bid, g_protect, g_nprotect, &target, &frag)) {
                     protected_now++;
                     if (!app_bid) {

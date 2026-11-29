@@ -1,24 +1,31 @@
-/* tests/test_v088_batch1.c — v0.8.8 第一批可观测性逻辑模型（自包含 + 负向对照）
+/* tests/test_v088_batch1.c — v0.8.8 第一批可观测性逻辑模型（自包含 + 负向对照 + 源码静态断言）
  *
  * 覆盖：
  *  1) BL-016 over_restart_thr 两处调用点都放行（25s 死线仍拦），原因可见且每 bid 每天一行；
  *  2) BL-015 JETSAM_STATE 独立 40/日预算，PULSE 共享 300/日不被吃满；
+ *     R1 P2-1: JETSAM 超限只计独立 jetsam_drop，不再污染 diag_budget（PLS 路径）；
  *  3) BL-017 BGK skip=daymax 每 bid 每天一行，status.txt today/last 不被改动；
  *  4) BL-017 FROZEN_OBS 只在 band==75 && state&(0x40|0x80) && fail-closed 时输出，
- *     每 bid 每天一行，且不因断言放行 kill。
+ *     每 bid 每天一行，且不因断言放行 kill；
+ *  5) R1 P2-2: obs 去重表扩到 128 槽，96 个 (bid,tag) 键当日零重复；
+ *  6) R1 P2-3: 源码静态断言——两处 over_restart_thr 调用点必须都放行。
+ *     行为模型两个函数彼此独立，"只改一处"在行为层检不出，故直接核对源码锚点：
+ *     任一处缺失/回退，或 R1 四项修复落点消失，本测试必失败。
  *
- * 说明：自包含逻辑模型（非源码逐字提取）；负向对照用于证明模型能检出修复前缺陷。
+ * 说明：行为部分为自包含逻辑模型（非源码逐字提取）；源码锚点部分读
+ * ../src/jetpilotd.c（或 src/jetpilotd.c、环境变量 JP_SOURCE 指定路径）。
  * 真机日志判读仍需验收，不替代源码互审。
  */
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define CHECK(c) do { if (!(c)) { \
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
 
 /* ---------- 公共：每 (bid,tag) 每天一行 ---------- */
-#define SLOTS 32
+#define SLOTS 128
 typedef struct { char bid[64]; char tag[24]; int day; } slot_t;
 static slot_t g_slots[SLOTS];
 static unsigned g_head = 0;
@@ -32,7 +39,18 @@ static int once_per_day(const char *bid, const char *tag, int day) {
             return 0;
         }
     }
-    slot_t *s = &g_slots[g_head++ % SLOTS];
+    /* R1 P2-2: 新键优先占空槽/过期槽，128 槽全为当日键才环覆盖最旧槽。 */
+    unsigned slot = g_head % SLOTS;
+    int reuse_found = 0;
+    for (unsigned k = 0; k < SLOTS; k++) {
+        unsigned idx = (g_head + k) % SLOTS;
+        if (!g_slots[idx].bid[0] || g_slots[idx].day != day) {
+            slot = idx; reuse_found = 1; break;
+        }
+    }
+    if (!reuse_found) slot = g_head % SLOTS;
+    g_head = (slot + 1) % SLOTS;
+    slot_t *s = &g_slots[slot];
     snprintf(s->bid, sizeof(s->bid), "%s", bid);
     snprintf(s->tag, sizeof(s->tag), "%s", tag);
     s->day = day;
@@ -60,13 +78,15 @@ static int candidate_pre(uint64_t fp, int thr, int elapsed) {
 }
 static int revalidate_pre(uint64_t fp, int thr) { return !(fp > (uint64_t)thr); }
 
-/* ---------- BL-015: 预算 ---------- */
+/* ---------- BL-015: 预算（R1 P2-1: JETSAM 超限独立计数） ---------- */
 #define SHARED_CAP 300
 #define JETSAM_CAP 40
-static int shared_ev, jetsam_ev, budget_drop;
+static int shared_ev, jetsam_ev, budget_drop, jetsam_drop;
 static void emit_shared(void) { if (shared_ev < SHARED_CAP) shared_ev++; else budget_drop++; }
-static void emit_jetsam(void) { if (jetsam_ev < JETSAM_CAP) jetsam_ev++; else budget_drop++; }
-static void budget_reset(void) { shared_ev = jetsam_ev = budget_drop = 0; }
+static void emit_jetsam(void) { if (jetsam_ev < JETSAM_CAP) jetsam_ev++; else jetsam_drop++; }
+static void budget_reset(void) {
+    shared_ev = jetsam_ev = budget_drop = jetsam_drop = 0;
+}
 
 /* ---------- BL-017: daymax ---------- */
 typedef struct {
@@ -101,6 +121,47 @@ static int observe_assert(int band, uint32_t state, int known) {
     return !ok && ((state & (ASSERTION | ACTIVE)) != 0);
 }
 
+/* ---------- R1 P2-3: 源码静态断言读取工具 ---------- */
+static int read_source(char *buf, size_t cap) {
+    const char *cand[4];
+    int n = 0;
+    const char *env = getenv("JP_SOURCE");
+    if (env && env[0]) cand[n++] = env;
+    cand[n++] = "../src/jetpilotd.c";
+    cand[n++] = "src/jetpilotd.c";
+    cand[n] = NULL;
+    for (int i = 0; i < n; i++) {
+        FILE *f = fopen(cand[i], "rb");
+        if (!f) continue;
+        size_t got = fread(buf, 1, cap - 1, f);
+        fclose(f);
+        buf[got] = '\0';
+        return 1;
+    }
+    return 0;
+}
+static int src_count(const char *src, const char *needle) {
+    int n = 0;
+    const char *p = src;
+    while ((p = strstr(p, needle)) != NULL) { n++; p += strlen(needle); }
+    return n;
+}
+/* 任一行同时出现 diag_skip_note 与 DSK_OVER_RESTART_THR 即为半修/回退 */
+static int src_has_over_thr_skip_line(const char *src) {
+    const char *line = src;
+    while (line && *line) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        if (len < sizeof(buf)) {
+            memcpy(buf, line, len); buf[len] = '\0';
+            if (strstr(buf, "diag_skip_note") && strstr(buf, "DSK_OVER_RESTART_THR")) return 1;
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
 int main(void) {
     printf("=== v0.8.8 batch1 observability model ===\n");
 
@@ -121,20 +182,23 @@ int main(void) {
     CHECK(once_per_day("com.xin", "frozen_assert", 20261129) == 1);
     printf("[2] over_restart_thr visibility: once/bid/day, tag isolated\n");
 
-    /* [3] BL-015 独立预算：850 行 JETSAM 只占 40，PULSE 仍可写 38 行 */
+    /* [3] BL-015 独立预算：850 行 JETSAM 只占 40，PULSE 仍可写 38 行；
+     *     R1 P2-1: 超限 810 落在独立 jetsam_drop，diag_budget(budget_drop) 保持 0。 */
     budget_reset();
     for (int i = 0; i < 850; i++) emit_jetsam();
     CHECK(jetsam_ev == JETSAM_CAP);
     CHECK(shared_ev == 0);
-    CHECK(budget_drop == 850 - JETSAM_CAP);
+    CHECK(jetsam_drop == 850 - JETSAM_CAP);
+    CHECK(budget_drop == 0);                    /* diag_budget 真实反映 PLS 路径 */
     for (int i = 0; i < 38; i++) emit_shared();
     CHECK(shared_ev == 38);
+    CHECK(budget_drop == 0);
     budget_reset();                              /* 负向：修复前 JETSAM 走共享额度 */
     for (int i = 0; i < 850; i++) emit_shared();
     CHECK(shared_ev == SHARED_CAP);
     emit_shared();
     CHECK(budget_drop > 0);
-    printf("[3] JETSAM independent budget 40/day; PULSE 38 lines readable (pre-fix saturates)\n");
+    printf("[3] JETSAM independent 40/day; over-cap counted separately; PULSE 38 lines readable\n");
 
     /* [4] BL-017 daymax：216 轮 -> 1 行；跨日再 1 行；today_count 不变 */
     bgst_t st;
@@ -161,6 +225,38 @@ int main(void) {
     CHECK(observe_assert(30, 0x46U, 1) == 0);    /* 非 75 不输出 */
     CHECK(observe_assert(75, 0x83U, 1) == 1);    /* 0x80 Active 同样输出 */
     printf("[5] FROZEN_OBS: 75/0x40|0x80 fail-closed visible, kill not released\n");
+
+    /* [5b] R1 P2-2: 96 个 (bid,tag) 键同日零重复（原 32 槽在第 33 键即重复） */
+    slots_reset();
+    char key[48];
+    for (int i = 0; i < 96; i++) {
+        snprintf(key, sizeof(key), "com.app%03d", i);
+        CHECK(once_per_day(key, "over_restart_thr", 20261129) == 1);
+    }
+    for (int i = 0; i < 96; i++) {
+        snprintf(key, sizeof(key), "com.app%03d", i);
+        CHECK(once_per_day(key, "over_restart_thr", 20261129) == 0);  /* 同键当日不重复 */
+    }
+    for (int i = 0; i < 96; i++) {
+        snprintf(key, sizeof(key), "com.app%03d", i);
+        CHECK(once_per_day(key, "over_restart_thr", 20261130) == 1);  /* 跨日自动放行 */
+    }
+    printf("[5b] obs ring: 96 distinct keys/day, no duplicate, rollover next day\n");
+
+    /* [6] R1 P2-3: 源码静态断言——两处 over_restart_thr 必须都放行。
+     *     只改一处时另一处锚点缺失，本检查必失败（行为模型检不出半修）。 */
+    {
+        static char src[1 << 20];                /* 源码 ~385KB，1MB 足够 */
+        CHECK(read_source(src, sizeof(src)));
+        CHECK(src_count(src, "obs_log_once_per_day(rule->bid, \"over_restart_thr\")") == 1);
+        CHECK(src_count(src, "obs_log_once_per_day(bid, \"over_restart_thr\")") == 1);
+        CHECK(src_has_over_thr_skip_line(src) == 0);
+        /* R1 其余三项修复落点同时固化，回归即失败 */
+        CHECK(src_count(src, "jp_frozen_obs_note(cur, list[i].state") == 1);  /* P1 慢轮覆盖 */
+        CHECK(src_count(src, "g_diag_jetsam_dropped") >= 4);                 /* P2-1 计数剥离 */
+        CHECK(src_count(src, "#define OBS_ONCE_PER_DAY_SLOTS 128") == 1);    /* P2-2 扩槽 */
+        printf("[6] source anchors: both over_restart_thr sites + R1 fixes present (half-fix fails)\n");
+    }
 
     printf("ALL v0.8.8 BATCH1 MODEL TESTS OK\n");
     return 0;

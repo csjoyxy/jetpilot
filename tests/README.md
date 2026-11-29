@@ -20,7 +20,7 @@ theos 真实 SDK，见 `.github/workflows/build-jetpilot.yml`），也不进入 
 | `test_v083.c` | v0.8.3 审计返工（自包含逻辑模型） | Ltarget 窗口守卫（含返工前 95%L 首秒 ABORT 负向对照）、self_written 魔数与非法值拒绝、delay_s=0 判定、按 bid 恢复熔断 streak、门控快轮开合。非源码逐字提取，真机行为仍需真机验收 |
 | `test_v086_batch1.c` | v0.8.6-batch1（自包含逻辑模型 + 负向对照） | A1 回退链（TTL 过期 + trusted + cur==band 各真假组合）、A2 只取证行格式与零判定字段、A3 慢轮收尾重算后休眠钳 <=5s、A4 off 规则无 BG_EST/rule_off、B0 delay 起点与 too_late 不互相污染、`bg_lag_max=0` 渲染非 NA、C2 两路计数和值兼容、C3 epoch 缓存复用/失效；每项均有"修复前"负向对照。不替代真机日志验收 |
 | `test_v087_appmon.c` | v0.8.7 APPMON（自包含逻辑模型） | 零轮询事件订阅名单过滤、空数组订阅语义、fallback 路径、慢轮与 APPMON 事件协同 |
-| `test_v088_batch1.c` | v0.8.8 第一批（自包含可观测性模型 + 负向对照） | BL-016 两处 over_thr 放行 + 25s 死线不放宽 + 原因每 bid 每天可见；BL-015 JETSAM 独立 40/日预算不挤占 PULSE 300/日；BL-017 daymax 每 bid 每天一行且 status today 不变；`FROZEN_OBS` 只在 75/0x40\|0x80 fail-closed 时输出且不放行 kill |
+| `test_v088_batch1.c` | v0.8.8 第一批 + R1 返工（自包含逻辑模型 + 负向对照 + 源码静态断言） | BL-016 两处 over_thr 放行 + 25s 死线不放宽 + 原因每 bid 每天可见；BL-015 JETSAM 独立 40/日预算不挤占 PULSE 300/日；R1 P2-1 JETSAM 超限独立计数、`diag_budget` 只反映 PLS；BL-017 daymax 每 bid 每天一行且 status today 不变；`FROZEN_OBS` 只在 75/0x40\|0x80 fail-closed 时输出且不放行 kill；R1 P2-2 obs 环 128 槽覆盖 96 键零重复；R1 P2-3 源码锚点断言——只改一处 over_restart_thr 必失败。不替代真机日志验收 |
 
 ## 二、负向 / 文档性用例
 
@@ -70,6 +70,9 @@ gcc -O2 -std=gnu11 -Wall -Wextra test_v087_appmon.c -o /tmp/jp_test_bin/v087
 /tmp/jp_test_bin/v087          # ALL v0.8.7 APPMON TESTS OK
 gcc -O2 -std=gnu11 -Wall -Wextra test_v088_batch1.c -o /tmp/jp_test_bin/v088
 /tmp/jp_test_bin/v088          # ALL v0.8.8 BATCH1 MODEL TESTS OK
+# 注：v088 的 [6] 源码锚点断言需读到 jetpilotd.c：
+#   从 tests/ 目录运行会命中 ../src/jetpilotd.c；从仓库根运行命中 src/jetpilotd.c；
+#   其他工作目录请用 JP_SOURCE=/abs/path/to/src/jetpilotd.c 指定。读不到即 FAIL（不静默通过）。
 
 # --- 批次2 P2 文档性用例 ---
 gcc -O2 -std=gnu11 -Wall -Wextra jp_stale_seen.c -o /tmp/jp_test_bin/stale
