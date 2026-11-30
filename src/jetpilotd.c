@@ -242,7 +242,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.8.8"
+#define JP_VERSION   "0.8.9"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -381,6 +381,7 @@ enum { DIAG_OFF = 0, DIAG_BASIC = 1, DIAG_DETAILED = 2, DIAG_FULL = 3 };
 #define DSK_GLOBAL_CAP        "global_cap"
 #define DSK_QUEUE_FULL        "queue_full"
 #define DSK_SUSPENDED         "suspended"
+#define DSK_UNRESPONSIVE      "unresponsive"   /* v0.8.9 BL-021: 每 bid 每天一次，非终态因 */
 
 typedef struct {
     char   key[DIAG_DEDUP_KEY_SZ];
@@ -597,14 +598,14 @@ static void diag_log_emit_jetsam(const char *fmt, ...) {
 
 /* v0.8.8 BL-016/BL-017 / R1 P2-2: 普通 JPLOG 的「同一 (bid,tag) 每天一行」纯观测限流。
  * 与 DIAG 等级/预算/闩锁完全解耦，也不参与任何判定；跨日自动放行。
- * v0.8.8 R1 P2-2: 32 槽不足（最大可达 64–96 个 (bid,tag) 键，第 33 键即驱逐
- * 最旧槽、同键当日重复输出）。扩到 128 槽，并明确新键落位策略：
- *   1) 同 (bid,tag) 已在本日登记 → 直接返回 0（去重，不重复输出）；
- *   2) 新键优先占空槽，其次优先回收「非当日」的过期槽；
- *   3) 仅当 128 槽全部为当日键（超出配置上限）才按环序回收最旧槽。
- * 128 >= 96 上限，正常配置下同键当日绝不重复。返回 1 表示本次应输出。
+ * 扩槽沿革：32 → 128（v0.8.8 R1，96 键上限）→ 256（v0.8.9 R2 P3-b）。
+ * v0.8.9 R2 P3-b: 新增 unresponsive / identity_fail / read_fail 三个 tag 后，
+ * 现有 frozen_assert / over_restart_thr 合计 5 tag，
+ * 最坏 5 × PULSE_MAX_RULES(32) = 160 键 > 128；256 >= 160，满配日不再驱逐
+ * 同键。新键落位策略不变：同键当日已登记→返回 0；新键优先空槽/过期槽；
+ * 仅 256 槽全为当日键才按环序回收最旧槽。返回 1 表示本次应输出。
  * 仅主线程/低频路径调用，借 s_diag_mutex 做叶锁保护（调用点均不持有该锁）。 */
-#define OBS_ONCE_PER_DAY_SLOTS 128
+#define OBS_ONCE_PER_DAY_SLOTS 256
 typedef struct {
     char bid[128];
     char tag[24];             /* 容纳完整 "over_restart_thr"(16) + NUL */
@@ -654,6 +655,38 @@ static int obs_log_once_per_day(const char *bid, const char *tag) {
     emit = 1;
     pthread_mutex_unlock(&s_diag_mutex);
     return emit;
+}
+
+/* v0.8.9 R1 P1-2 + R2 P3-a: restart/bgkill 新增 fail-closed 路径的可见性。
+ * 每 (bid,reason) 每天一行（obs_log_once_per_day，OBS_ONCE_PER_DAY_SLOTS 256），不刷屏。
+ * 只观测、零判定副作用；不持 s_diag_mutex（obs helper 自己叶锁）；不复用
+ * restart_log_skip/bgkill_log_skip（它们走 JP_DEBUG，默认 g_loglevel=INFO 不可见）。
+ * state_known==0 时渲染 state=NA，绝不把未读到的 rechk_state(=0) 当 0x0 输出。 */
+static void jp_obs_fail_closed(const char *which,     /* "RST" / "BGK" */
+                               const char *reason,    /* "identity_fail" / "read_fail" */
+                               pid_t pid, const char *bid,
+                               int32_t band, uint32_t state, int state_known,
+                               const char *cached_path, int err) {
+    if (!obs_log_once_per_day(bid, reason)) return;
+    /* 仅失败路径一次性现读，纯为取证（与判定的 jp_prekill_verify 无关）；
+     * 进程已消失或本次读失败则 live="-"。两种 reason 都带 live，供现场对照。 */
+    char live[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    if (pid > 0 && proc_pidpath(pid, live, sizeof(live)) <= 0) live[0] = '\0';
+    char state_str[16];
+    if (state_known) snprintf(state_str, sizeof(state_str), "0x%x", state);
+    else             snprintf(state_str, sizeof(state_str), "NA");
+    if (strcmp(reason, "identity_fail") == 0) {
+        JPLOG(JP_INFO, "%s identity_fail pid=%d band=%d state=%s cached=%s live=%s",
+              which, (int)pid, (int)band, state_str,
+              cached_path ? cached_path : "-", live[0] ? live : "-");
+    } else {
+        /* read_fail 的 band/state 取调用点缓存值；err 为 :1176-1193 保留的内核 errno。
+         * state=NA 为防御性分支（现场预计不可达），判「本轮缓存状态未知」，
+         * 不得当 0x0，也不得写成常态。 */
+        JPLOG(JP_INFO, "%s read_fail pid=%d band=%d state=%s cached=%s live=%s err=%d",
+              which, (int)pid, (int)band, state_str,
+              cached_path ? cached_path : "-", live[0] ? live : "-", err);
+    }
 }
 
 static void diag_jetsam_state_note(pid_t pid, const char *bid, int32_t band,
@@ -1189,6 +1222,24 @@ static int jp_read_current_entry(pid_t pid, int32_t *band_out, uint32_t *state_o
     }
     *band_out = entry.priority;
     if (state_out) *state_out = entry.state;
+    return 0;
+}
+
+/* v0.8.9 BL-019/BL-008 合并核身：只现读 path 并与本轮缓存 path 比对。
+ * 禁止：memorystatus_control / get_list / jp_read_current_entry / start_sec / uniqueid；
+ * 禁止：重判 kill 门槛（门槛唯一权威 jp_kill_allowed_with_state）、写任何状态、打任何日志。
+ * 返回 0 = 身份一致可继续；非 0 = 原因值，调用点一律 continue（不落 kill）。
+ * band/state 由调用点专用 INFO 行（jp_obs_fail_closed）渲染，此处不重复读。
+ * 不用全局 errno 作返回值：proc_pidpath 失败后 errno 可能为 0 → 必须回落 EIO。 */
+static int jp_prekill_verify(pid_t pid, const char *cached_path) {
+    char live[PROC_PIDPATHINFO_MAXSIZE];
+    if (pid <= 0 || !cached_path || !cached_path[0]) return EINVAL;
+    memset(live, 0, sizeof(live));
+    if (proc_pidpath(pid, live, sizeof(live)) <= 0) {
+        int e = errno;
+        return e ? e : EIO;
+    }
+    if (strncmp(live, cached_path, sizeof(live)) != 0) return EPROTO;
     return 0;
 }
 
@@ -1988,9 +2039,11 @@ static int g_restart_cfg_first_load = 1;
 
 /* H2 规则数组撕裂读：g_restart_rules / g_pulse_rules / g_bgkill_rules 的
  * 配置加载 memcpy 与 worker 可达读点互斥。
- * 锁序说明：s_rule_lock 与 s_pulse_mutex 从不嵌套持有——worker 拿 rd 锁的
- * 代码段内不含 s_pulse_mutex，主线程 load_config 只持 wr 锁不碰 s_pulse_mutex。
- * 新代码请保持两锁互不嵌套，勿在其中一把的临界区内再取另一把。 */
+ * 锁序说明：s_rule_lock 与 s_pulse_mutex 不嵌套持有——worker 拿 rd 锁的
+ * 代码段内不含 s_pulse_mutex；主线程 load_config 在 s_rule_lock 写锁
+ * 完全释放后（:3395 unlock）才可短暂取 s_pulse_mutex（配置清除 helper），
+ * 两锁临界区不重叠。新代码请保持两锁互不嵌套，勿在其中一把的临界区内
+ * 再取另一把。 */
 static pthread_rwlock_t s_rule_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* =========================================================================
@@ -3166,6 +3219,10 @@ static int pulse_find_rule(const char *bid, pulse_rule_t *out) {
     return 0;
 }
 
+/* v0.8.9 R1 P1-1 阶段② helper 前声明：定义晚于本函数（在 pulse_get_app_state 之后），
+ * 写锁完全释放后才可调用（两锁不嵌套，见 :1989-1994 注释）。 */
+static void pulse_clear_unresponsive_bids(const char (*bids)[128], int nclear);
+
 static int pulse_load_config(void) {
     int file_absent = 0;
     FILE *f = NULL;
@@ -3388,11 +3445,35 @@ static int pulse_load_config(void) {
                   (int)parsed_rules[i].target_mb, (int)parsed_rules[i].n_min,
                   (int)parsed_rules[i].daymax, (int)parsed_rules[i].delay_s);
         }
-        /* H2: 整块替换规则数组必须在写锁内完成（worker 可能正在读） */
+        /* H2: 整块替换规则数组必须在写锁内完成（worker 可能正在读）。
+         * v0.8.9 R1 P1-1 阶段①: wrlock 内、memcpy 前只比较 OLD(g_pulse_rules)
+         * vs NEW(parsed_rules)，把待清 bid 拷到栈数组；不碰 app state、不取 pulse 锁。 */
+        char clear_bids[PULSE_MAX_RULES][128];
+        int  nclear = 0;
         pthread_rwlock_wrlock(&s_rule_lock);
+        for (int i = 0; i < nparsed; i++) {
+            const pulse_rule_t *nr = &parsed_rules[i];
+            const pulse_rule_t *or = NULL;
+            for (int j = 0; j < g_npulse_rules; j++)
+                if (strcmp(g_pulse_rules[j].bid, nr->bid) == 0) { or = &g_pulse_rules[j]; break; }
+            /* g_pulse_rules 仍是 OLD；parsed_rules 是 NEW；memcpy 尚未发生。
+             * 只在本 bid 自身规则字段变化时清除；daymax 不在清除集（P3-3 不对称）。
+             * !or 覆盖「规则删除后同日重建」（P3-4）。 */
+            int need_clear = !or ||
+                or->enabled  != nr->enabled  ||
+                or->target_mb != nr->target_mb ||
+                or->delay_s  != nr->delay_s  ||
+                or->n_min    != nr->n_min;
+            if (need_clear && nclear < PULSE_MAX_RULES) {
+                snprintf(clear_bids[nclear], sizeof(clear_bids[nclear]), "%s", nr->bid);
+                nclear++;
+            }
+        }
         memcpy(g_pulse_rules, parsed_rules, sizeof(pulse_rule_t) * nparsed);
         g_npulse_rules = nparsed;
         pthread_rwlock_unlock(&s_rule_lock);
+        /* 阶段②: 写锁完全释放后才取 s_pulse_mutex（两锁不嵌套，:1989-1994）。 */
+        if (nclear > 0) pulse_clear_unresponsive_bids(clear_bids, nclear);
         g_pulse_cfg_file_absent = file_absent;
     }
 
@@ -3436,6 +3517,9 @@ typedef struct {
     int     restore_fail_streak; /* P1-3: 当日连续恢复失败/拒绝次数 */
     int     restore_tripped_today; /* P1-3: 当日因连续恢复失败停止写新水位 */
     int     unresponsive;       /* 1: 标记为对释放无响应 */
+    /* v0.8.9 BL-021: wall-clock epoch（0=无），到当日 23:59:59；不进 pulse_saved_state_t
+     * 磁盘结构，回退零迁移；有效期判定 unresponsive && time(NULL) < unresponsive_until。 */
+    time_t  unresponsive_until;
     int     total_pulses;       /* 累计 pulse 次数 */
     int     no_drop_pulses;     /* 降幅 <= 5MB 的 pulse 次数 */
     /* DIAG2: 仅内存观测字段，绝不进 pulse_saved_state_t 磁盘结构 */
@@ -3577,6 +3661,10 @@ static void pulse_check_date_reset(const char *today_str) {
             pulse_circuit_on_new_day(&g_pulse_app_states[i]);
             g_pulse_app_states[i].restore_fail_streak = 0;
             g_pulse_app_states[i].restore_tripped_today = 0;
+            /* v0.8.9 BL-021: 跨日清停用标记（不动 daymax 计数） */
+            g_pulse_app_states[i].unresponsive = 0;
+            g_pulse_app_states[i].unresponsive_until = 0;
+            g_pulse_app_states[i].no_drop_pulses = 0;
             snprintf(g_pulse_app_states[i].day_date, sizeof(g_pulse_app_states[i].day_date), "%s", today_str);
         }
         diag_reset_day();  /* DIAG2: 跨日重置预算/去重，等级不清零 */
@@ -3594,6 +3682,10 @@ static pulse_app_state_t *pulse_get_app_state(const char *bid, const char *today
                 pulse_circuit_on_new_day(&g_pulse_app_states[i]);
                 g_pulse_app_states[i].restore_fail_streak = 0;
                 g_pulse_app_states[i].restore_tripped_today = 0;
+                /* v0.8.9 BL-021: 惰性跨日清停用标记（不动 daymax 计数） */
+                g_pulse_app_states[i].unresponsive = 0;
+                g_pulse_app_states[i].unresponsive_until = 0;
+                g_pulse_app_states[i].no_drop_pulses = 0;
                 snprintf(g_pulse_app_states[i].day_date, sizeof(g_pulse_app_states[i].day_date), "%s", today_str);
             }
             return &g_pulse_app_states[i];
@@ -3613,6 +3705,38 @@ static pulse_app_state_t *pulse_get_app_state(const char *bid, const char *today
         return st;
     }
     return NULL;
+}
+
+/* v0.8.9 R1 P1-1 阶段②: 写锁完全释放后才取 s_pulse_mutex，逐 bid 清三字段。
+ * 只清 unresponsive / unresponsive_until / no_drop_pulses；不清 day_count /
+ * ctrl_day_count / last_pulse_mono / 熔断 / 冷却 / day_date（A4 不变量）。 */
+static void pulse_clear_unresponsive_bids(const char (*bids)[128], int nclear) {
+    if (nclear <= 0) return;
+    char today_str[16] = {0};
+    pulse_get_local_date_str(today_str, sizeof(today_str));
+    pthread_mutex_lock(&s_pulse_mutex);
+    for (int k = 0; k < nclear; k++) {
+        pulse_app_state_t *st = pulse_get_app_state(bids[k], today_str);
+        if (st) {
+            st->unresponsive = 0;
+            st->unresponsive_until = 0;
+            st->no_drop_pulses = 0;
+        }
+    }
+    pthread_mutex_unlock(&s_pulse_mutex);
+}
+
+/* v0.8.9 R3 P2-3: pulse_app_state_t.tracked_pid 的唯一写入口。
+ * 仅在 pid 真变化时清 unresponsive / unresponsive_until / no_drop_pulses 再赋值；
+ * 同 pid（含同 pid 回前台）提前 return、绝不清 —— ADR-006 决策 8 取舍不变。
+ * 文件作用域定义；所有调用点已持 s_pulse_mutex，helper 内不取锁、不改锁序。
+ * 其他结构体（rst_rule_state_t / bgkill_rule_state_t）的同名字段不在范围。 */
+static void pulse_set_tracked_pid(pulse_app_state_t *st, pid_t new_pid) {
+    if (st->tracked_pid == new_pid) return;   /* 同 pid：唯一比较的否分支，不清 */
+    st->unresponsive = 0;
+    st->unresponsive_until = 0;
+    st->no_drop_pulses = 0;
+    st->tracked_pid = new_pid;                /* 全文件唯一 pulse_app_state_t.tracked_pid 直接赋值 */
 }
 
 static int pulse_get_footprint_mb(pid_t pid, uint64_t *fp_mb_out) {
@@ -3807,6 +3931,16 @@ static int pulse_check_candidate(const pulse_rule_t *rule, pulse_app_state_t *st
             diag_skip_note(dbid, dseq, cir, drnd, delp, (int)cur);
             return 0;
         }
+    }
+
+    /* v0.8.9 BL-021: 唯一停用闸——有效期内不发 pulse（每 bid 每天一行 PLS_SKIP）。
+     * 只在 pulse_check_candidate 熔断闸之后、delay 判定之前；不进
+     * pulse_revalidate_conditions / pulse_fast_gate_open，不改休眠策略（S7）。
+     * 只用 unresponsive 标记判定，不读 PULSE_OVERRIDE / ovr_t。 */
+    if (st->unresponsive && time(NULL) < st->unresponsive_until) {
+        if (obs_log_once_per_day(dbid, "unresponsive"))
+            diag_skip_note(dbid, dseq, DSK_UNRESPONSIVE, drnd, delp, (int)cur);
+        return 0;
     }
 
     /* v0.8.6 B0: 25s 死线仍用 now-bg_start（bg_start 不回推），
@@ -4789,6 +4923,18 @@ static int pulse_get_cur_priority(pid_t pid, int32_t *prio_out) {
     return found ? 0 : ESRCH;
 }
 
+/* v0.8.9 BL-021 / R2 P3-c: 连续无降幅判定的唯一纯函数，文件作用域、置于
+ * pulse_worker_thread 之前（不在任何函数体内）。target 用 uint64_t 与
+ * :4895 的 pulse_target_mb 同宽；近目标豁免写进函数本体，不读 PULSE_OVERRIDE。 */
+typedef enum { PD_NEAR_TARGET = 0, PD_NO_DROP, PD_VALID_DROP } pulse_drop_judge_t;
+
+static pulse_drop_judge_t pulse_no_drop_judge(uint64_t fp0, uint64_t fp_final,
+                                              uint64_t target_mb) {
+    if (fp0 * 10 <= target_mb * 11) return PD_NEAR_TARGET;  /* fp0 <= target*1.1，整数版 */
+    if (fp_final + 5 >= fp0) return PD_NO_DROP;             /* 沿用 <=5MB 口径 */
+    return PD_VALID_DROP;
+}
+
 static void *pulse_worker_thread(void *arg) {
     pulse_queue_entry_t *target = (pulse_queue_entry_t *)arg;
     /* 复审 P3：判空失败也要走收尾——直接 return 会绕过 thread_done，
@@ -5471,19 +5617,31 @@ static void *pulse_worker_thread(void *arg) {
             strcmp(end_reason, "SUSPENDED") != 0 &&
             strcmp(end_reason, "CPU_FAIL") != 0 &&
             !fg_ovr) {
-            if (fp_final + 5 >= fp0) {
+            pulse_drop_judge_t judge = pulse_no_drop_judge(fp0, fp_final, pulse_target_mb);
+            if (judge == PD_NO_DROP) {
                 st->no_drop_pulses++;
-                if (st->total_pulses >= 2 && st->no_drop_pulses >= 2) {
-                    if (!st->unresponsive) {
-                        st->unresponsive = 1;
-                        JPLOG(JP_INFO, "%-6s unresponsive app=%s total=%d no_drop=%d",
-                              "PLS", bid, st->total_pulses, st->no_drop_pulses);
-                    }
+                if (st->total_pulses >= 2 && st->no_drop_pulses >= 2 && !st->unresponsive) {
+                    st->unresponsive = 1;
+                    /* v0.8.9 R2 P3-d: 置位逻辑内现取 wall clock（worker 作用域无
+                     * 跨块可见的 now_wall）；与熔断块各自独立取时，互不影响。 */
+                    time_t now_wall = time(NULL);
+                    struct tm tm_end;
+                    localtime_r(&now_wall, &tm_end);
+                    tm_end.tm_hour = 23; tm_end.tm_min = 59; tm_end.tm_sec = 59;
+                    tm_end.tm_isdst = -1;                       /* 跨 DST 兜底 */
+                    time_t eod = mktime(&tm_end);
+                    if (eod <= now_wall) eod = now_wall + 1;    /* 安全兜底 */
+                    st->unresponsive_until = eod;
+                    /* 保留原 PLS unresponsive 行（唯一格式行） */
+                    JPLOG(JP_INFO, "%-6s unresponsive app=%s total=%d no_drop=%d",
+                          "PLS", bid, st->total_pulses, st->no_drop_pulses);
                 }
-            } else {
+            } else if (judge == PD_VALID_DROP) {
                 st->no_drop_pulses = 0;
-                st->unresponsive = 0;
+                /* v0.8.9 BL-021: 删除原 else 分支对 unresponsive 的清零行；
+                 * 单次有效降幅只清连击计数，不提前解除当日停用（A6③ 保持 4 处）。 */
             }
+            /* PD_NEAR_TARGET: 中性，no_drop_pulses 与 unresponsive 都不动 */
         }
     }
     g_pulse_global_today_count++;
@@ -5783,7 +5941,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
          * pulse_check_candidate 的 !enabled 防御与 worker 出队重检均保留，
          * 已入队的历史条目仍会被拦下；持锁位置不变（s_pulse_mutex）。 */
         if (!rule->enabled) {
-            st->tracked_pid = 0;
+            pulse_set_tracked_pid(st, 0);
             st->in_bg = 0;
             st->bg_start_mono = 0;
             st->last_fg_seen_mono = 0;
@@ -5816,7 +5974,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
         }
 
         if (main_pid <= 0) {
-            st->tracked_pid = 0;
+            pulse_set_tracked_pid(st, 0);
             st->in_bg = 0;
             st->bg_start_mono = 0;
             st->last_fg_seen_mono = 0;
@@ -5834,6 +5992,12 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             st->appmon_bg_pending_mono = 0;
             continue;
         }
+
+        /* v0.8.9 R3 P2-3: R2 的 pid_changed 快照保留，但不再直接写 tracked_pid —— 改调 helper。
+         * 覆盖 100/120/候选/其他四档；同 pid 回前台 pid_changed==0 → helper 提前 return 不清。
+         * 位置在 s_pulse_mutex 临界区内，无新锁、无锁序变化（S8 不变量不变）。 */
+        int pid_changed = (st->tracked_pid != main_pid);
+        pulse_set_tracked_pid(st, main_pid);
 
         /* 档位状态推进与 delay 计时 (Q2 / delay 裁定 / D1-a) */
         /* v0.8.6 B0: "最后前台"口径放宽到 jp_is_foreground(>=100，含 120)。
@@ -5861,7 +6025,6 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             st->ctrl_this_bg = 0;
             st->pulse_late_this_bg = 0;
             st->suspended_this_bg = 0;
-            st->tracked_pid = main_pid;
             st->diag_round = 0;             /* DIAG2 */
             st->diag_first_observe_s = -1;
             st->diag_gate_t_s = -1;
@@ -5877,13 +6040,11 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             st->ctrl_this_bg = 0;
             st->pulse_late_this_bg = 0;
             st->suspended_this_bg = 0;
-            st->tracked_pid = main_pid;
             st->diag_round = 0;             /* DIAG2 */
             st->diag_first_observe_s = -1;
             st->diag_gate_t_s = -1;
         } else if (jp_is_candidate(main_cur)) {
-            if (st->tracked_pid != main_pid) {
-                st->tracked_pid = main_pid;
+            if (pid_changed) {
                 st->in_bg = 1;
                 st->bg_start_mono = now_mono;   /* 25s 死线起点不回推 */
                 st->last_fg_seen_mono = 0;      /* 新 pid 不继承旧 fg 起点 */
@@ -5947,7 +6108,6 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             st->bg_lag_max = -1;         /* v0.8.6 B0 */
             st->pulse_late_this_bg = 0;
             st->suspended_this_bg = 0;
-            st->tracked_pid = main_pid;
             st->diag_round = 0;             /* DIAG2 */
             st->diag_first_observe_s = -1;
             st->diag_gate_t_s = -1;
@@ -6941,6 +7101,7 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
         int32_t main_cur = 0;
         uint32_t main_state = 0;
         int main_state_known = 0;
+        const char *main_path = NULL;   /* v0.8.9 R1 P3-1: 循环外声明，活到 kill 前置 */
         if (!restart_is_blocked_bid(rule->bid)) {
             for (int j = 0; j < s_napp_procs; j++) {
                 if (strcmp(s_app_procs[j].bid, rule->bid) == 0) {
@@ -6948,6 +7109,7 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
                     main_cur = s_app_procs[j].priority;
                     main_state = s_app_procs[j].state;
                     main_state_known = 1;
+                    main_path = s_app_procs[j].path;   /* v0.8.9: 与 pid 同源同轮 */
                     break;
                 }
             }
@@ -7087,9 +7249,26 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
                 continue;
             }
             sys_band = rechk_nat;
+        } else {
+            /* v0.8.9 BL-019/R2 P3-a: 现读失败不再 fail-open 直落 kill。
+             * ESRCH 静默跳过（未杀→不再 restart_state_record_restart 计次，P3-9）；
+             * 其他 errno 记 INFO 后 continue。state 取本轮缓存 main_state/
+             * main_state_known，绝不把 rechk_state(=0) 误报为 0x0。 */
+            int e = errno;
+            if (e == ESRCH) { continue; }
+            jp_obs_fail_closed("RST", "read_fail", main_pid, rule->bid,
+                               sys_band, main_state, main_state_known, main_path, e);
+            continue;                                   /* fail-closed */
         }
 
         /* 全部条件满足：触发重启！ */
+        int vrc = jp_prekill_verify(main_pid, main_path);
+        if (vrc != 0) {
+            if (vrc != ESRCH)
+                jp_obs_fail_closed("RST", "identity_fail", main_pid, rule->bid,
+                                   sys_band, rechk_state, 1, main_path, vrc);
+            continue;
+        }
         int krc = kill(main_pid, SIGKILL);
         int kill_errno = (krc == 0) ? 0 : errno;
         int today_n = 0;
@@ -7607,10 +7786,12 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         /* 查找该 bid 的用户 App 主进程 */
         pid_t main_pid = 0;
         int32_t main_cur = 0;
+        const char *main_path = NULL;   /* v0.8.9 R1 P3-1: 循环外声明，活到 kill 前置 */
         for (int j = 0; j < s_napp_procs; j++) {
             if (strcmp(s_app_procs[j].bid, rule->bid) == 0) {
                 main_pid = s_app_procs[j].pid;
                 main_cur = s_app_procs[j].priority;
+                main_path = s_app_procs[j].path;   /* v0.8.9: 与 pid 同源同轮 */
                 break;
             }
         }
@@ -7786,6 +7967,13 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         }
 
         /* 全部满足，执行 kill */
+        int vrc = jp_prekill_verify(main_pid, main_path);
+        if (vrc != 0) {
+            if (vrc != ESRCH)
+                jp_obs_fail_closed("BGK", "identity_fail", main_pid, rule->bid,
+                                   sys_band, cur_state, cur_state_known, main_path, vrc);
+            continue;
+        }
         int krc = kill(main_pid, SIGKILL);
         int kill_errno = (krc == 0) ? 0 : errno;
         if (kill_errno == 0 || kill_errno == ESRCH) {
@@ -8267,7 +8455,10 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
                 if (g_pulse_rules[i].enabled && strcmp(g_pulse_rules[i].bid, ev->bid) == 0) {
                     pulse_app_state_t *pst = pulse_get_app_state(ev->bid, today_str);
                     if (pst) {
-                        pst->tracked_pid = ev->pid;
+                        /* v0.8.9 R3 P2-3: 第四处写入点收口——新 pid 前台事件在此即清
+                         * 三字段（APPMON 先于 pulse_round，同 pid 回前台 helper 提前 return）。
+                         * 本段已持 s_pulse_mutex，无新锁边、无锁序变化（S7/S8）。 */
+                        pulse_set_tracked_pid(pst, ev->pid);
                         pst->in_bg = 0;
                         pst->bg_start_mono = 0;
                         pst->last_fg_seen_mono = ev->mono;

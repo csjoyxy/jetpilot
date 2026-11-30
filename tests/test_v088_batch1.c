@@ -7,7 +7,7 @@
  *  3) BL-017 BGK skip=daymax 每 bid 每天一行，status.txt today/last 不被改动；
  *  4) BL-017 FROZEN_OBS 只在 band==75 && state&(0x40|0x80) && fail-closed 时输出，
  *     每 bid 每天一行，且不因断言放行 kill；
- *  5) R1 P2-2: obs 去重表扩到 128 槽，96 个 (bid,tag) 键当日零重复；
+ *  5) R2/R3 P3-b: obs 环 256 槽覆盖 160 键（5 tag×32 bid）当日零重复；
  *  6) R1 P2-3: 源码静态断言——两处 over_restart_thr 调用点必须都放行。
  *     行为模型两个函数彼此独立，"只改一处"在行为层检不出，故直接核对源码锚点：
  *     任一处缺失/回退，或 R1 四项修复落点消失，本测试必失败。
@@ -25,7 +25,7 @@
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
 
 /* ---------- 公共：每 (bid,tag) 每天一行 ---------- */
-#define SLOTS 128
+#define SLOTS 256
 typedef struct { char bid[64]; char tag[24]; int day; } slot_t;
 static slot_t g_slots[SLOTS];
 static unsigned g_head = 0;
@@ -39,7 +39,7 @@ static int once_per_day(const char *bid, const char *tag, int day) {
             return 0;
         }
     }
-    /* R1 P2-2: 新键优先占空槽/过期槽，128 槽全为当日键才环覆盖最旧槽。 */
+    /* R2 P3-b: 新键优先占空槽/过期槽，256 槽全为当日键才环覆盖最旧槽。 */
     unsigned slot = g_head % SLOTS;
     int reuse_found = 0;
     for (unsigned k = 0; k < SLOTS; k++) {
@@ -226,22 +226,29 @@ int main(void) {
     CHECK(observe_assert(75, 0x83U, 1) == 1);    /* 0x80 Active 同样输出 */
     printf("[5] FROZEN_OBS: 75/0x40|0x80 fail-closed visible, kill not released\n");
 
-    /* [5b] R1 P2-2: 96 个 (bid,tag) 键同日零重复（原 32 槽在第 33 键即重复） */
+    /* [5b] R2/R3 P3-b: 5 tag × 32 bid = 160 个 (bid,tag) 键同日零重复
+     *      （原 128 槽在第 129 键即驱逐同日键；256 槽覆盖 160 键上界） */
     slots_reset();
     char key[48];
-    for (int i = 0; i < 96; i++) {
-        snprintf(key, sizeof(key), "com.app%03d", i);
-        CHECK(once_per_day(key, "over_restart_thr", 20261129) == 1);
-    }
-    for (int i = 0; i < 96; i++) {
-        snprintf(key, sizeof(key), "com.app%03d", i);
-        CHECK(once_per_day(key, "over_restart_thr", 20261129) == 0);  /* 同键当日不重复 */
-    }
-    for (int i = 0; i < 96; i++) {
-        snprintf(key, sizeof(key), "com.app%03d", i);
-        CHECK(once_per_day(key, "over_restart_thr", 20261130) == 1);  /* 跨日自动放行 */
-    }
-    printf("[5b] obs ring: 96 distinct keys/day, no duplicate, rollover next day\n");
+    static const char *const tags[5] = {
+        "frozen_assert", "over_restart_thr", "unresponsive", "identity_fail", "read_fail"
+    };
+    for (int t = 0; t < 5; t++)
+        for (int i = 0; i < 32; i++) {
+            snprintf(key, sizeof(key), "com.app%03d", i);
+            CHECK(once_per_day(key, tags[t], 20261129) == 1);
+        }
+    for (int t = 0; t < 5; t++)
+        for (int i = 0; i < 32; i++) {
+            snprintf(key, sizeof(key), "com.app%03d", i);
+            CHECK(once_per_day(key, tags[t], 20261129) == 0);  /* 同键当日不重复 */
+        }
+    for (int t = 0; t < 5; t++)
+        for (int i = 0; i < 32; i++) {
+            snprintf(key, sizeof(key), "com.app%03d", i);
+            CHECK(once_per_day(key, tags[t], 20261130) == 1);  /* 跨日自动放行 */
+        }
+    printf("[5b] obs ring: 160 distinct keys/day (5 tag x 32 bid), no duplicate, rollover next day\n");
 
     /* [6] R1 P2-3: 源码静态断言——两处 over_restart_thr 必须都放行。
      *     只改一处时另一处锚点缺失，本检查必失败（行为模型检不出半修）。 */
@@ -254,7 +261,7 @@ int main(void) {
         /* R1 其余三项修复落点同时固化，回归即失败 */
         CHECK(src_count(src, "jp_frozen_obs_note(cur, list[i].state") == 1);  /* P1 慢轮覆盖 */
         CHECK(src_count(src, "g_diag_jetsam_dropped") >= 4);                 /* P2-1 计数剥离 */
-        CHECK(src_count(src, "#define OBS_ONCE_PER_DAY_SLOTS 128") == 1);    /* P2-2 扩槽 */
+        CHECK(src_count(src, "#define OBS_ONCE_PER_DAY_SLOTS 256") == 1);    /* R2 P3-b 扩槽 */
         printf("[6] source anchors: both over_restart_thr sites + R1 fixes present (half-fix fails)\n");
     }
 

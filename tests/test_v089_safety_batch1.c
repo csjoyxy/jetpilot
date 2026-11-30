@@ -1,0 +1,412 @@
+/* tests/test_v089_safety_batch1.c — v0.8.9 安全批模型（自包含 + 负向对照 + 源码静态断言）
+ *
+ * 覆盖：
+ *  A7–A10  BL-021 fp 序列三态判定：近目标豁免写进函数本体、连续 2 次无降幅
+ *          置位到当日 23:59:59、单次有效降幅只清连击不清标记、不读 PULSE_OVERRIDE；
+ *  A19-a/b/c/d/f  tracked_pid 真变更清三字段、同 pid 回前台不清、APPMON 前台
+ *          事件先于 pulse_round 时同样清（BL-021 不复发）；C1/C2/C3 负向对照复现；
+ *  A11     配置两阶段逐 bid 清除（daymax-only / target-only / 仅保存 / 删后重建）；
+ *  A1/A2   jp_prekill_verify 失败返回全非 0（errno==0 回落 EIO，绝不 fail-open）；
+ *  静态    A6③=4、A19-e helper 外零直接赋值、A19-f APPMON 锁内 helper、
+ *          A3 按内容定位 kill 行切片、A20 二态渲染 / 256-160 / version。
+ *
+ * 行为部分为自包含逻辑模型（非源码逐字提取）；源码锚点读 ../src/jetpilotd.c
+ * （或 src/jetpilotd.c、JP_SOURCE 指定）。真机日志判读仍需验收。
+ */
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+#include <time.h>
+#include <errno.h>
+
+#define CHECK(c) do { if (!(c)) { \
+    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
+
+/* ==================== A7–A10: fp 三态判定 ==================== */
+typedef enum { PD_NEAR_TARGET = 0, PD_NO_DROP, PD_VALID_DROP } judge_t;
+
+/* 与 jetpilotd.c 的 pulse_no_drop_judge 同构 */
+static judge_t judge(uint64_t fp0, uint64_t fp_final, uint64_t target) {
+    if (fp0 * 10 <= target * 11) return PD_NEAR_TARGET;
+    if (fp_final + 5 >= fp0) return PD_NO_DROP;
+    return PD_VALID_DROP;
+}
+/* 负向对照：修复前无近目标豁免 */
+static judge_t judge_pre(uint64_t fp0, uint64_t fp_final, uint64_t target) {
+    (void)target;
+    return (fp_final + 5 >= fp0) ? PD_NO_DROP : PD_VALID_DROP;
+}
+
+typedef struct {
+    int    tracked_pid;
+    int    unresponsive;
+    time_t until;
+    int    no_drop;
+    int    total;
+} appst_t;
+
+/* 与 worker 置位块同构；ovr_t 不参与判定（不读 PULSE_OVERRIDE） */
+static void feed_fp(appst_t *st, uint64_t fp0, uint64_t fp_final,
+                    uint64_t target, time_t now, int ovr_t) {
+    (void)ovr_t;
+    judge_t j = judge(fp0, fp_final, target);
+    if (j == PD_NO_DROP) {
+        st->no_drop++;
+        if (st->total >= 2 && st->no_drop >= 2 && !st->unresponsive) {
+            st->unresponsive = 1;
+            struct tm tm_end;
+            time_t n = now;
+            localtime_r(&n, &tm_end);
+            tm_end.tm_hour = 23; tm_end.tm_min = 59; tm_end.tm_sec = 59;
+            tm_end.tm_isdst = -1;
+            time_t eod = mktime(&tm_end);
+            if (eod <= n) eod = n + 1;
+            st->until = eod;
+        }
+    } else if (j == PD_VALID_DROP) {
+        st->no_drop = 0;   /* 有效降幅只清连击，不清 unresponsive */
+    }
+}
+
+static int gate_open(const appst_t *st, time_t now) {
+    return !(st->unresponsive && now < st->until);
+}
+
+/* ==================== A19: tracked_pid helper 模型 ==================== */
+static void set_tracked(appst_t *st, int new_pid) {
+    if (st->tracked_pid == new_pid) return;   /* 同 pid 不清 */
+    st->unresponsive = 0;
+    st->until = 0;
+    st->no_drop = 0;
+    st->tracked_pid = new_pid;
+}
+/* 负向对照 C1/C2/C3: 直接赋值不清三字段 */
+static void raw_set_tracked(appst_t *st, int new_pid) { st->tracked_pid = new_pid; }
+
+static void make_stuck(appst_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->tracked_pid = 100;
+    st->unresponsive = 1;
+    st->until = 999999;
+    st->no_drop = 2;
+    st->total = 13;
+}
+
+/* ==================== A11: 配置两阶段逐 bid 清除模型 ==================== */
+typedef struct {
+    char   bid[32];
+    int    enabled, target, n, daymax, delay;
+} rule_t;
+static int need_clear(const rule_t *o, const rule_t *n) {
+    if (!o) return 1;                       /* 删后重建 / 新 bid */
+    return o->enabled != n->enabled || o->target != n->target ||
+           o->n != n->n || o->delay != n->delay;   /* daymax 不在清除集 */
+}
+
+/* ==================== A1/A2: kill 前置身份核模型 ==================== */
+/* read_rc<=0 表示 proc_pidpath 失败；read_errno 为其 errno（可能为 0） */
+static int verify_model(int pid, const char *cached, const char *live,
+                        int read_rc, int read_errno) {
+    if (pid <= 0 || !cached || !cached[0]) return EINVAL;
+    if (read_rc <= 0) return read_errno ? read_errno : EIO;
+    if (strcmp(live, cached) != 0) return EPROTO;
+    return 0;
+}
+/* 负向对照：裸 return errno 在 errno==0 时放行 kill（fail-open） */
+static int verify_pre_failopen(int read_errno) { (void)read_errno; return 0; }
+
+/* ==================== 源码读取 / 锚点工具 ==================== */
+static int read_source(char *buf, size_t cap) {
+    const char *cand[4];
+    int n = 0;
+    const char *env = getenv("JP_SOURCE");
+    if (env && env[0]) cand[n++] = env;
+    cand[n++] = "../src/jetpilotd.c";
+    cand[n++] = "src/jetpilotd.c";
+    cand[n] = NULL;
+    for (int i = 0; i < n; i++) {
+        FILE *f = fopen(cand[i], "rb");
+        if (!f) continue;
+        size_t got = fread(buf, 1, cap - 1, f);
+        fclose(f);
+        buf[got] = '\0';
+        return 1;
+    }
+    return 0;
+}
+static int src_count(const char *src, const char *needle) {
+    int n = 0;
+    const char *p = src;
+    while ((p = strstr(p, needle)) != NULL) { n++; p += strlen(needle); }
+    return n;
+}
+/* 空白容忍计数：unresponsive <ws> = <ws> 0（不匹配 unresponsive_until） */
+static int count_unresponsive_clear(const char *src) {
+    int n = 0;
+    const char *p = src;
+    while ((p = strstr(p, "unresponsive")) != NULL) {
+        const char *q = p + strlen("unresponsive");
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '=') {
+            q++;
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == '0') n++;
+        }
+        p += strlen("unresponsive");
+    }
+    return n;
+}
+/* 按函数签名抽取函数体（大括号配对，起点为签名后第一个 '{'） */
+static int extract_fn(const char *src, const char *sig, char *out, size_t cap) {
+    const char *s = strstr(src, sig);
+    if (!s) return 0;
+    const char *p = strchr(s, '{');
+    if (!p) return 0;
+    int depth = 0, len = 0;
+    for (; *p; p++) {
+        if (*p == '{') depth++;
+        if (len < (int)cap - 1) out[len++] = *p;
+        if (*p == '}') {
+            depth--;
+            if (depth == 0) break;
+        }
+    }
+    out[len] = '\0';
+    return depth == 0;
+}
+/* 取某 needle 首次出现处之前 max_lines 行的切片（用于 A3 内容定位 kill 行） */
+static int slice_before_line(const char *src, const char *needle, int max_lines,
+                             char *out, size_t cap) {
+    const char *p = strstr(src, needle);
+    if (!p) return 0;
+    const char *start = p;
+    int lines = 0;
+    while (start > src && lines < max_lines) {
+        start--;
+        if (*start == '\n') lines++;
+    }
+    size_t len = (size_t)(p - start);
+    if (len >= cap) len = cap - 1;
+    memcpy(out, start, len);
+    out[len] = '\0';
+    return 1;
+}
+
+int main(void) {
+    printf("=== v0.8.9 safety batch model ===\n");
+
+    /* [A7] 连续 2 次无降幅 → 置位到当日 23:59:59 */
+    appst_t st;
+    time_t now = time(NULL);
+    memset(&st, 0, sizeof(st));
+    st.total = 2;
+    feed_fp(&st, 273, 272, 150, now, 0);
+    CHECK(st.unresponsive == 0);            /* 第 1 次仅累计 */
+    feed_fp(&st, 273, 271, 150, now, 0);
+    CHECK(st.unresponsive == 1);
+    CHECK(st.until > now);
+    {
+        struct tm t;
+        time_t u = st.until;
+        localtime_r(&u, &t);
+        CHECK(t.tm_hour == 23 && t.tm_min == 59 && t.tm_sec == 59);
+    }
+    CHECK(gate_open(&st, now) == 0);        /* 有效期内不发 pulse */
+    printf("[A7] 2 consecutive no-drop -> unresponsive until EOD; gate closed\n");
+
+    /* [A8] 单次偶然有效降幅只清连击，不清标记 */
+    feed_fp(&st, 273, 250, 150, now, 0);
+    CHECK(st.no_drop == 0);
+    CHECK(st.unresponsive == 1);
+    CHECK(gate_open(&st, now) == 0);
+    printf("[A8] valid drop clears streak only; unresponsive stays set\n");
+
+    /* [A9] 近目标豁免写进函数本体；165/166 边界 */
+    CHECK(judge(160, 159, 150) == PD_NEAR_TARGET);
+    CHECK(judge(165, 160, 150) == PD_NEAR_TARGET);
+    CHECK(judge(166, 161, 150) == PD_NO_DROP);
+    CHECK(judge_pre(160, 159, 150) == PD_NO_DROP);   /* 负向：修复前会误累计 */
+    {
+        appst_t near;
+        memset(&near, 0, sizeof(near));
+        near.total = 5; near.no_drop = 1; near.unresponsive = 0;
+        feed_fp(&near, 160, 159, 150, now, 0);
+        CHECK(near.no_drop == 1 && near.unresponsive == 0);
+    }
+    printf("[A9] near-target (fp0<=target*1.1) neutral; 165/166 boundary OK\n");
+
+    /* [A10] t=1 覆盖但有有效降幅 → 不置位（证明未读 PULSE_OVERRIDE） */
+    {
+        appst_t ovr;
+        memset(&ovr, 0, sizeof(ovr));
+        ovr.total = 13;
+        feed_fp(&ovr, 600, 520, 150, now, 1);        /* ovr_t=1 */
+        CHECK(judge(600, 520, 150) == PD_VALID_DROP);
+        CHECK(ovr.unresponsive == 0);
+    }
+    printf("[A10] PULSE_OVERRIDE not read; valid drop with ovr_t=1 does not trip\n");
+
+    /* [A19-a/b/c] 新 pid 首次观测（候选/100/120）即清三字段 */
+    {
+        appst_t a;
+        make_stuck(&a);
+        set_tracked(&a, 4242);                       /* 顶部 helper 覆盖 100/120/候选 */
+        CHECK(a.unresponsive == 0 && a.until == 0 && a.no_drop == 0);
+        CHECK(a.tracked_pid == 4242);
+        printf("[A19-a/b/c] new pid first observation clears 3 fields\n");
+    }
+    /* [A19-d] 同 pid 回前台不清 */
+    {
+        appst_t d;
+        make_stuck(&d);
+        d.tracked_pid = 4242;
+        set_tracked(&d, 4242);
+        CHECK(d.unresponsive == 1 && d.until == 999999 && d.no_drop == 2);
+        printf("[A19-d] same-pid foreground no clear (ADR decision 8)\n");
+    }
+    /* [A19-f] APPMON 前台事件先于 pulse_round：helper 先清，随后 round 快照 0 但门开 */
+    {
+        appst_t f;
+        make_stuck(&f);
+        set_tracked(&f, 7777);                       /* :8433 APPMON 前台 helper */
+        int pid_changed = (f.tracked_pid != 7777);   /* pulse_round 顶部快照 = 0 */
+        set_tracked(&f, 7777);                       /* 顶部 helper 提前 return */
+        CHECK(pid_changed == 0);
+        CHECK(f.unresponsive == 0 && f.until == 0 && f.no_drop == 0);
+        CHECK(gate_open(&f, 999998) == 1);           /* 门开，BL-021 不复发 */
+        printf("[A19-f] APPMON-first clears before round; gate open (BL-021 fixed)\n");
+    }
+    /* [C1] 负向：保留 :8270 直接赋值（不清）+ 顶部快照 0 → 门关，BL-021 复现 */
+    {
+        appst_t c;
+        make_stuck(&c);
+        raw_set_tracked(&c, 8888);
+        int pid_changed = (c.tracked_pid != 8888);
+        if (pid_changed) { c.unresponsive = 0; c.until = 0; c.no_drop = 0; }
+        CHECK(pid_changed == 0);
+        CHECK(c.unresponsive == 1 && c.until == 999999 && c.no_drop == 2);
+        CHECK(gate_open(&c, 999998) == 0);
+        printf("[C1] negative: raw :8270 assignment reproduces BL-021 (gate closed)\n");
+    }
+    /* [C2] 负向：只在候选档 :5885 清；新 pid 先在 100 档被 raw 改写 → 候选时条件已假 */
+    {
+        appst_t c;
+        make_stuck(&c);
+        raw_set_tracked(&c, 9999);                   /* 100 档先改写 */
+        if (c.tracked_pid != 9999) { c.unresponsive = 0; c.until = 0; c.no_drop = 0; }
+        CHECK(c.unresponsive == 1 && gate_open(&c, 999998) == 0);
+        printf("[C2] negative: :5885-only clear reproduces BL-021\n");
+    }
+    /* [C3] 负向：顶部 helper 修复但 APPMON 仍 raw 改写 */
+    {
+        appst_t c;
+        make_stuck(&c);
+        set_tracked(&c, 1234);                       /* 顶部 helper 生效 */
+        CHECK(c.unresponsive == 0);
+        make_stuck(&c);                              /* 重新置位模拟后续停用 */
+        raw_set_tracked(&c, 5678);                   /* APPMON raw 覆盖 → 不清 */
+        int pid_changed = (c.tracked_pid != 5678);
+        if (pid_changed) { c.unresponsive = 0; c.until = 0; c.no_drop = 0; }
+        CHECK(pid_changed == 0 && c.unresponsive == 1 && gate_open(&c, 999998) == 0);
+        printf("[C3] negative: top helper + raw APPMON mutation reproduces BL-021\n");
+    }
+
+    /* [A11] 配置两阶段逐 bid 清除 */
+    {
+        rule_t old = { .bid="com.a", .enabled=1, .target=150, .n=10, .daymax=3, .delay=10 };
+        rule_t nw = old;
+        nw.daymax = 4;
+        CHECK(need_clear(&old, &nw) == 0);            /* daymax-only 不清 */
+        nw = old; nw.target = 200;
+        CHECK(need_clear(&old, &nw) == 1);            /* target-only 清该 bid */
+        nw = old;
+        CHECK(need_clear(&old, &nw) == 0);            /* 仅保存全不清 */
+        CHECK(need_clear(NULL, &old) == 1);           /* 删后重建 / 新 bid 清 */
+        printf("[A11] two-phase config clear: per-bid fields only; daymax excluded\n");
+    }
+
+    /* [A1/A2] kill 前置身份核：失败路径全非 0 */
+    CHECK(verify_model(0, "/App", "/App", 1, 0) != 0);
+    CHECK(verify_model(100, "", "/App", 1, 0) != 0);
+    CHECK(verify_model(100, NULL, "/App", 1, 0) != 0);
+    CHECK(verify_model(100, "/App", "/App", -1, 0) == EIO);   /* errno==0 兜底 */
+    CHECK(verify_model(100, "/App", "/App", -1, ESRCH) == ESRCH);
+    CHECK(verify_model(100, "/App", "/Other", 1, 0) == EPROTO);
+    CHECK(verify_model(100, "/App", "/App", 1, 0) == 0);
+    CHECK(verify_pre_failopen(0) == 0);              /* 负向：裸 return errno 会 fail-open */
+    printf("[A1/A2] prekill verify failure returns all non-zero; no fail-open\n");
+
+    /* ============ 源码静态断言 ============ */
+    {
+        static char src[1 << 20];                    /* 源码 ~400KB */
+        CHECK(read_source(src, sizeof(src)));
+
+        /* A6③: unresponsive 清零恰好 4 处（日重置2 + 配置helper1 + tracked helper1） */
+        CHECK(count_unresponsive_clear(src) == 4);
+
+        /* A19-e: helper 内恰好 1 处直接赋值；pulse_round / APPMON 函数体内 0 处直接赋值 */
+        static char helper[4096], pr[65536], apmon[65536];
+        CHECK(extract_fn(src, "static void pulse_set_tracked_pid(", helper, sizeof(helper)));
+        CHECK(src_count(helper, "tracked_pid = new_pid") == 1);
+        CHECK(extract_fn(src, "static void pulse_round(", pr, sizeof(pr)));
+        CHECK(src_count(pr, "tracked_pid = ") == 0);
+        CHECK(src_count(pr, "pulse_set_tracked_pid(") == 3);   /* off / no-pid / 顶部 */
+        CHECK(extract_fn(src, "static void appmon_apply_single_event(", apmon, sizeof(apmon)));
+        CHECK(src_count(apmon, "pst->tracked_pid = ") == 0);
+        CHECK(src_count(apmon, "pulse_set_tracked_pid(pst, ev->pid)") == 1);
+        CHECK(src_count(src, "pulse_set_tracked_pid(") == 5);  /* 1 定义 + 4 调用 */
+
+        /* A19-f 静态：APPMON 前台 helper 调用在既有锁内、无新锁边 */
+        {
+            char *lock = strstr(apmon, "pthread_mutex_lock(&s_pulse_mutex);");
+            char *call = strstr(apmon, "pulse_set_tracked_pid(pst, ev->pid);");
+            char *unlock = strstr(apmon, "pthread_mutex_unlock(&s_pulse_mutex);");
+            CHECK(lock && call && unlock);
+            CHECK(lock < call && call < unlock);
+        }
+
+        /* A3: 按内容定位 kill 行，不写死 :7093；前 20 行切片内恰 1 处 read_fail 调用 */
+        {
+            static char slice[4096];
+            CHECK(src_count(src, "int krc = kill(main_pid, SIGKILL);") == 2); /* restart + bgkill */
+            CHECK(slice_before_line(src, "int krc = kill(main_pid, SIGKILL);", 20,
+                                    slice, sizeof(slice)));
+            CHECK(src_count(slice, "jp_obs_fail_closed(\"RST\", \"read_fail\"") == 1);
+            CHECK(src_count(slice, "if (e == ESRCH) { continue; }") == 1);
+            CHECK(src_count(slice, "main_state, main_state_known") == 1);
+            CHECK(strstr(slice, "if (e == ESRCH)") <
+                  strstr(slice, "jp_obs_fail_closed(\"RST\", \"read_fail\""));
+            CHECK(src_count(src, "jp_obs_fail_closed(\"RST\", \"read_fail\"") == 1);
+        }
+
+        /* A9 静态：纯函数在 worker 定义之前、近目标写进本体 */
+        {
+            const char *j = strstr(src, "static pulse_drop_judge_t pulse_no_drop_judge(");
+            const char *w = strstr(src, "static void *pulse_worker_thread(");
+            CHECK(j && w && j < w);
+            CHECK(src_count(src, "if (fp0 * 10 <= target_mb * 11) return PD_NEAR_TARGET;") == 1);
+            CHECK(src_count(src, "pulse_no_drop_judge(fp0, fp_final, pulse_target_mb)") == 1);
+        }
+
+        /* A20: 二态渲染 / 每 bid 每天 / 版本 / obs 256-160 */
+        CHECK(src_count(src, "snprintf(state_str, sizeof(state_str), \"0x%x\", state)") == 1);
+        CHECK(src_count(src, "snprintf(state_str, sizeof(state_str), \"NA\")") == 1);
+        CHECK(src_count(src, "obs_log_once_per_day(dbid, \"unresponsive\")") == 1);
+        CHECK(src_count(src, "DIAG event=PLS_SKIP") == 1);
+        CHECK(src_count(src, "#define DSK_UNRESPONSIVE") == 1);
+        CHECK(src_count(src, "#define OBS_ONCE_PER_DAY_SLOTS 256") == 1);
+        CHECK(src_count(src, "#define JP_VERSION   \"0.8.9\"") == 1);
+
+        /* A14: 安全不变量锚点仍在（逐行零 diff 的机器可读抽样） */
+        CHECK(src_count(src, "calc_pulse_limit") >= 2);
+        CHECK(src_count(src, "PULSE_DEADLINE_BG_SEC") >= 3);
+        CHECK(src_count(src, "jp_kill_allowed_with_state") >= 4);
+        CHECK(src_count(src, "BAND_FREEZER") >= 2);
+
+        printf("[static] A6③=4 / A19-e/f / A3 content-anchored / A20 / invariants OK\n");
+    }
+
+    printf("ALL v0.8.9 SAFETY BATCH MODEL TESTS OK\n");
+    return 0;
+}
