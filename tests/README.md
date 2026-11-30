@@ -21,7 +21,21 @@ theos 真实 SDK，见 `.github/workflows/build-jetpilot.yml`），也不进入 
 | `test_v086_batch1.c` | v0.8.6-batch1（自包含逻辑模型 + 负向对照） | A1 回退链（TTL 过期 + trusted + cur==band 各真假组合）、A2 只取证行格式与零判定字段、A3 慢轮收尾重算后休眠钳 <=5s、A4 off 规则无 BG_EST/rule_off、B0 delay 起点与 too_late 不互相污染、`bg_lag_max=0` 渲染非 NA、C2 两路计数和值兼容、C3 epoch 缓存复用/失效；每项均有"修复前"负向对照。不替代真机日志验收 |
 | `test_v087_appmon.c` | v0.8.7 APPMON（自包含逻辑模型） | 零轮询事件订阅名单过滤、空数组订阅语义、fallback 路径、慢轮与 APPMON 事件协同 |
 | `test_v088_batch1.c` | v0.8.8 第一批 + R1 返工（自包含逻辑模型 + 负向对照 + 源码静态断言） | BL-016 两处 over_thr 放行 + 25s 死线不放宽 + 原因每 bid 每天可见；BL-015 JETSAM 独立 40/日预算不挤占 PULSE 300/日；R1 P2-1 JETSAM 超限独立计数、`diag_budget` 只反映 PLS；BL-017 daymax 每 bid 每天一行且 status today 不变；`FROZEN_OBS` 只在 75/0x40\|0x80 fail-closed 时输出且不放行 kill；R2/R3 P3-b obs 环 256 槽覆盖 160 键（5 tag×32 bid）零重复；R1 P2-3 源码锚点断言——只改一处 over_restart_thr 必失败。不替代真机日志验收 |
-| `test_v089_safety_batch1.c` | v0.8.9 安全批（自包含逻辑模型 + 负向对照 + 源码静态断言） | BL-021 fp 序列三态判定（近目标豁免写进函数本体、连续 2 次无降幅置位到 EOD、单次有效降幅只清连击、不读 PULSE_OVERRIDE）、`tracked_pid` 变更清三字段 + 同 pid 回前台不清 + APPMON-first 先于 pulse_round（A19-a/b/c/d/f 与 C1/C2/C3 负向对照）、配置两阶段只改本 bid 自身字段、kill 前置身份核失败均非 0；源码锚点 A6③=4 / A19-e helper 外零直接赋值 / A3 按内容定位 kill 行切片 / state=NA 二态渲染 / obs 256-160。不替代真机日志验收 |
+| `test_v089_safety_batch1.c` | v0.8.9 安全批（自包含逻辑模型 + 负向对照 + **源码切片静态断言**） | BL-021 fp 序列三态判定（近目标豁免写进函数本体、连续 2 次无降幅置位到 EOD、单次有效降幅只清连击、不读 PULSE_OVERRIDE）、`tracked_pid` 变更清三字段 + 同 pid 回前台不清 + APPMON-first 先于 pulse_round（A19-a/b/c/d/f 与 C1/C2/C3 负向对照）、配置两阶段只改本 bid 自身字段。**静态断言全部读源码切片**：A1/A2/A5 `jp_prekill_verify` 恰 1 定义 + 恰 2 调用、两调用各在按内容定位的 `kill(main_pid,SIGKILL)` 前 30 行内、函数体禁用符号 0 命中、三个失败返回字面量齐备且 `return e;`/`return errno;` 0 命中、BL-021 闸只在 `pulse_check_candidate`（其余两函数各 0、闸在 delay 之前）；A6①/② `pulse_load_config` 的 wrlock→unlock 窗口无 `s_pulse_mutex` 且清除调用恰 1 次在 unlock 之后；A6③=4；A19-e **全文件按持有者类型**扫描（helper 外 `pulse_app_state_t.tracked_pid` 直接赋值 0，rst 3 / bgkill 4 同名字段排除，空白容忍 `tracked_pid=` 亦命中）；A19-f APPMON 锁内 helper；A3 按内容定位 kill 行（窗口 30 行）；BL-021 三处字面锚点（阈值 2/2、EOD 23:59:59、`time(NULL) < unresponsive_until`）；A14 常量值（25s=25 / 95% / BAND_FREEZER=75）；A20 `state=NA` 二态渲染、obs 256 槽覆盖 160 键（5 tag×32 bid）、version 0.8.9。**已删除恒返回 0 的 `verify_pre_failopen()` 无判别力负向模型**，fail-open 负向改由源码断言判定。不替代真机日志验收 |
+
+### v0.8.9 静态断言能力边界（据实声明）
+
+v089 的源码断言是**文本切片判定**，不是编译产物/运行时验证；判定依据为 `JP_SOURCE`
+指向的 `src/jetpilotd.c`。已实现的能力见上表；以下为**明确未实现/遗留**，不得按已覆盖理解：
+
+- **P3-4 `jp_obs_fail_closed` 的 once-per-day key 未含 `which`（遗留，需改 daemon）**：
+  当前键为 `obs_log_once_per_day(bid, reason)`，同一 bid 同日 RST/BGK 的同名 reason
+  （identity_fail / read_fail）只保留首行，取证可能缺一路。本卡只改测试/文档、
+  `src/jetpilotd.c` 零 diff，故**不在本卡修复**；留待后续批次改 daemon 的 key 后再同步补断言。
+- 行为模型（A7–A11、C1/C2/C3）为自包含逻辑副本，不是源码逐字提取；「半修不可检出」
+  由上面的源码静态断言兜底，真机日志判读仍需验收。
+- A19-e 的类型解析依赖函数内 `<holder type> *<var>` 声明按列首 `}` 划定函数边界；
+  若 daemon 后续引入跨作用域别名/宏生成的持有者指针，需同步维护该解析器。
 
 ## 二、负向 / 文档性用例
 
@@ -78,7 +92,10 @@ gcc -O2 -std=gnu11 -Wall -Wextra test_v088_batch1.c -o /tmp/jp_test_bin/v088
 # --- v0.8.9 安全批：fp 序列 / tracked_pid / 静态断言 ---
 gcc -O2 -std=gnu11 -Wall -Wextra test_v089_safety_batch1.c -o /tmp/jp_test_bin/v089
 /tmp/jp_test_bin/v089          # ALL v0.8.9 SAFETY BATCH MODEL TESTS OK
-# 同样读取 ../src/jetpilotd.c（或 JP_SOURCE 指定），含 A6③/A19-e/A19-f/A3/A20 静态断言。
+# 同样读取 ../src/jetpilotd.c（或 JP_SOURCE 指定）。源码静态断言读不到即 FAIL，
+# 覆盖 A1/A2/A5（jp_prekill_verify 1 定义+2 调用/30 行内/禁用符号/失败字面量）、
+# A6①②③、A19-e 全文件按持有者类型、A19-f、A3(30 行)、BL-021 字面锚点、A14 常量值、
+# A20 256/160 与 version。半修变异体应全部 FAIL（详见 README「能力边界」）。
 
 # --- 批次2 P2 文档性用例 ---
 gcc -O2 -std=gnu11 -Wall -Wextra jp_stale_seen.c -o /tmp/jp_test_bin/stale
