@@ -16,7 +16,15 @@
  *   [5] R3 统一尾部：每条 DIAG 行恰一个 day=YYYY-MM-DD hh=HH 后缀
  *       （回归锚点：20+ 处格式串补 day=%s hh=%s 却漏传实参 → -Wformat/UB）；
  *   [6] 跨日重置：diag_reset_day 清类别计数并按当前等级重设上限（非 0）；
- *   [7] diag.txt 非法值安全回落 off、恢复合法值即回 detailed（R3 §5.3/§8.2-C3）。
+ *   [7] diag.txt 非法值安全回落 off、恢复合法值即回 detailed（R3 §5.3/§8.2-C3）；
+ *   [8] F1(V9-AUD4 P2)：PLS_OVERRIDE 发射点必须走专属类别 DIAGLOG_PLS_OVERRIDE——
+ *       运行时 305× PLS_OVERRIDE 只压本类 300/日（dropped=5）、OTHER 桶零污染；
+ *       源码静态断言：唯一 PLS_OVERRIDE 发射点的调用宏必须是 DIAGLOG_PLS_OVERRIDE(
+ *       （回归锚点：:5690 曾漏接 plain DIAGLOG → cat_plsovr_dropped 恒 0、误计入 OTHER）；
+ *   [9] F2(V9-AUD4 P3)：DIAG_CAT_OTHER 桶丢弃可见——310× plain DIAGLOG（OTHER 路）
+ *       超 300/日 → cat_other_dropped=10 且计入 diag_budget；diag_stats_emit 的
+ *       DIAG_STATS 行必须含全部 7 个 cat_*_dropped 字段，cat_other_dropped 与
+ *       g_diag_cat_dropped[DIAG_CAT_OTHER] 同值（回归锚点：DIAG_STATS 曾缺该字段）。
  *
  * Build（仓库根；-DCONFIG_DIR 覆盖运行目录，daemon 侧为 #ifndef 守卫）:
  *   mkdir -p /tmp/jp_test_bin
@@ -129,6 +137,60 @@ static void write_diag_txt(const char *level) {
     fprintf(f, "level=%s\n", level);
     fclose(f);
     chmod(DIAG_CONFIG_PATH, 0644);
+}
+
+/* ---- V9-DEV-R2-FIX1 (F1/F2) 工具 ---- */
+
+/* 读 src/jetpilotd.c 全文（JP_SOURCE 优先；读不到返回 NULL，调用方必须 FAIL，
+ * 不允许静默通过——与 tests/README「源码断言读不到即 FAIL」一致）。 */
+static char *read_source(void) {
+    const char *cands[3];
+    cands[0] = getenv("JP_SOURCE");
+    cands[1] = "src/jetpilotd.c";
+    cands[2] = "../src/jetpilotd.c";
+    for (int i = 0; i < 3; i++) {
+        if (!cands[i] || !cands[i][0]) continue;
+        FILE *f = fopen(cands[i], "r");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (n <= 0) { fclose(f); continue; }
+        char *buf = malloc((size_t)n + 1);
+        if (!buf) { fclose(f); continue; }
+        size_t rd = fread(buf, 1, (size_t)n, f);
+        fclose(f);
+        buf[rd] = '\0';
+        return buf;
+    }
+    return NULL;
+}
+
+/* daemon.log 中最后一条 event=DIAG_STATS 行（写入静态缓冲；找不到返回 NULL）。 */
+static const char *stats_last_row(void) {
+    static char row[2048];
+    FILE *f = fopen(LOG_PATH, "r");
+    if (!f) return NULL;
+    char buf[2048];
+    int found = 0;
+    while (fgets(buf, sizeof(buf), f)) {
+        if (strstr(buf, "event=DIAG_STATS")) {
+            snprintf(row, sizeof(row), "%s", buf);
+            found = 1;
+        }
+    }
+    fclose(f);
+    return found ? row : NULL;
+}
+
+/* 从 DIAG_STATS 行解析 <field>= 的无符号值；缺失返回 -1。 */
+static long stats_get_field(const char *row, const char *field) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), " %s=", field);
+    const char *p = strstr(row, pat);
+    if (!p) return -1;
+    p += strlen(pat);
+    return strtol(p, NULL, 10);
 }
 
 int main(void) {
@@ -309,6 +371,134 @@ int main(void) {
     CHECK(diag_level_now() == DIAG_DETAILED, "valid level re-applied");
     CHECK(g_diag_cat_event_cap[DIAG_CAT_PLS_SKIP] == 300, "caps re-set on every level change");
     printf("[7] diag.txt invalid->off fallback + restore OK\n");
+
+    /* [8] F1(V9-AUD4 P2)：PLS_OVERRIDE 必须走专属类别 DIAG_CAT_PLS_OVERRIDE，
+     * 不得落入 OTHER（回归锚点：:5690 发射点曾漏接 plain DIAGLOG →
+     * cat_plsovr_dropped 恒 0、事件误计入 OTHER 桶共享预算）。 */
+    {
+        int budget_before = diag_budget_now();
+        unsigned other_dropped_before = g_diag_cat_dropped[DIAG_CAT_OTHER];
+        int plsovr_events_before = g_diag_cat_events[DIAG_CAT_PLS_OVERRIDE];
+        unsigned plsovr_dropped_before = g_diag_cat_dropped[DIAG_CAT_PLS_OVERRIDE];
+        for (int i = 0; i < 305; i++) {
+            char bid[32];
+            snprintf(bid, sizeof(bid), "ovr.bid%03d", i);
+            DIAGLOG_PLS_OVERRIDE(DIAG_DETAILED,
+                    "DIAG event=PLS_OVERRIDE bid=%s t=%d inactive=1/0x0 fp=%llu band=1 reassert=0 dedup_key=%s|-|override diag_dropped=%d diag_latch=%d diag_budget=%d",
+                    bid, i, (unsigned long long)i, bid,
+                    diag_dropped_now(), diag_latch_now(), diag_budget_now());
+        }
+        CHECK(g_diag_cat_events[DIAG_CAT_PLS_OVERRIDE] == plsovr_events_before + 300,
+              "PLS_OVERRIDE events capped at own 300/day (detailed)");
+        CHECK(g_diag_cat_dropped[DIAG_CAT_PLS_OVERRIDE] == plsovr_dropped_before + 5,
+              "PLS_OVERRIDE over-cap drops land in dedicated bucket (cat_plsovr_dropped)");
+        CHECK(g_diag_cat_dropped[DIAG_CAT_OTHER] == other_dropped_before,
+              "PLS_OVERRIDE never counted into OTHER bucket");
+        CHECK(diag_budget_now() == budget_before + 5,
+              "diag_budget reflects plsovr drops (non-JETSAM bucket)");
+    }
+    /* F1 回归锚点（源码静态断言）：唯一 PLS_OVERRIDE 发射点的调用宏必须是
+     * DIAGLOG_PLS_OVERRIDE(（修复前 DIAGLOG_PLS_OVERRIDE 零调用点、发射点
+     * 仍是 plain DIAGLOG(），宏漏接即 FAIL，防止后续回退。 */
+    {
+        char *src = read_source();
+        CHECK(src != NULL, "source readable for F1 static assertion (JP_SOURCE/src/../src)");
+        if (src) {
+            int fmt_count = 0;
+            const char *p = src;
+            while ((p = strstr(p, "DIAG event=PLS_OVERRIDE")) != NULL) { fmt_count++; p++; }
+            CHECK(fmt_count == 1, "exactly one PLS_OVERRIDE emit site");
+            /* 宏接通：DIAGLOG_PLS_OVERRIDE( 出现次数 ≥2（1 处 #define + ≥1 处调用；
+             * 修复前仅 1 处 = 只有定义、零调用）。 */
+            int macro_tokens = 0;
+            p = src;
+            while ((p = strstr(p, "DIAGLOG_PLS_OVERRIDE(")) != NULL) { macro_tokens++; p++; }
+            CHECK(macro_tokens >= 2, "DIAGLOG_PLS_OVERRIDE wired (>=1 call site, not macro-only)");
+            /* 发射点前最近的 DIAGLOG 调用行必须是专属宏，且不得是 plain DIAGLOG(。 */
+            const char *fmt = strstr(src, "DIAG event=PLS_OVERRIDE");
+            if (fmt) {
+                const char *ls = src, *call_line = NULL;
+                for (const char *q = src; q < fmt; q++) {
+                    if (*q == '\n') {
+                        size_t len = (size_t)(q - ls);
+                        if (len > 0 && len < 256) {
+                            char lbuf[256];
+                            memcpy(lbuf, ls, len); lbuf[len] = '\0';
+                            const char *s = lbuf;
+                            while (*s == ' ' || *s == '\t') s++;
+                            /* 仅认可执行调用行：含 DIAGLOG 与 '('，排除注释/#define 行 */
+                            if (strstr(s, "DIAGLOG") && strchr(s, '(') &&
+                                *s != '*' && *s != '/' && *s != '#') {
+                                call_line = ls;
+                            }
+                        }
+                        ls = q + 1;
+                    }
+                }
+                CHECK(call_line != NULL, "nearest DIAGLOG call line found above emit site");
+                if (call_line) {
+                    size_t len = strnlen(call_line, 255);
+                    if (len < 256) {
+                        char lbuf[256];
+                        memcpy(lbuf, call_line, len); lbuf[len] = '\0';
+                        CHECK(strstr(lbuf, "DIAGLOG_PLS_OVERRIDE(") != NULL,
+                              "PLS_OVERRIDE emit site uses DIAGLOG_PLS_OVERRIDE (F1 regression guard)");
+                        CHECK(strstr(lbuf, "DIAGLOG(") == NULL,
+                              "PLS_OVERRIDE emit site not regressed to plain DIAGLOG (F1)");
+                    }
+                }
+            }
+            free(src);
+        }
+    }
+    printf("[8] PLS_OVERRIDE dedicated category + source regression assertion OK\n");
+
+    /* [9] F2(V9-AUD4 P3)：OTHER 桶（plain DIAGLOG 路：PULSE v=2 / PLS_OVERRIDE /
+     * PLS_STAGE / PLS_SAMPLE）超限丢弃必须可见——DIAG_STATS 需含
+     * cat_other_dropped 字段且与 g_diag_cat_dropped[DIAG_CAT_OTHER] 同值
+     * （回归锚点：DIAG_STATS 曾缺该字段，OTHER 真实桶丢弃不可见）。 */
+    {
+        int budget_before = diag_budget_now();
+        unsigned other_dropped_before = g_diag_cat_dropped[DIAG_CAT_OTHER];
+        int other_events_before = g_diag_cat_events[DIAG_CAT_OTHER];
+        for (int i = 0; i < 310; i++) {
+            char bid[32];
+            snprintf(bid, sizeof(bid), "other.bid%03d", i);
+            DIAGLOG(DIAG_DETAILED,
+                    "DIAG event=PLS_SAMPLE bid=%s t1=NA t15=NA t30=NA t60=NA cpu_ms=NA dedup_key=%s|-|sample diag_dropped=%d diag_latch=%d diag_budget=%d",
+                    bid, bid, diag_dropped_now(), diag_latch_now(), diag_budget_now());
+        }
+        CHECK(g_diag_cat_events[DIAG_CAT_OTHER] == other_events_before + 300,
+              "OTHER events capped at own 300/day (detailed)");
+        CHECK(g_diag_cat_dropped[DIAG_CAT_OTHER] == other_dropped_before + 10,
+              "OTHER over-cap drops counted in g_diag_cat_dropped[DIAG_CAT_OTHER]");
+        CHECK(diag_budget_now() == budget_before + 10,
+              "diag_budget includes OTHER drops (non-JETSAM bucket)");
+        diag_stats_emit();
+        const char *row = stats_last_row();
+        CHECK(row != NULL, "DIAG_STATS row present in daemon.log");
+        if (row) {
+            CHECK(stats_get_field(row, "cat_other_dropped") ==
+                  (long)g_diag_cat_dropped[DIAG_CAT_OTHER],
+                  "DIAG_STATS cat_other_dropped == g_diag_cat_dropped[OTHER] (F2)");
+            static const char *cat_fields[7] = {
+                "cat_plsskip_dropped", "cat_plsovr_dropped", "cat_appmon_dropped",
+                "cat_cfgcircuit_dropped", "cat_jetsam_dropped",
+                "cat_diagstats_dropped", "cat_other_dropped",
+            };
+            for (int i = 0; i < 7; i++) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "DIAG_STATS emits %s (F2 attribution complete)",
+                         cat_fields[i]);
+                CHECK(stats_get_field(row, cat_fields[i]) >= 0, msg);
+            }
+            /* F1/F2 联合归因：[8] 留下的 5 次 PLS_OVERRIDE 丢弃必须出现在专属字段 */
+            CHECK(stats_get_field(row, "cat_plsovr_dropped") ==
+                  (long)g_diag_cat_dropped[DIAG_CAT_PLS_OVERRIDE],
+                  "DIAG_STATS cat_plsovr_dropped == dedicated bucket (F1+F2 attribution)");
+        }
+    }
+    printf("[9] OTHER bucket drop visible in DIAG_STATS (cat_other_dropped) OK\n");
 
     if (g_fail == 0) {
         printf("ALL v0.8.9 DIAG CHANNELS TESTS OK\n");

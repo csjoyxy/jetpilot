@@ -2944,7 +2944,7 @@ static void diag_stats_emit(void) {
     }
     int jetsam_events = g_diag_jetsam_events;   /* v0.8.8 BL-015: 独立预算占用，便于验收 */
     pthread_mutex_unlock(&s_diag_mutex);
-    jp_log_write("DIAG event=DIAG_STATS level=%s events=%lld bytes=%lu jetsam_events=%d/%d dropped=%llu diag_latch=%d diag_budget=%llu diag_jetsam_drop=%d diag_dropped=%llu cat_plsskip_dropped=%u cat_plsovr_dropped=%u cat_appmon_dropped=%u cat_cfgcircuit_dropped=%u cat_jetsam_dropped=%u cat_diagstats_dropped=%u day=%s hh=%s",
+    jp_log_write("DIAG event=DIAG_STATS level=%s events=%lld bytes=%lu jetsam_events=%d/%d dropped=%llu diag_latch=%d diag_budget=%llu diag_jetsam_drop=%d diag_dropped=%llu cat_plsskip_dropped=%u cat_plsovr_dropped=%u cat_appmon_dropped=%u cat_cfgcircuit_dropped=%u cat_jetsam_dropped=%u cat_diagstats_dropped=%u cat_other_dropped=%u day=%s hh=%s",
                  diag_level_to_str(lv),
                  (long long)events, bytes,
                  jetsam_events, DIAG_JETSAM_DAY_CAP,
@@ -2959,6 +2959,7 @@ static void diag_stats_emit(void) {
                  g_diag_cat_dropped[DIAG_CAT_CFGCIRCUIT],
                  g_diag_cat_dropped[DIAG_CAT_JETSAM],
                  g_diag_cat_dropped[DIAG_CAT_DIAGSTATS],
+                 g_diag_cat_dropped[DIAG_CAT_OTHER],
                  day, hh);
 }
 
@@ -5687,7 +5688,7 @@ static void *pulse_worker_thread(void *arg) {
     /* DIAG2: full 级 PLS_OVERRIDE / PLS_STAGE / PLS_SAMPLE 在 worker 收尾一次性
      * flush —— :3825+ 与 :4309+ 的 60s 循环内 DIAGLOG 调用恒为 0。 */
     if (diag_ovr_seen) {
-        DIAGLOG(DIAG_BASIC,
+        DIAGLOG_PLS_OVERRIDE(DIAG_BASIC,
                 "DIAG event=PLS_OVERRIDE bid=%s t=%d inactive=%d/0x%x fp=%llu band=%d reassert=%d dedup_key=%s|-|override diag_dropped=%d diag_latch=%d diag_budget=%d",
                 bid, diag_ovr_t, diag_ovr_val, (unsigned)diag_ovr_attr,
                 (unsigned long long)diag_ovr_fp, diag_ovr_band, diag_reassert_ok,
