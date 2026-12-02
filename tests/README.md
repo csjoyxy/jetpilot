@@ -22,6 +22,7 @@ theos 真实 SDK，见 `.github/workflows/build-jetpilot.yml`），也不进入 
 | `test_v087_appmon.c` | v0.8.7 APPMON（自包含逻辑模型） | 零轮询事件订阅名单过滤、空数组订阅语义、fallback 路径、慢轮与 APPMON 事件协同 |
 | `test_v088_batch1.c` | v0.8.8 第一批 + R1 返工（自包含逻辑模型 + 负向对照 + 源码静态断言） | BL-016 两处 over_thr 放行 + 25s 死线不放宽 + 原因每 bid 每天可见；BL-015 JETSAM 独立 40/日预算不挤占 PULSE 300/日；R1 P2-1 JETSAM 超限独立计数、`diag_budget` 只反映 PLS；BL-017 daymax 每 bid 每天一行且 status today 不变；`FROZEN_OBS` 只在 75/0x40\|0x80 fail-closed 时输出且不放行 kill；R2/R3 P3-b obs 环 256 槽覆盖 160 键（5 tag×32 bid）零重复；R1 P2-3 源码锚点断言——只改一处 over_restart_thr 必失败。不替代真机日志验收 |
 | `test_v089_safety_batch1.c` | v0.8.9 安全批（自包含逻辑模型 + 负向对照 + **源码切片静态断言**） | BL-021 fp 序列三态判定（近目标豁免写进函数本体、连续 2 次无降幅置位到 EOD、单次有效降幅只清连击、不读 PULSE_OVERRIDE）、`tracked_pid` 变更清三字段 + 同 pid 回前台不清 + APPMON-first 先于 pulse_round（A19-a/b/c/d/f 与 C1/C2/C3 负向对照）、配置两阶段只改本 bid 自身字段。**静态断言全部读源码切片**：A1/A2/A5 `jp_prekill_verify` 恰 1 定义 + 恰 2 调用、两调用各在按内容定位的 `kill(main_pid,SIGKILL)` 前 30 行内、函数体禁用符号 0 命中、三个失败返回字面量齐备且 `return e;`/`return errno;` 0 命中、BL-021 闸只在 `pulse_check_candidate`（其余两函数各 0、闸在 delay 之前）；A6①/② `pulse_load_config` 的 wrlock→unlock 窗口无 `s_pulse_mutex` 且清除调用恰 1 次在 unlock 之后；A6③=4；A19-e **全文件按持有者类型**扫描（helper 外 `pulse_app_state_t.tracked_pid` 直接赋值 0，rst 3 / bgkill 4 同名字段排除，空白容忍 `tracked_pid=` 亦命中）；A19-f APPMON 锁内 helper；A3 按内容定位 kill 行（窗口 30 行）；BL-021 三处字面锚点（阈值 2/2、EOD 23:59:59、`time(NULL) < unresponsive_until`）；A14 常量值（25s=25 / 95% / BAND_FREEZER=75）；A20 `state=NA` 二态渲染、obs 256 槽覆盖 160 键（5 tag×32 bid）、version 0.8.9。**已删除恒返回 0 的 `verify_pre_failopen()` 无判别力负向模型**，fail-open 负向改由源码断言判定。不替代真机日志验收 |
+| `test_v089_diag_channels.c` | V9-DEV-R2 diag 通道（**白盒** `#include "jetpilotd.c"`，需 root 落盘 daemon.log） | 分路预算（diag_set_cat_caps 随 diag_load_config/diag_reset_day 双接入点生效；500×PLS_SKIP 只压 PLS_SKIP 自己的 300/日，APPMON/JETSAM 不被挤占，dropped=203 精确）、JETSAM 独立 40/日且 `cat_jetsam_dropped` 镜像与 `diag_jetsam_drop` 分离、PLS_SKIP `(bid,bg_session,reason)` 去重（闩锁不进 diag_latch、终态 PLS_FINAL 保留且首态/终态原因齐）、APPMON 只状态变更打行 + **drain 全链路**业务 `need_bg_scan` 无条件推进（日志去重零判定副作用的负向对照：把 apply 短路在日志闸内必 FAIL）、每条 DIAG 行恰一个 `day=`/`hh=`、跨日重置（计数+预算重建）、diag.txt 非法值回落 off 且等级恢复后预算重建。含 Darwin API 链接桩（stub 头仅声明）。不替代真机日志验收 |
 
 ### v0.8.9 静态断言能力边界（据实声明）
 
@@ -96,6 +97,15 @@ gcc -O2 -std=gnu11 -Wall -Wextra test_v089_safety_batch1.c -o /tmp/jp_test_bin/v
 # 覆盖 A1/A2/A5（jp_prekill_verify 1 定义+2 调用/30 行内/禁用符号/失败字面量）、
 # A6①②③、A19-e 全文件按持有者类型、A19-f、A3(30 行)、BL-021 字面锚点、A14 常量值、
 # A20 256/160 与 version。半修变异体应全部 FAIL（详见 README「能力边界」）。
+
+# --- V9-DEV-R2 diag 通道（白盒整源码编译，需 root；CONFIG_DIR/LOG_PATH 指向临时目录） ---
+cd <仓库根>
+gcc -O1 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -DCONFIG_DIR='"/tmp/jp_diag_t"' \
+    -Itests -Isrc tests/test_v089_diag_channels.c -o /tmp/jp_test_bin/v089diag -lpthread
+sudo rm -rf /tmp/jp_diag_t && sudo /tmp/jp_test_bin/v089diag
+#                                # ALL v0.8.9 DIAG CHANNELS TESTS OK
+# TSan / ASan+UBSan 同参替换 -fsanitize=thread / -fsanitize=address,undefined 各跑一遍。
+# 注意：不要把 gcc 输出管道进 head（SIGPIPE 会留下空产物）；日志断言直接读 /tmp/jp_diag_t/daemon.log。
 
 # --- 批次2 P2 文档性用例 ---
 gcc -O2 -std=gnu11 -Wall -Wextra jp_stale_seen.c -o /tmp/jp_test_bin/stale

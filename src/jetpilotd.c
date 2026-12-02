@@ -256,6 +256,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define APPMON_RING_CAP           64
 #define APPMON_MAX_BIDS           128
 #define APPMON_BG_PENDING_MAX_SEC 3
+#define APPMON_LOG_SLOTS         128
 #define LOG_PATH     CONFIG_DIR "/daemon.log"
 #define LOG_OLD_PATH CONFIG_DIR "/daemon.log.1"
 #define LOG_MAX_BYTES (256 * 1024)
@@ -354,6 +355,17 @@ enum { DIAG_OFF = 0, DIAG_BASIC = 1, DIAG_DETAILED = 2, DIAG_FULL = 3 };
 #define DIAG_DEDUP_SLOTS  64
 #define DIAG_DEDUP_KEY_SZ 160
 #define DIAG_SKIP_LATCH_N 16
+/* 诊断类别：按路由独立预算（Req #1/#4），避免单类高频通道独占全局证据配额。 */
+enum {
+    DIAG_CAT_PLS_SKIP = 0,   /* PLS_SKIP / PLS_FINAL */
+    DIAG_CAT_PLS_OVERRIDE,   /* PULSE_OVERRIDE */
+    DIAG_CAT_APPMON,         /* APPMON 前后台状态 */
+    DIAG_CAT_JETSAM,         /* JETSAM_STATE 独立通道（40/日） */
+    DIAG_CAT_CFGCIRCUIT,     /* CFG / CIRCUIT：PLS_CFG / PLS_CIRCUIT / PLS_STATE */
+    DIAG_CAT_DIAGSTATS,      /* DIAG_STATS 汇总 */
+    DIAG_CAT_OTHER,          /* 默认路：DIAGLOG */
+    DIAG_CAT_N,
+};
 /* v0.8.8 BL-015: JETSAM_STATE 常规取证行的独立日预算。取证结论已拿到，
  * 该行不再挤占 PULSE 的 PLS_SKIP/PLS_FINAL 共享 300/日额度；
  * 40 行/日 × 最长 ~512B < 20KB，自身即有字节上界，不共用 180KB 软闸。 */
@@ -406,10 +418,9 @@ static unsigned long   g_diag_bytes     = 0;          /* 当日字节计数 (s_d
 static int             g_diag_jetsam_events = 0;      /* v0.8.8 BL-015: JETSAM_STATE 独立日计数 (s_diag_mutex) */
 /* v0.8.6 C2: 单一 dropped 拆两路——闩锁/去重抑制 vs 预算丢弃；
  * diag_dropped_now() 仍返回两者之和，兼容所有现有日志字段。
- * v0.8.8 R1 P2-1: JETSAM_STATE 独立通道的超限另计 g_diag_jetsam_dropped，
- * 不再挤进 g_diag_budget_dropped，使 diag_budget 只反映 PLS 共享路径。 */
+ * v0.8.8 R1 P2-1: JETSAM_STATE 独立通道的超限另计 g_diag_jetsam_dropped；
+ * diag_budget 按类别独立累计，只反映非 JETSAM 共享路径。 */
 static _Atomic int     g_diag_latch_suppressed = 0;  /* 闩锁/去重抑制 */
-static _Atomic int     g_diag_budget_dropped   = 0;  /* 共享 PLS 事件数/字节预算丢弃 */
 static _Atomic int     g_diag_jetsam_dropped   = 0;  /* JETSAM_STATE 独立通道超限丢弃 */
 static int             g_diag_stats_hour = -1;        /* 上次小时汇总的小时 (s_diag_mutex) */
 static char            g_diag_day[16]   = {0};        /* 当日 YYYY-MM-DD (s_diag_mutex) */
@@ -418,13 +429,32 @@ static unsigned        g_diag_dedup_head = 0;
 static diag_skip_latch_t g_diag_skip_latch[DIAG_SKIP_LATCH_N];
 static unsigned        g_diag_skip_latch_head = 0;
 
+/* 按类别独立预算（Req #1/#4）：事件计数 / 字节计数 / 超限计数。 */
+static int             g_diag_cat_events[DIAG_CAT_N] = {0};
+static unsigned long   g_diag_cat_bytes[DIAG_CAT_N] = {0};
+static _Atomic int     g_diag_cat_dropped[DIAG_CAT_N] = {0};
+static unsigned long   g_diag_cat_event_cap[DIAG_CAT_N];
+static unsigned long   g_diag_cat_byte_cap[DIAG_CAT_N];
+
 static inline int diag_level_now(void) {
     return atomic_load_explicit(&g_diag_level, memory_order_acquire);
 }
 
+/* v0.8.8 R1 P2-1: diag_budget 按类别独立累计，只反映非 JETSAM 共享路径 */
+static inline int diag_budget_now(void) {
+    /* 总预算耗尽：除 JETSAM 独立通道外的所有类别中被丢弃的事件数。 */
+    int tot = 0;
+    for (int i = 0; i < DIAG_CAT_N; i++) {
+        if (i == DIAG_CAT_JETSAM) continue;
+        tot += atomic_load_explicit(&g_diag_cat_dropped[i], memory_order_relaxed);
+    }
+    return tot;
+}
+
 static inline int diag_dropped_now(void) {
     return atomic_load_explicit(&g_diag_latch_suppressed, memory_order_relaxed) +
-           atomic_load_explicit(&g_diag_budget_dropped, memory_order_relaxed);
+           diag_budget_now() +
+           atomic_load_explicit(&g_diag_jetsam_dropped, memory_order_relaxed);
 }
 
 /* v0.8.6 C2: 分路 accessor，供新增的 diag_latch=/diag_budget= 字段使用 */
@@ -432,12 +462,10 @@ static inline int diag_latch_now(void) {
     return atomic_load_explicit(&g_diag_latch_suppressed, memory_order_relaxed);
 }
 
-static inline int diag_budget_now(void) {
-    return atomic_load_explicit(&g_diag_budget_dropped, memory_order_relaxed);
-}
+
 
 /* v0.8.8 R1 P2-1: JETSAM 独立通道超限丢弃单独读数，只用于 DIAG_STATS
- * 显式呈现；不并入 diag_budget（该字段专用于 PLS 共享路径）。 */
+ * 显式呈现；不并入 diag_budget（该字段专用于非 JETSAM 共享路径）。 */
 static inline int diag_jetsam_dropped_now(void) {
     return atomic_load_explicit(&g_diag_jetsam_dropped, memory_order_relaxed);
 }
@@ -452,14 +480,26 @@ static const char *diag_level_to_str(int lv) {
     }
 }
 
-static int diag_level_cap(int lv) {
+/* 单类别事件数上限：level 决定（basic 100 / detailed 300 / full 600）；
+ * JETSAM 固定 40/日。 */
+static unsigned long diag_cat_event_cap(int lv, int cat) {
+    if (cat == DIAG_CAT_JETSAM) return (unsigned long)DIAG_JETSAM_DAY_CAP;
     switch (lv) {
         case DIAG_BASIC:    return 100;
         case DIAG_DETAILED: return 300;
         case DIAG_FULL:     return 600;
-        case DIAG_OFF:
         default:            return 0;
     }
+}
+
+/* 按等级填充各类别预算：事件上限从 level 取，字节软上限按类别设置。 */
+static void diag_set_cat_caps(int lv) {
+    for (int i = 0; i < DIAG_CAT_N; i++) {
+        g_diag_cat_event_cap[i] = diag_cat_event_cap(lv, i);
+        g_diag_cat_byte_cap[i] = DIAG_BYTE_CAP;
+    }
+    /* JETSAM 独立 40 行/日，上限按其日计数自保，不与共享 180KB 软闸共享。 */
+    g_diag_cat_byte_cap[DIAG_CAT_JETSAM] = (unsigned long)DIAG_JETSAM_DAY_CAP * 512UL;
 }
 
 /* 相对秒 → 字符串；负值（未到达）统一记 NA */
@@ -489,8 +529,18 @@ static void diag_reset_day(void) {
     g_diag_events = 0;
     g_diag_bytes = 0;
     g_diag_jetsam_events = 0;   /* v0.8.8 BL-015: 独立预算同步跨日清零 */
+
+    /* Req #1/#4: 类别独立预算跨日同步清零并按当前等级重设上限。
+     * 上限不重设会导致 diag_set_cat_caps 之外的所有路径（如跨日首事件）
+     * 读到 0 上限，全部事件被当作超限丢弃。 */
+    memset(g_diag_cat_events, 0, sizeof(g_diag_cat_events));
+    memset(g_diag_cat_bytes, 0, sizeof(g_diag_cat_bytes));
+    for (int i = 0; i < DIAG_CAT_N; i++) {
+        atomic_store_explicit(&g_diag_cat_dropped[i], 0, memory_order_relaxed);
+    }
+    diag_set_cat_caps(diag_level_now());
+
     atomic_store_explicit(&g_diag_latch_suppressed, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_diag_budget_dropped, 0, memory_order_relaxed);
     atomic_store_explicit(&g_diag_jetsam_dropped, 0, memory_order_relaxed);  /* v0.8.8 R1 P2-1: JETSAM 超限独立计数跨日清零 */
     g_diag_stats_hour = -1;
     memset(g_diag_dedup, 0, sizeof(g_diag_dedup));
@@ -519,9 +569,31 @@ static int diag_dedup_check_locked(const char *key) {
     return 0;
 }
 
-/* 三道闸：off → 等级 → 事件数 → 字节数。格式化一次，锁内原子扣预算，锁外落盘。 */
-static void diag_log_emit(int minlv, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
-static void diag_log_emit(int minlv, const char *fmt, ...) {
+/* 去重环上的普通成员检查：命中不并入 g_diag_latch_suppressed。仅用于
+ * 同一 (bid,bg_session,原因) 的重复抑制，不把高频循环计入 diag_latch。 */
+static int diag_dedup_member_locked(const char *key) {
+    if (!key || !*key) return 0;
+    for (int i = 0; i < DIAG_DEDUP_SLOTS; i++) {
+        if (g_diag_dedup[i].key[0] && strcmp(g_diag_dedup[i].key, key) == 0) return 1;
+    }
+    return 0;
+}
+/* 去重环成员写入（新键才插入，命中不操作）。 */
+static void diag_dedup_put_locked(const char *key) {
+    if (!key || !*key) return;
+    unsigned slot = g_diag_dedup_head++ % DIAG_DEDUP_SLOTS;
+    snprintf(g_diag_dedup[slot].key, sizeof(g_diag_dedup[slot].key), "%s", key);
+    g_diag_dedup[slot].first_mono = time(NULL);
+    g_diag_dedup[slot].count = 1;
+}
+
+/* 三道闸：off → 等级 → 事件数 → 字节数。按类别独立预算（Req #1/#4）：
+ * 每类事件数/字节各自扣自本类预算，互不挤占；超限只累加 g_diag_cat_dropped。
+ * 调用方须指定本事件所属类别；JETSAM 专用通道另由 diag_log_emit_jetsam 处理。 */
+static void diag_append_day_hh(char *scratch, size_t cap, int *n_io);
+static void diag_log_emit(int minlv, int cat, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static void diag_log_emit(int minlv, int cat, const char *fmt, ...) {
     int lv = diag_level_now();
     if (lv == DIAG_OFF || lv < minlv) return;
 
@@ -532,18 +604,19 @@ static void diag_log_emit(int minlv, const char *fmt, ...) {
     va_end(ap);
     if (n < 0) return;
 
+    diag_append_day_hh(scratch, sizeof(scratch), &n);
     unsigned long bytes = (unsigned long)n + 24UL; /* 时间戳+换行 */
     int allowed = 0;
     pthread_mutex_lock(&s_diag_mutex);
-    lv = diag_level_now();
     if (lv != DIAG_OFF && lv >= minlv) {
-        if (g_diag_events >= diag_level_cap(lv)) {
-            atomic_fetch_add_explicit(&g_diag_budget_dropped, 1, memory_order_relaxed);
-        } else if (g_diag_bytes + bytes > DIAG_BYTE_CAP) {
-            atomic_fetch_add_explicit(&g_diag_budget_dropped, 1, memory_order_relaxed);
+        unsigned long cap = g_diag_cat_event_cap[cat];
+        if ((unsigned long)g_diag_cat_events[cat] >= cap) {
+            atomic_fetch_add_explicit(&g_diag_cat_dropped[cat], 1, memory_order_relaxed);
+        } else if (g_diag_cat_bytes[cat] + bytes > g_diag_cat_byte_cap[cat]) {
+            atomic_fetch_add_explicit(&g_diag_cat_dropped[cat], 1, memory_order_relaxed);
         } else {
-            g_diag_events++;
-            g_diag_bytes += bytes;
+            g_diag_cat_events[cat]++;
+            g_diag_cat_bytes[cat] += bytes;
             allowed = 1;
         }
     }
@@ -554,18 +627,46 @@ static void diag_log_emit(int minlv, const char *fmt, ...) {
     }
 }
 
-/* 唯一 DIAG 输出宏：off/低等级时短路，绝不求值可变参数；底层仍走 jp_log_write，与 g_loglevel 无关。 */
-#define DIAGLOG(minlv, ...) do { \
+/* 唯一 DIAG 输出宏：off/低等级时短路，绝不求值可变参数；底层仍走 jp_log_write，与 g_loglevel 无关。
+ * 按类别分路：DIAGLOG 默认 OTHER 路；PLS_APPMON/CFGCIRCUIT 专用变体。 */
+#define DIAGLOG_CAT(minlv, cat, ...) do { \
     if (diag_level_now() >= (minlv)) { \
-        diag_log_emit((minlv), __VA_ARGS__); \
+        diag_log_emit((minlv), (cat), __VA_ARGS__); \
     } \
 } while (0)
+#define DIAGLOG(minlv, ...) DIAGLOG_CAT((minlv), DIAG_CAT_OTHER, __VA_ARGS__)
+#define DIAGLOG_PLS_SKIP(minlv, ...) DIAGLOG_CAT((minlv), DIAG_CAT_PLS_SKIP, __VA_ARGS__)
+#define DIAGLOG_PLS_OVERRIDE(minlv, ...) DIAGLOG_CAT((minlv), DIAG_CAT_PLS_OVERRIDE, __VA_ARGS__)
+#define DIAGLOG_CFGCIRCUIT(minlv, ...) DIAGLOG_CAT((minlv), DIAG_CAT_CFGCIRCUIT, __VA_ARGS__)
 
-/* v0.8.8 BL-015 / R1 P2-1: JETSAM_STATE 专用输出通道——等级闸与 off 语义不变，
- * 但事件数只扣 g_diag_jetsam_events / DIAG_JETSAM_DAY_CAP，不碰
- * g_diag_events / g_diag_bytes（即不再挤占 PULSE PLS_SKIP/PLS_FINAL 的
- * 共享 300/日与 180KB）。超限只累加独立的 g_diag_jetsam_dropped：
- * 不再误计 g_diag_budget_dropped，使 DIAG_STATS diag_budget 真实反映 PLS 路径。 */
+#define DIAGLOG_APPMON(minlv, ...) DIAGLOG_CAT((minlv), DIAG_CAT_APPMON, __VA_ARGS__)
+
+/* DIAG 事件行统一尾部（R3 2.3）：day=<YYYY-MM-DD> hh=<HH>。
+ * 集中在 diag_log_emit / diag_log_emit_jetsam 落盘前补齐，调用点不再各自拼
+ * day/hh 实参——此前 20+ 处格式串补了 day=%s hh=%s 却漏传实参（-Wformat 全量
+ * 报警 + 运行期读野参数），且共享静态缓冲存在线程竞态。缓冲改为调用栈局部；
+ * 已含 " day=" 的行（如 DIAG_STATS 自带）不重复追加。 */
+static void diag_append_day_hh(char *scratch, size_t cap, int *n_io) {
+    if (!scratch || !n_io || *n_io < 0 || cap < 2) return;
+    if (strstr(scratch, " day=") != NULL) return;
+    time_t t = time(NULL);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    char tail[40];
+    int tn = snprintf(tail, sizeof(tail), " day=%04d-%02d-%02d hh=%02d",
+                      lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour);
+    if (tn <= 0) return;
+    size_t len = strnlen(scratch, cap - 1);
+    if (len + (size_t)tn >= cap) return;   /* 无余量：保持原样，不截断既有字段 */
+    memcpy(scratch + len, tail, (size_t)tn + 1);
+    *n_io = (int)(len + (size_t)tn);
+}
+
+/* v0.8.8 BL-015 / R1 P2-1: JETSAM_STATE 专用输出通道——事件数只扣
+ * g_diag_jetsam_events / DIAG_JETSAM_DAY_CAP，不占任何类别共享预算；
+ * 超限只累加独立的 g_diag_jetsam_dropped（同步镜像到
+ * g_diag_cat_dropped[DIAG_CAT_JETSAM] 供 DIAG_STATS 按类别子字段展示）；
+ * diag_budget 来自非 JETSAM 类别累计，不被 PLS 共享预算污染。 */
 static void diag_log_emit_jetsam(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void diag_log_emit_jetsam(const char *fmt, ...) {
     if (diag_level_now() < DIAG_DETAILED) return;
@@ -576,11 +677,13 @@ static void diag_log_emit_jetsam(const char *fmt, ...) {
     va_end(ap);
     if (n < 0) return;
 
+    diag_append_day_hh(scratch, sizeof(scratch), &n);
     int allowed = 0;
     pthread_mutex_lock(&s_diag_mutex);
     if (diag_level_now() >= DIAG_DETAILED) {
         if (g_diag_jetsam_events >= DIAG_JETSAM_DAY_CAP) {
             atomic_fetch_add_explicit(&g_diag_jetsam_dropped, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_diag_cat_dropped[DIAG_CAT_JETSAM], 1, memory_order_relaxed);
         } else {
             g_diag_jetsam_events++;
             allowed = 1;
@@ -1914,6 +2017,16 @@ static unsigned        s_appmon_count = 0;
 static int             s_appmon_pipe_pending = 0;
 static unsigned long   s_appmon_dropped = 0;
 static int             g_appmon_pipe[2] = { -1, -1 };
+
+/* APPMON 状态变更去重：同一 (bid,pid,state) 连续/重复事件不重打日志。 */
+typedef struct {
+    pid_t       pid;
+    char        bid[128];
+    uint32_t    state;
+    int         used;
+} appmon_log_slot_t;
+static appmon_log_slot_t g_appmon_log_state[APPMON_LOG_SLOTS];
+static unsigned        g_appmon_log_state_head = 0;
 static int             g_appmon_active = 0;
 
 static void appmon_drain_pipe(void) {
@@ -2804,7 +2917,7 @@ static int jp_config_open(const char *path, jp_file_stamp_t *stamp, const char *
 }
 
 /* DIAG2: 小时级统计汇总行。不经 DIAGLOG（不占用事件预算），仅按等级 gate；
- * 落盘仍走 jp_log_write，共享 daemon.log 轮转。 */
+ * 落盘仍走 jp_log_write，共享 daemon.log 轮转。按类别独立预算（Req #1/#4）。 */
 static void diag_stats_emit(void) {
     int lv = diag_level_now();
     if (lv == DIAG_OFF) return;
@@ -2823,15 +2936,30 @@ static void diag_stats_emit(void) {
     if (g_diag_day[0] == '\0' || strcmp(g_diag_day, day) != 0) {
         snprintf(g_diag_day, sizeof(g_diag_day), "%s", day);
     }
-    int events = g_diag_events;
-    unsigned long bytes = g_diag_bytes;
+    long long events = 0;
+    unsigned long bytes = 0;
+    for (int i = 0; i < DIAG_CAT_N; i++) {
+        events += g_diag_cat_events[i];
+        bytes += g_diag_cat_bytes[i];
+    }
     int jetsam_events = g_diag_jetsam_events;   /* v0.8.8 BL-015: 独立预算占用，便于验收 */
-    int dropped = diag_dropped_now();
     pthread_mutex_unlock(&s_diag_mutex);
-    jp_log_write("DIAG event=DIAG_STATS level=%s events=%d bytes=%lu jetsam_events=%d/%d dropped=%d diag_latch=%d diag_budget=%d diag_jetsam_drop=%d day=%s hh=%s",
-                 diag_level_to_str(lv), events, bytes, jetsam_events, DIAG_JETSAM_DAY_CAP,
-                 dropped, diag_latch_now(), diag_budget_now(),
-                 diag_jetsam_dropped_now(), day, hh);
+    jp_log_write("DIAG event=DIAG_STATS level=%s events=%lld bytes=%lu jetsam_events=%d/%d dropped=%llu diag_latch=%d diag_budget=%llu diag_jetsam_drop=%d diag_dropped=%llu cat_plsskip_dropped=%u cat_plsovr_dropped=%u cat_appmon_dropped=%u cat_cfgcircuit_dropped=%u cat_jetsam_dropped=%u cat_diagstats_dropped=%u day=%s hh=%s",
+                 diag_level_to_str(lv),
+                 (long long)events, bytes,
+                 jetsam_events, DIAG_JETSAM_DAY_CAP,
+                 (unsigned long long)diag_dropped_now(),
+                 diag_latch_now(),
+                 (unsigned long long)diag_budget_now(),
+                 diag_jetsam_dropped_now(),
+                 (unsigned long long)diag_dropped_now(),
+                 g_diag_cat_dropped[DIAG_CAT_PLS_SKIP],
+                 g_diag_cat_dropped[DIAG_CAT_PLS_OVERRIDE],
+                 g_diag_cat_dropped[DIAG_CAT_APPMON],
+                 g_diag_cat_dropped[DIAG_CAT_CFGCIRCUIT],
+                 g_diag_cat_dropped[DIAG_CAT_JETSAM],
+                 g_diag_cat_dropped[DIAG_CAT_DIAGSTATS],
+                 day, hh);
 }
 
 /* DIAG2: 感知 diag.txt 变更并解析等级。
@@ -2883,7 +3011,7 @@ static void diag_load_config(void) {
          * 保持上一合法等级；stamp 已推进，下一轮不会重复打日志。 */
         if (jp_diag_config_precheck(DIAG_CONFIG_PATH) != 0) {
             int cur_lv = diag_level_now();
-            DIAGLOG(DIAG_BASIC,
+            DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
                     "DIAG event=PLS_CFG reason=diag_cfg_rejected from=%s to=%s file=ok diag_dropped=%d diag_latch=%d diag_budget=%d",
                     diag_level_to_str(cur_lv), diag_level_to_str(cur_lv), diag_dropped_now(), diag_latch_now(), diag_budget_now());
             return;
@@ -2921,7 +3049,12 @@ static void diag_load_config(void) {
     int old = diag_level_now();
     if (new_level != old) {
         atomic_store_explicit(&g_diag_level, new_level, memory_order_release);
-        DIAGLOG(DIAG_BASIC,
+        /* Req #1/#4: 等级切换即重设类别独立预算（boot 首次非 off、用户改档均经此点）；
+         * caps 写入持 s_diag_mutex，与 diag_log_emit 锁内读取互斥。 */
+        pthread_mutex_lock(&s_diag_mutex);
+        diag_set_cat_caps(new_level);
+        pthread_mutex_unlock(&s_diag_mutex);
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
                 "DIAG event=PLS_CFG reason=%s from=%s to=%s file=%s diag_dropped=%d diag_latch=%d diag_budget=%d",
                 reason, diag_level_to_str(old), diag_level_to_str(new_level),
                 file_state, diag_dropped_now(), diag_latch_now(), diag_budget_now());
@@ -3436,7 +3569,7 @@ static int pulse_load_config(void) {
         JPLOG(JP_INFO, "%-6s cfg rules=%d file=%s",
               "PLS", nparsed, file_absent ? "absent" : "ok");
         /* DIAG2: 配置变更观测行；basic 起输出，仅在 changed==1 命中 */
-        DIAGLOG(DIAG_BASIC,
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
                 "DIAG event=PLS_CFG reason=cfg_change file=%s rules=%d dedup_key=-|-|cfg diag_dropped=%d diag_latch=%d diag_budget=%d",
                 file_absent ? "absent" : "ok", nparsed, diag_dropped_now(), diag_latch_now(), diag_budget_now());
         for (int i = 0; i < nparsed; i++) {
@@ -3839,10 +3972,20 @@ static void diag_skip_note(const char *bid, int bg_seq, const char *reason,
                 dropped_snap = diag_dropped_now();
             }
         } else if (!new_session) {
-            atomic_fetch_add_explicit(&g_diag_latch_suppressed, 1, memory_order_relaxed);
+            /* 同一 (bid,bg_session) 内重复原因：按 (bid,bg_session,reason) 去重，
+             * 仅首次发行；重复不计入 diag_latch，避免高频循环（如
+             * delay_not_met 每轮打一次）把 diag_latch 撞到 300+（先满先丢）。 */
+            snprintf(key, sizeof(key), "skip|%s|%d|%s", bid, bg_seq, reason);
+            if (!diag_dedup_member_locked(key)) {
+                diag_dedup_put_locked(key);
+                emit_kind = 1;
+                dropped_snap = diag_dropped_now();
+            }
         } else {
-            snprintf(key, sizeof(key), "%s|%d|%s", bid, bg_seq, reason);
-            if (!diag_dedup_check_locked(key)) {
+            /* 新会话首次记录本原因（首因）。 */
+            snprintf(key, sizeof(key), "skip|%s|%d|%s", bid, bg_seq, reason);
+            if (!diag_dedup_member_locked(key)) {
+                diag_dedup_put_locked(key);
                 emit_kind = 1;
                 dropped_snap = diag_dropped_now();
             }
@@ -3855,11 +3998,11 @@ static void diag_skip_note(const char *bid, int bg_seq, const char *reason,
     char s_elapsed[16];
     diag_sec_str(s_elapsed, sizeof(s_elapsed), elapsed);
     if (emit_kind == 2) {
-        DIAGLOG(DIAG_DETAILED,
+        DIAGLOG_PLS_SKIP(DIAG_DETAILED,
                 "DIAG event=PLS_FINAL bid=%s bg_session=%d first=%s reason=%s round=%d elapsed=%s band=%d dedup_key=%s diag_dropped=%d diag_latch=%d diag_budget=%d",
                 bid, bg_seq, first_copy, reason, round, s_elapsed, (int)band, key, dropped_snap, diag_latch_now(), diag_budget_now());
     } else {
-        DIAGLOG(DIAG_DETAILED,
+        DIAGLOG_PLS_SKIP(DIAG_DETAILED,
                 "DIAG event=PLS_SKIP bid=%s reason=%s bg_session=%d round=%d elapsed=%s band=%d dedup_key=%s diag_dropped=%d diag_latch=%d diag_budget=%d",
                 bid, reason, bg_seq, round, s_elapsed, (int)band, key, dropped_snap, diag_latch_now(), diag_budget_now());
     }
@@ -4540,13 +4683,13 @@ static void pulse_note_restore_failed(const char *bid, pid_t pid, const char *re
             st->restore_tripped_today = 1;
             JPLOG(JP_WARN, "%-6s RESTORE_CIRCUIT_OPEN app=%s pid=%d streak=%d last=%s -> no new watermark today",
                   "PLS", bid, (int)pid, st->restore_fail_streak, reason ? reason : "");
-            DIAGLOG(DIAG_BASIC,
+            DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
                     "DIAG event=PLS_CIRCUIT bid=%s reason=open streak=%d dedup_key=%s|-|circuit_open diag_dropped=%d diag_latch=%d diag_budget=%d",
                     bid, st->restore_fail_streak, bid, diag_dropped_now(), diag_latch_now(), diag_budget_now());
         } else {
             JPLOG(JP_WARN, "%-6s RESTORE_WARN_STREAK app=%s pid=%d streak=%d last=%s",
                   "PLS", bid, (int)pid, st->restore_fail_streak, reason ? reason : "");
-            DIAGLOG(DIAG_BASIC,
+            DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
                     "DIAG event=PLS_CIRCUIT bid=%s reason=warn_streak streak=%d dedup_key=%s|-|circuit_warn diag_dropped=%d diag_latch=%d diag_budget=%d",
                     bid, st->restore_fail_streak, bid, diag_dropped_now(), diag_latch_now(), diag_budget_now());
         }
@@ -4564,7 +4707,7 @@ static void pulse_note_restore_ok(const char *bid) {
     if (st && st->restore_fail_streak != 0) {
         st->restore_fail_streak = 0;
         JPLOG(JP_INFO, "%-6s RESTORE_WARN_STREAK cleared app=%s", "PLS", bid);
-        DIAGLOG(DIAG_BASIC,
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
                 "DIAG event=PLS_CIRCUIT bid=%s reason=cleared streak=0 dedup_key=%s|-|circuit_cleared diag_dropped=%d diag_latch=%d diag_budget=%d",
                 bid, bid, diag_dropped_now(), diag_latch_now(), diag_budget_now());
     }
@@ -4839,7 +4982,7 @@ static void pulse_startup_recovery(void) {
     struct stat dir_st;
     if (lstat(CONFIG_DIR, &dir_st) != 0 || S_ISLNK(dir_st.st_mode) || !S_ISDIR(dir_st.st_mode)) {
         JPLOG(JP_WARN, "%-6s state_invalid reason=dir_symlink path=%s", "PLS", PULSE_STATE_PATH);
-        DIAGLOG(DIAG_BASIC, "DIAG event=PLS_STATE reason=dir_symlink dedup_key=-|-|dir_symlink diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC, "DIAG event=PLS_STATE reason=dir_symlink dedup_key=-|-|dir_symlink diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
         g_pulse_corrupt_state = 1;
         g_pulse_corrupt_bid[0] = '\0';
         pulse_log_today_pulsed_bids();
@@ -4856,7 +4999,7 @@ static void pulse_startup_recovery(void) {
         file_st.st_uid != geteuid() || (file_st.st_mode & 0777) != 0600) {
         unlink(PULSE_STATE_PATH);
         JPLOG(JP_WARN, "%-6s state_invalid reason=file_attr path=%s", "PLS", PULSE_STATE_PATH);
-        DIAGLOG(DIAG_BASIC, "DIAG event=PLS_STATE reason=file_attr dedup_key=-|-|file_attr diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC, "DIAG event=PLS_STATE reason=file_attr dedup_key=-|-|file_attr diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
         g_pulse_corrupt_state = 1;
         g_pulse_corrupt_bid[0] = '\0';
         pulse_log_today_pulsed_bids();
@@ -4867,7 +5010,7 @@ static void pulse_startup_recovery(void) {
     if (pulse_load_trusted_state_file(0, NULL, &st) != 0 || st.pid <= 0) {
         unlink(PULSE_STATE_PATH);
         JPLOG(JP_WARN, "%-6s state_invalid reason=parse_fail path=%s", "PLS", PULSE_STATE_PATH);
-        DIAGLOG(DIAG_BASIC, "DIAG event=PLS_STATE reason=parse_fail dedup_key=-|-|parse_fail diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC, "DIAG event=PLS_STATE reason=parse_fail dedup_key=-|-|parse_fail diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
         g_pulse_corrupt_state = 1;
         if (st.bid[0] != '\0') {
             snprintf(g_pulse_corrupt_bid, sizeof(g_pulse_corrupt_bid), "%s", st.bid);
@@ -4884,7 +5027,7 @@ static void pulse_startup_recovery(void) {
         /* 进程已经没了 */
         unlink(PULSE_STATE_PATH);
         JPLOG(JP_INFO, "%-6s state_cleanup pid=%d reason=process_gone", "PLS", st.pid);
-        DIAGLOG(DIAG_BASIC, "DIAG event=PLS_STATE reason=process_gone dedup_key=-|-|process_gone diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC, "DIAG event=PLS_STATE reason=process_gone dedup_key=-|-|process_gone diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
         return;
     }
 
@@ -4892,7 +5035,7 @@ static void pulse_startup_recovery(void) {
         /* pid 对不上 (pid 已被其他进程复用) */
         unlink(PULSE_STATE_PATH);
         JPLOG(JP_INFO, "%-6s state_cleanup pid=%d reason=pid_reused", "PLS", st.pid);
-        DIAGLOG(DIAG_BASIC, "DIAG event=PLS_STATE reason=pid_reused dedup_key=-|-|pid_reused diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC, "DIAG event=PLS_STATE reason=pid_reused dedup_key=-|-|pid_reused diag_dropped=%d diag_latch=%d diag_budget=%d", diag_dropped_now(), diag_latch_now(), diag_budget_now());
         return;
     }
 
@@ -4902,7 +5045,7 @@ static void pulse_startup_recovery(void) {
     pulse_do_restore(st.pid, bid, verdict_str, sizeof(verdict_str));
     JPLOG(JP_INFO, "%-6s crash_recovered pid=%d bid=%s verdict=%s",
           "PLS", st.pid, bid, verdict_str[0] ? verdict_str : "RESTORE_OK");
-    DIAGLOG(DIAG_BASIC, "DIAG event=PLS_STATE reason=crash_recovered bid=%s dedup_key=%s|-|crash_recovered diag_dropped=%d diag_latch=%d diag_budget=%d",
+    DIAGLOG_CFGCIRCUIT(DIAG_BASIC, "DIAG event=PLS_STATE reason=crash_recovered bid=%s dedup_key=%s|-|crash_recovered diag_dropped=%d diag_latch=%d diag_budget=%d",
             bid, bid, diag_dropped_now(), diag_latch_now(), diag_budget_now());
     pulse_clear_state_file(st.pid);
 }
@@ -4999,7 +5142,7 @@ static void *pulse_worker_thread(void *arg) {
     pthread_mutex_unlock(&s_pulse_mutex);
     if (restore_tripped) {
         JPLOG(JP_INFO, "PULSE_CIRCUIT_SKIP app=%s pid=%d reason=restore_streak", bid, (int)pid);
-        DIAGLOG(DIAG_BASIC,
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
                 "DIAG event=PLS_CIRCUIT bid=%s reason=skip streak=%d dedup_key=%s|-|circuit_skip diag_dropped=%d diag_latch=%d diag_budget=%d",
                 bid, diag_rst_streak, bid, diag_dropped_now(), diag_latch_now(), diag_budget_now());
         diag_skip_note(bid, diag_bg_seq, DSK_RESTORE_TRIPPED, diag_round, -1, diag_band_in);
@@ -5594,7 +5737,7 @@ static void *pulse_worker_thread(void *arg) {
                                      ? "circuit_escalated" : "circuit_cooldown";
             const char *log_tag = (st->circuit_level == CIRCUIT_ESCALATED) ? "escalated" : "cooldown";
             JPLOG(JP_WARN, "%-6s circuit_%s app=%s pid=%d reason=gone", "PLS", log_tag, bid, (int)pid);
-            DIAGLOG(DIAG_BASIC,
+            DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
                     "DIAG event=PLS_CIRCUIT bid=%s reason=%s streak=%d dedup_key=%s|-|%s diag_dropped=%d diag_latch=%d diag_budget=%d",
                     bid, cir_reason, st->restore_fail_streak, bid, dedup_tail, diag_dropped_now(), diag_latch_now(), diag_budget_now());
 
@@ -8414,13 +8557,50 @@ static void appmon_init(void) {
 #endif
 }
 
+/* APPMON 状态变更去重：同一 (bid,pid,state) 连续/重复事件不重打日志（Req #3）。 */
+static int appmon_should_log_node(const appmon_event_t *ev) {
+    if (!ev || ev->bid[0] == '\0') return 0;
+    pthread_mutex_lock(&s_appmon_mutex);
+    appmon_log_slot_t *slot = NULL;
+    for (int i = 0; i < APPMON_LOG_SLOTS; i++) {
+        if (g_appmon_log_state[i].used && g_appmon_log_state[i].pid == ev->pid &&
+            strcmp(g_appmon_log_state[i].bid, ev->bid) == 0) {
+            slot = &g_appmon_log_state[i];
+            break;
+        }
+    }
+    int changed = 0;
+    if (!slot) {
+        for (int i = 0; i < APPMON_LOG_SLOTS; i++) {
+            if (!g_appmon_log_state[i].used) { slot = &g_appmon_log_state[i]; break; }
+        }
+        if (!slot) {
+            slot = &g_appmon_log_state[g_appmon_log_state_head++ % APPMON_LOG_SLOTS];
+        }
+        slot->used = 1;
+        slot->pid = ev->pid;
+    }
+    if (slot->state != ev->state || strcmp(slot->bid, ev->bid) != 0) changed = 1;
+    rst_str_copy(slot->bid, sizeof(slot->bid), ev->bid);
+    slot->state = ev->state;
+    pthread_mutex_unlock(&s_appmon_mutex);
+    return changed;
+}
+
 static void appmon_apply_single_event(const appmon_event_t *ev, const char *today_str,
                                       int from_seed, int *need_bg_scan_io) {
     if (!ev || ev->bid[0] == '\0') return;
 
-    if (!from_seed) {
-        DIAGLOG(DIAG_DETAILED, "DIAG event=APPMON bid=%s pid=%d bks_state=%u",
-                ev->bid, (int)ev->pid, (unsigned)ev->state);
+    /* Req #3 / R3 1.1：APPMON 诊断行只在 (bid,pid) 状态变更时打
+     * （bks_state 8/4/2 每次转换只记一次），重复/轮询取值不再打行；
+     * 状态处理逻辑在下方无条件执行，日志去重零判定副作用。
+     * seed 重建（from_seed=1）不打行，但也不占去重槽，首个真实事件照常出观察行。 */
+    if (!from_seed && appmon_should_log_node(ev)) {
+        DIAGLOG_APPMON(DIAG_DETAILED,
+                "DIAG event=APPMON bid=%s pid=%d bks_state=%u dedup_key=apm|%s|%d|%u diag_dropped=%d diag_latch=%d diag_budget=%d",
+                ev->bid, (int)ev->pid, (unsigned)ev->state,
+                ev->bid, (int)ev->pid, (unsigned)ev->state,
+                diag_dropped_now(), diag_latch_now(), diag_budget_now());
     }
 
     if (ev->state == JP_BKS_STATE_FOREGROUND && ev->pid > 0) {
@@ -8548,6 +8728,8 @@ static int appmon_drain_events(int *need_bg_scan_out) {
 
     int need_bg = 0;
     for (unsigned i = 0; i < n; i++) {
+        /* 业务处理无条件执行：日志去重（Req #3）只是观测语义，
+         * 绝不短路 APPMON 的 bgkill/pulse 状态推进（日志零判定副作用）。 */
         appmon_apply_single_event(&batch[i], today_str, 0, &need_bg);
     }
     if (need_bg_scan_out) *need_bg_scan_out = need_bg;
