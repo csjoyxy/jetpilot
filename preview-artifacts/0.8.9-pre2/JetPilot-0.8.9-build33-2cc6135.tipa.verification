@@ -1,0 +1,8 @@
+STATUS: VERIFIED
+TIPA_PATH: src/JetPilot.tipa
+TIPA_SIZE: 449942
+TIPA_SHA256: bae7608f552577d0e82e5aae41fb57426e44d18afae30818e068194626d4d0c1
+CODESIGN_WARNINGS: jetpilotd: WARN: /var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/jp_pkg_2oy32fcp/Payload/JetPilot.app/jetpilotd: code object is not signed at all; JetPilot: WARN: /var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/jp_pkg_2oy32fcp/Payload/JetPilot.app/JetPilot: code object is not signed at all
+FAILURES: NONE
+BINARY_JETPILOTD_CDS: 2
+BINARY_JETPILOT_CDS: 2
