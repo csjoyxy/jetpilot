@@ -271,6 +271,8 @@ static void reset_pulse_gate_fixture(time_t now_mono) {
     st->bg_start_mono = now_mono - 2;
     st->last_fg_seen_mono = now_mono - 2;
     st->first_bg_seen_mono = now_mono - 2;
+    pulse_get_local_date_str(st->day_date, sizeof(st->day_date));
+    pulse_get_local_date_str(g_pulse_global_today_date, sizeof(g_pulse_global_today_date));
     g_pulse_global_today_count = 0;
     g_pulse_ctrl_global_today_count = 0;
 }
@@ -328,6 +330,18 @@ static void test_pulse_next_wait_ms_gate(void) {
     wms = pulse_next_wait_ms(mono, 60, &open);
     CHECK(open == 0 && wms == 60000, "global cap hit closes gate");
 
+    /* Cross-day stale yesterday caps must NOT close new day gate before slow scan reset */
+    reset_pulse_gate_fixture(mono);
+    rst_str_copy(g_pulse_app_states[0].day_date, sizeof(g_pulse_app_states[0].day_date), "2000-01-01");
+    rst_str_copy(g_pulse_global_today_date, sizeof(g_pulse_global_today_date), "2000-01-01");
+    g_pulse_app_states[0].day_count = 6;
+    g_pulse_app_states[0].ctrl_day_count = PULSE_CTRL_APP_DAYMAX;
+    g_pulse_app_states[0].restore_tripped_today = 1;
+    g_pulse_global_today_count = PULSE_GLOBAL_DAYMAX;
+    g_pulse_ctrl_global_today_count = PULSE_CTRL_GLOBAL_DAYMAX;
+    wms = pulse_next_wait_ms(mono, 60, &open);
+    CHECK(open == 1 && wms <= 5000, "cross-day stale caps keep new-day fast gate open");
+
     printf("[3] pulse_next_wait_ms gate closing OK\n");
 }
 
@@ -341,6 +355,8 @@ static void test_appmon_slow_bgkill_only(void) {
     g_npulse_rules = 0;
     g_restart_cfg_file_absent = 1;
     g_nrestart_rules = 0;
+    g_nprotect = 0;
+    g_ndemote = 0;
 
     CHECK(appmon_is_slow_bgkill_only("com.lili.jetbrowser") == 0,
           "empty bgkill rules returns 0");
@@ -387,6 +403,23 @@ static void test_appmon_slow_bgkill_only(void) {
           "restart rule triggers normal bg scan");
     g_nrestart_rules = 0;
     g_restart_cfg_file_absent = 1;
+
+    /* Protect / demote bid rules disqualify slow-bgkill-only skip */
+    g_nprotect = 1;
+    memset(&g_protect[0], 0, sizeof(g_protect[0]));
+    g_protect[0].is_bid = 1;
+    rst_str_copy(g_protect[0].frag, sizeof(g_protect[0].frag), "bid:com.lili.jetbrowser");
+    CHECK(appmon_is_slow_bgkill_only("com.lili.jetbrowser") == 0,
+          "bgkill + protect same bid triggers normal bg scan");
+    g_nprotect = 0;
+
+    g_ndemote = 1;
+    memset(&g_demote[0], 0, sizeof(g_demote[0]));
+    g_demote[0].is_bid = 1;
+    rst_str_copy(g_demote[0].frag, sizeof(g_demote[0].frag), "bid:com.lili.jetbrowser");
+    CHECK(appmon_is_slow_bgkill_only("com.lili.jetbrowser") == 0,
+          "bgkill + demote same bid triggers normal bg scan");
+    g_ndemote = 0;
 
     /* Runtime appmon_apply_single_event verification */
     appmon_event_t fg_ev = {.mono = 4900, .pid = 3001, .state = JP_BKS_STATE_FOREGROUND};
@@ -459,21 +492,23 @@ static void test_restart_assert_config_and_gate(void) {
 
     /* Kill-gate equivalence matching restart_round(): */
     int legacy_band40 = jp_kill_allowed_with_state(40, 0, 1, "com.example.legacy", 4001) ||
-                        (g_restart_rules[0].allow_assert && 40 < BAND_PROTECT_DEFAULT);
+                        (g_restart_rules[0].allow_assert && 40 >= BAND_IDLE && 40 < BAND_PROTECT_DEFAULT);
     int legacy_frozen_assert = jp_kill_allowed_with_state(75, 0x46, 1, "com.example.legacy", 4001) ||
-                               (g_restart_rules[0].allow_assert && 75 < BAND_PROTECT_DEFAULT);
+                               (g_restart_rules[0].allow_assert && 75 >= BAND_IDLE && 75 < BAND_PROTECT_DEFAULT);
     int miwatch_band40 = jp_kill_allowed_with_state(40, 0, 1, "com.xiaomi.miwatch.pro", 4002) ||
-                         (g_restart_rules[1].allow_assert && 40 < BAND_PROTECT_DEFAULT);
+                         (g_restart_rules[1].allow_assert && 40 >= BAND_IDLE && 40 < BAND_PROTECT_DEFAULT);
     int miwatch_frozen_assert = jp_kill_allowed_with_state(75, 0x46, 1, "com.xiaomi.miwatch.pro", 4002) ||
-                                (g_restart_rules[1].allow_assert && 75 < BAND_PROTECT_DEFAULT);
+                                (g_restart_rules[1].allow_assert && 75 >= BAND_IDLE && 75 < BAND_PROTECT_DEFAULT);
     int miwatch_fg = jp_kill_allowed_with_state(BAND_FOREGROUND, 0, 1, "com.xiaomi.miwatch.pro", 4002) ||
-                     (g_restart_rules[1].allow_assert && BAND_FOREGROUND < BAND_PROTECT_DEFAULT);
+                     (g_restart_rules[1].allow_assert && BAND_FOREGROUND >= BAND_IDLE && BAND_FOREGROUND < BAND_PROTECT_DEFAULT);
+    int miwatch_neg_sentinel = (g_restart_rules[1].allow_assert && (-1) >= BAND_IDLE && (-1) < BAND_PROTECT_DEFAULT);
 
     CHECK(legacy_band40 == 0 && legacy_frozen_assert == 0,
           "default rules remain fail-closed at band=40 and band=75 state=0x46");
     CHECK(miwatch_band40 == 1 && miwatch_frozen_assert == 1,
           "opted-in assert=1 rule passes band=40 and band=75 state=0x46");
     CHECK(miwatch_fg == 0, "assert=1 never touches foreground (>= BAND_PROTECT_DEFAULT)");
+    CHECK(miwatch_neg_sentinel == 0, "assert=1 stays fail-closed on negative sentinel band=-1");
 
     unlink(RESTART_CONFIG_PATH);
     printf("[5] restart assert=0|1 config parsing & gating OK\n");
@@ -540,8 +575,12 @@ static void test_worker_model_and_source_anchors(void) {
               "worker uses PULSE_REASSERT_MAX_COUNT");
         CHECK(range_has(wb, we, "!is_suspended"),
               "worker skips reassert when JP_MEMSTAT_SUSPENDED");
-        CHECK(range_has(wb, we, "loop_props_ok && !reasserted_this_sec"),
-              "worker guards stage2 escalation with loop_props_ok && !reasserted_this_sec");
+        CHECK(range_has(wb, we, "diag_reassert_ok = 0;"),
+              "worker resets diag_reassert_ok on each override");
+        CHECK(range_has(wb, we, "have_rule && rule_snap.enabled &&"),
+              "worker requires active rule before reasserting");
+        CHECK(range_has(wb, we, "escalate_attempts < 3 && loop_props_ok && !reasserted_this_sec"),
+              "worker guards stage2 escalation with attempts/props/reassert check");
         CHECK(range_has(wb, we, "calc_pulse_limit_stage2("),
               "worker invokes calc_pulse_limit_stage2");
         CHECK(range_has(wb, we, "PULSE_ESCALATE app=%s"),
@@ -550,6 +589,17 @@ static void test_worker_model_and_source_anchors(void) {
               "worker fp_final falls back to last_fp");
         CHECK(range_has(wb, we, "if (judge == PD_NO_DROP && !short_sys_ovr)"),
               "worker exempts short_sys_ovr on PD_NO_DROP while keeping PD_VALID_DROP clear");
+        {
+            const char *esc_beg = strstr(wb, "proc_identity_t esc_ident;");
+            const char *p_set = esc_beg ? strstr(esc_beg, "pulse_set_memlimit_props(pid, &esc_props)") : NULL;
+            const char *p_rb = esc_beg ? strstr(esc_beg, "rb2.memlimit_inactive == (int32_t)L2") : NULL;
+            const char *p_esc = esc_beg ? strstr(esc_beg, "escalated = 1;") : NULL;
+            const char *p_log = esc_beg ? strstr(esc_beg, "PULSE_ESCALATE app=%s") : NULL;
+            CHECK(esc_beg && p_set && p_rb && p_esc && p_log &&
+                  !range_has(esc_beg, p_set, "escalated = 1;") &&
+                  p_set < p_rb && p_rb < p_esc && p_esc < p_log && p_log < we,
+                  "worker sets escalated = 1 only after Stage-2 write + readback verification");
+        }
 
         const char *nb = NULL, *ne = NULL;
         CHECK(fn_slice(jsrc, "static int pulse_next_wait_ms(", &nb, &ne),
@@ -558,14 +608,18 @@ static void test_worker_model_and_source_anchors(void) {
               "pulse_next_wait_ms checks unresponsive_until");
         CHECK(range_has(nb, ne, "ctrl_slots_avail"),
               "pulse_next_wait_ms checks ctrl_slots_avail");
+        CHECK(range_has(nb, ne, "app_same_day") &&
+              range_has(nb, ne, "global_same_day") &&
+              range_has(nb, ne, "eff_restore_tripped"),
+              "pulse_next_wait_ms evaluates cross-day caps safely");
 
         const char *rb = NULL, *re = NULL;
         CHECK(fn_slice(jsrc, "static void restart_round(", &rb, &re),
               "locate restart_round");
-        CHECK(range_has(rb, re, "rule->allow_assert && sys_band < BAND_PROTECT_DEFAULT"),
-              "restart_round honors allow_assert on main check");
-        CHECK(range_has(rb, re, "rule->allow_assert && rechk_nat < BAND_PROTECT_DEFAULT"),
-              "restart_round honors allow_assert on pre-kill recheck");
+        CHECK(range_has(rb, re, "rule->allow_assert && sys_band >= BAND_IDLE && sys_band < BAND_PROTECT_DEFAULT"),
+              "restart_round honors [BAND_IDLE, BAND_PROTECT_DEFAULT) for allow_assert main check");
+        CHECK(range_has(rb, re, "rule->allow_assert && rechk_nat >= BAND_IDLE && rechk_nat < BAND_PROTECT_DEFAULT"),
+              "restart_round honors [BAND_IDLE, BAND_PROTECT_DEFAULT) for allow_assert recheck");
         CHECK(range_has(rb, re, "strcmp(skip_reason, \"band\") == 0 && fp_mb <= (uint64_t)rule->thr_mb"),
               "restart_round suppresses below-thr skip=band spam");
         free(jsrc);

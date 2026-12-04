@@ -5307,7 +5307,8 @@ static void *pulse_worker_thread(void *arg) {
     int ovr_read_fail = 0;
     int reassert_count = 0;
     int reassert_val = -1; /* -1: NA, 0: ok=0, 1: ok=1 */
-    int escalated = 0;     /* v0.8.9 Build 34: Stage-2 90% CRITICAL 收紧只执行一次 */
+    int escalated = 0;     /* v0.8.9 Build 34/35: Stage-2 90% CRITICAL 仅在写入+回读确认成功后置 1 */
+    int escalate_attempts = 0; /* 失败重试上限 3 次，防异常状态下空转刷系统调用 */
     int32_t expected_inactive = (int32_t)L;
     uint64_t last_fp = fp0;
     int last_sec = 0;
@@ -5411,6 +5412,7 @@ static void *pulse_worker_thread(void *arg) {
             diag_ovr_attr = (int)ovr_attr;
             diag_ovr_fp = fp_ovr;
             diag_ovr_band = (int)band;
+            diag_reassert_ok = 0;
 
             /* 计算从窗口开始到现在的 cpu_ms */
             uint64_t now_cpu = 0;
@@ -5441,7 +5443,8 @@ static void *pulse_worker_thread(void *arg) {
             uint64_t target_mb = have_rule ? (uint64_t)rule_snap.target_mb : 0;
             int is_suspended = (band_ok && (live_state & JP_MEMSTAT_SUSPENDED) != 0);
 
-            if (reassert_count < PULSE_REASSERT_MAX_COUNT &&
+            if (have_rule && rule_snap.enabled &&
+                reassert_count < PULSE_REASSERT_MAX_COUNT &&
                 !is_suspended &&
                 ovr_t <= PULSE_REASSERT_MAX_SEC &&
                 band >= BAND_IDLE &&
@@ -5530,9 +5533,9 @@ static void *pulse_worker_thread(void *arg) {
             break;
         }
 
-        /* v0.8.9 Build 34 Stage-2 升级：t>=5s 仍活跃 (cpu_ms>0, 非 SUSPENDED) 且降幅 <=5MB，
-         * 一次性试探收紧至 90% CRITICAL (calc_pulse_limit_stage2)，严守 <95% 高水位护栏 */
-        if (!escalated && loop_props_ok && !reasserted_this_sec &&
+        /* v0.8.9 Build 34/35 Stage-2 升级：t>=5s 仍活跃 (cpu_ms>0, 非 SUSPENDED) 且降幅 <=5MB，
+         * 试探收紧至 90% CRITICAL (calc_pulse_limit_stage2)，仅写入并回读确认成功后置位 escalated=1（失败最多重试 3 次），严守 <95% 高水位护栏 */
+        if (!escalated && escalate_attempts < 3 && loop_props_ok && !reasserted_this_sec &&
             sec >= PULSE_ESCALATE_SEC && sec < 60 && cur_fp > pulse_target_mb) {
             int64_t cur_drop = (int64_t)fp0 - (int64_t)cur_fp;
             if (cur_drop <= 5) {
@@ -5554,7 +5557,7 @@ static void *pulse_worker_thread(void *arg) {
                     }
                     if (L2 < L && cur_fp * 100 < (uint64_t)PULSE_GUARD_PCT * L2) {
                         proc_identity_t esc_ident;
-                        escalated = 1;
+                        escalate_attempts++;
                         if (pulse_get_proc_identity(pid, &esc_ident) == 0 &&
                             pulse_compare_proc_identity(&ident, &esc_ident)) {
                             memorystatus_memlimit_properties_t esc_props = loop_props;
@@ -5570,6 +5573,7 @@ static void *pulse_worker_thread(void *arg) {
                                         rb2_act_fatal == exp2_act_fatal &&
                                         rb2.memlimit_inactive == (int32_t)L2 &&
                                         rb2_inact_fatal == 0) {
+                                        escalated = 1;
                                         L = L2;
                                         expected_inactive = (int32_t)L2;
                                         JPLOG(JP_INFO, "PULSE_ESCALATE app=%s pid=%d t=%d fp=%llu L=%llu",
@@ -5616,24 +5620,23 @@ static void *pulse_worker_thread(void *arg) {
         memorystatus_memlimit_properties_t pre_restore;
         if (pulse_get_memlimit_props(pid, &pre_restore) == 0 &&
             pre_restore.memlimit_inactive != expected_inactive) {
-            if (ovr_t < 0) {
-                ovr_t = (last_sec > 0) ? last_sec : 1;
-                ovr_val = pre_restore.memlimit_inactive;
-                ovr_attr = pre_restore.memlimit_inactive_attr;
-                fp_ovr = last_fp;
-                int32_t band = -1;
-                pulse_get_cur_priority(pid, &band);
-                JPLOG(JP_INFO, "PULSE_OVERRIDE app=%s pid=%d t=%d inactive=%d/0x%x fp=%llu band=%d",
-                      bid, (int)pid, ovr_t, ovr_val, ovr_attr,
-                      (unsigned long long)fp_ovr, (int)band);
-                /* DIAG2: 收尾统一输出 PLS_OVERRIDE（此处不在 60s 循环内） */
-                diag_ovr_seen = 1;
-                diag_ovr_t = ovr_t;
-                diag_ovr_val = ovr_val;
-                diag_ovr_attr = (int)ovr_attr;
-                diag_ovr_fp = fp_ovr;
-                diag_ovr_band = (int)band;
-            }
+            ovr_t = (last_sec > 0) ? last_sec : 1;
+            ovr_val = pre_restore.memlimit_inactive;
+            ovr_attr = pre_restore.memlimit_inactive_attr;
+            fp_ovr = last_fp;
+            int32_t band = -1;
+            pulse_get_cur_priority(pid, &band);
+            JPLOG(JP_INFO, "PULSE_OVERRIDE app=%s pid=%d t=%d inactive=%d/0x%x fp=%llu band=%d",
+                  bid, (int)pid, ovr_t, ovr_val, ovr_attr,
+                  (unsigned long long)fp_ovr, (int)band);
+            /* DIAG2: 收尾统一输出 PLS_OVERRIDE（此处不在 60s 循环内） */
+            diag_ovr_seen = 1;
+            diag_ovr_t = ovr_t;
+            diag_ovr_val = ovr_val;
+            diag_ovr_attr = (int)ovr_attr;
+            diag_ovr_fp = fp_ovr;
+            diag_ovr_band = (int)band;
+            diag_reassert_ok = 0;
             if (cpu_calc_ok && cpu_ms == 0) {
                 end_reason = "SUSPENDED";
             } else {
@@ -6526,11 +6529,21 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
 
     int open = 0;
     time_t wall_now = time(NULL);
+    struct tm tm_now;
+    char today_str[16];
+    localtime_r(&wall_now, &tm_now);
+    strftime(today_str, sizeof(today_str), "%Y-%m-%d", &tm_now);
     pthread_mutex_lock(&s_pulse_mutex);
+    int global_same_day = (g_pulse_global_today_date[0] != '\0' &&
+                           strcmp(g_pulse_global_today_date, today_str) == 0);
+    int eff_global_day_count = global_same_day ? g_pulse_global_today_count : 0;
+    int eff_ctrl_global_day_count = global_same_day ? g_pulse_ctrl_global_today_count : 0;
     for (int i = 0; i < g_npulse_app_states; i++) {
         pulse_app_state_t *st = &g_pulse_app_states[i];
+        int app_same_day = (st->day_date[0] != '\0' && strcmp(st->day_date, today_str) == 0);
+        int eff_restore_tripped = app_same_day ? st->restore_tripped_today : 0;
         if (st->pulsed_this_bg || st->ctrl_this_bg || st->pulse_late_this_bg ||
-            st->suspended_this_bg || st->restore_tripped_today) {
+            st->suspended_this_bg || eff_restore_tripped) {
             st->appmon_bg_pending_mono = 0;
             continue;
         }
@@ -6551,7 +6564,7 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
             st->appmon_bg_pending_mono = 0;
             continue;
         }
-        /* v0.8.9 Build 34: 处于 unresponsive 当日停用期，或命中全局/单 App 频控且无对照组配额时，
+        /* v0.8.9 Build 34/35: 处于 unresponsive 当日停用期，或命中经跨日校准后的全局/单 App 频控且无对照组配额时，
          * 不开启 5s 快轮巡检门控，避免后台高频无意义唤醒 */
         if (st->unresponsive && wall_now < st->unresponsive_until) {
             st->appmon_bg_pending_mono = 0;
@@ -6560,13 +6573,15 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
         time_t max_eval_mono = (st->in_bg && st->bg_start_mono > 0)
                                ? (st->bg_start_mono + PULSE_DEADLINE_BG_SEC)
                                : (now_mono + PULSE_DEADLINE_BG_SEC);
+        int eff_day_count = app_same_day ? st->day_count : 0;
+        int eff_ctrl_day_count = app_same_day ? st->ctrl_day_count : 0;
         int cooldown_hit = (st->last_pulse_mono > 0 &&
                             (max_eval_mono - st->last_pulse_mono) < (time_t)rule->n_min * 60);
-        int daymax_hit = (st->day_count >= rule->daymax);
-        int global_hit = (g_pulse_global_today_count >= PULSE_GLOBAL_DAYMAX);
+        int daymax_hit = (eff_day_count >= rule->daymax);
+        int global_hit = (eff_global_day_count >= PULSE_GLOBAL_DAYMAX);
         int ctrl_slots_avail = (!global_hit &&
-                                st->ctrl_day_count < PULSE_CTRL_APP_DAYMAX &&
-                                g_pulse_ctrl_global_today_count < PULSE_CTRL_GLOBAL_DAYMAX);
+                                eff_ctrl_day_count < PULSE_CTRL_APP_DAYMAX &&
+                                eff_ctrl_global_day_count < PULSE_CTRL_GLOBAL_DAYMAX);
         if (global_hit || ((cooldown_hit || daymax_hit) && !ctrl_slots_avail)) {
             st->appmon_bg_pending_mono = 0;
             continue;
@@ -7415,7 +7430,7 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
         if (!skip_reason &&
             !jp_kill_allowed_with_state(sys_band, main_state, main_state_known,
                                         rule->bid, main_pid) &&
-            !(rule->allow_assert && sys_band < BAND_PROTECT_DEFAULT)) {
+            !(rule->allow_assert && sys_band >= BAND_IDLE && sys_band < BAND_PROTECT_DEFAULT)) {
             skip_reason = "band";
             r_state->sample_count = 0;
         }
@@ -7500,7 +7515,7 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
             }
             int32_t rechk_nat = jp_natural_band(main_pid, rechk_band);
             if (!jp_kill_allowed_with_state(rechk_nat, rechk_state, 1, rule->bid, main_pid) &&
-                !(rule->allow_assert && rechk_nat < BAND_PROTECT_DEFAULT)) {
+                !(rule->allow_assert && rechk_nat >= BAND_IDLE && rechk_nat < BAND_PROTECT_DEFAULT)) {
                 r_state->sample_count = 0;
                 restart_log_skip(rule, r_state, "band", rechk_nat, now_mono);
                 continue;
@@ -8701,7 +8716,7 @@ static int appmon_should_log_node(const appmon_event_t *ev) {
     return changed;
 }
 
-/* v0.8.9 Build 34: 若 bid 仅有启用的慢速 bgkill (min>0) 规则，且无启用的 pulse 或 restart 规则，
+/* v0.8.9 Build 34/35: 若 bid 仅有启用的慢速 bgkill (min>0) 规则，且无启用的 pulse、restart 或 protect/demote 规则，
  * APPMON 退后台事件不触发突发全表慢轮扫描（直接刷新 bgkill 后台计时即可）。 */
 static int appmon_is_slow_bgkill_only(const char *bid) {
     if (!bid || !bid[0] || g_bgkill_cfg_file_absent || !g_bgkill_master || g_nbgkill_rules <= 0) {
@@ -8729,6 +8744,18 @@ static int appmon_is_slow_bgkill_only(const char *bid) {
             if (strcmp(g_restart_rules[i].bid, bid) == 0) {
                 return 0;
             }
+        }
+    }
+    for (int i = 0; i < g_nprotect; i++) {
+        if (g_protect[i].is_bid && strncmp(g_protect[i].frag, "bid:", 4) == 0 &&
+            strcmp(g_protect[i].frag + 4, bid) == 0) {
+            return 0;
+        }
+    }
+    for (int i = 0; i < g_ndemote; i++) {
+        if (g_demote[i].is_bid && strncmp(g_demote[i].frag, "bid:", 4) == 0 &&
+            strcmp(g_demote[i].frag + 4, bid) == 0) {
+            return 0;
         }
     }
     return 1;
