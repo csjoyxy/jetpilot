@@ -1623,6 +1623,7 @@ static const NSInteger kRestartLowThrWarnMB = 100;
 @property (nonatomic, assign) NSInteger bg;         // 秒, 60 ~ 7200
 @property (nonatomic, assign) NSInteger max;        // 每天最多几次, 1 ~ 10
 @property (nonatomic, assign) NSInteger relaunch;   // 0 或 1
+@property (nonatomic, assign) NSInteger allowAssert;// 0 或 1（允许后台断言态如蓝牙 40/75 档重启）
 @property (nonatomic, assign) BOOL isEnabled;       // YES=生效, NO=#off
 @property (nonatomic, assign) BOOL isDuplicate;     // 重复规则标记
 @property (nonatomic, copy) NSString *displayName;  // App 显示名称
@@ -1724,8 +1725,8 @@ static const NSInteger kRestartLowThrWarnMB = 100;
             if (t.length > 0) [tokens addObject:t];
         }
 
-        // C1 规范：每行 bid:<bid> thr=<MB> bg=<s> max=<n> relaunch=<0|1>，严格恰好 5 个 token
-        if (tokens.count != 5 || ![tokens[0] hasPrefix:@"bid:"]) {
+        // C1 规范：每行 bid:<bid> thr=<MB> bg=<s> max=<n> relaunch=<0|1> [assert=<0|1>]
+        if ((tokens.count != 5 && tokens.count != 6) || ![tokens[0] hasPrefix:@"bid:"]) {
             JPRestartLine *l = [JPRestartLine new];
             l.isUnknownOrComment = YES;
             l.rawText = rawLine;
@@ -1742,11 +1743,11 @@ static const NSInteger kRestartLowThrWarnMB = 100;
             continue;
         }
 
-        BOOL hasThr = NO, hasBg = NO, hasMax = NO, hasRelaunch = NO;
-        NSInteger valThr = 0, valBg = 0, valMax = 0, valRelaunch = 0;
+        BOOL hasThr = NO, hasBg = NO, hasMax = NO, hasRelaunch = NO, hasAllowAssert = NO;
+        NSInteger valThr = 0, valBg = 0, valMax = 0, valRelaunch = 0, valAllowAssert = 0;
         BOOL bad = NO;
 
-        for (int k = 1; k < 5; k++) {
+        for (NSUInteger k = 1; k < tokens.count; k++) {
             NSString *tok = tokens[k];
             NSRange eq = [tok rangeOfString:@"="];
             if (eq.location == NSNotFound || eq.location == 0 || eq.location == tok.length - 1) {
@@ -1779,6 +1780,10 @@ static const NSInteger kRestartLowThrWarnMB = 100;
                 if (hasRelaunch || (v != 0 && v != 1)) { bad = YES; break; }
                 valRelaunch = (NSInteger)v;
                 hasRelaunch = YES;
+            } else if ([key isEqualToString:@"assert"]) {
+                if (hasAllowAssert || (v != 0 && v != 1)) { bad = YES; break; }
+                valAllowAssert = (NSInteger)v;
+                hasAllowAssert = YES;
             } else {
                 bad = YES;
                 break;
@@ -1799,6 +1804,7 @@ static const NSInteger kRestartLowThrWarnMB = 100;
         r.bg = valBg;
         r.max = valMax;
         r.relaunch = valRelaunch;
+        r.allowAssert = valAllowAssert;
         r.isEnabled = !isOff;
         r.lineIndex = (NSInteger)cfg.lines.count;
 
@@ -1952,6 +1958,9 @@ static const NSInteger kRestartLowThrWarnMB = 100;
             }
             [rLine appendFormat:@"bid:%@ thr=%ld bg=%ld max=%ld relaunch=%ld",
              r.bid, (long)r.thr, (long)r.bg, (long)r.max, (long)r.relaunch];
+            if (r.allowAssert == 1) {
+                [rLine appendString:@" assert=1"];
+            }
             [outputLines addObject:rLine];
             l.rawText = rLine; // 沿用 0.7.3 保存逻辑：更新 rawText
         }
@@ -7290,8 +7299,9 @@ static BOOL JPWaitForDaemonExit(pid_t pid) {
         [NSString stringWithFormat:@"%ld分", (long)(self.rule.bg / 60)] :
         [NSString stringWithFormat:@"%ld秒", (long)self.rule.bg];
     NSString *relaunchStr = (self.rule.relaunch == 1) ? @"自动拉起" : @"不拉起";
-    self.paramLabel.text = [NSString stringWithFormat:@"%ld MB · 后台 %@ · 每天 %ld 次 · %@",
-                            (long)self.rule.thr, bgStr, (long)self.rule.max, relaunchStr];
+    NSString *assertStr = (self.rule.allowAssert == 1) ? @" · 含后台断言" : @"";
+    self.paramLabel.text = [NSString stringWithFormat:@"%ld MB · 后台 %@ · 每天 %ld 次 · %@%@",
+                            (long)self.rule.thr, bgStr, (long)self.rule.max, relaunchStr, assertStr];
     [self addSubview:self.paramLabel];
 
     self.statusLabel = [UILabel new];
@@ -7547,6 +7557,7 @@ static BOOL JPWaitForDaemonExit(pid_t pid) {
 @property (nonatomic, assign) BOOL bgEdited;
 @property (nonatomic, assign) NSInteger currentMax;
 @property (nonatomic, assign) BOOL relaunch;
+@property (nonatomic, assign) BOOL allowAssert;
 @property (nonatomic, assign) BOOL isEnabled;
 @property (nonatomic, copy) NSString *currentDisplayName;
 @property (nonatomic, assign) uint64_t memcapMB;
@@ -7573,6 +7584,7 @@ static BOOL JPWaitForDaemonExit(pid_t pid) {
 
     self.currentMax = (self.rule.max >= 1 && self.rule.max <= 10) ? self.rule.max : 3;
     self.relaunch = (self.rule.relaunch == 1);
+    self.allowAssert = (self.rule.allowAssert == 1);
     self.isEnabled = self.rule.isEnabled;
     self.currentDisplayName = self.rule.displayName ?: @"";
 
@@ -7643,6 +7655,7 @@ static BOOL JPWaitForDaemonExit(pid_t pid) {
     }
     self.rule.max = self.currentMax;
     self.rule.relaunch = self.relaunch ? 1 : 0;
+    self.rule.allowAssert = self.allowAssert ? 1 : 0;
     self.rule.isEnabled = self.isEnabled;
     self.rule.displayName = self.currentDisplayName;
 
@@ -7672,7 +7685,7 @@ static BOOL JPWaitForDaemonExit(pid_t pid) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 3;
     if (section == 1) return 1;
-    if (section == 2) return 4;
+    if (section == 2) return 5;
     if (section == 3) return 1;
     return 0;
 }
@@ -7705,7 +7718,7 @@ static BOOL JPWaitForDaemonExit(pid_t pid) {
             }
         } else {
             label.textColor = UIColor.secondaryLabelColor;
-            label.text = @"守护进程在后台定时检测内存；满足后台驻留时长且超限时将触发终止与拉起。";
+            label.text = @"守护进程在后台定时检测内存；满足后台驻留时长且超限时将触发终止与拉起。开启「允许后台断言态重启」后，含后台保活/蓝牙断言的进程也将触发重启（前台绝不触碰）。";
         }
         [footer addSubview:label];
         [NSLayoutConstraint activateConstraints:@[
@@ -7805,7 +7818,7 @@ static BOOL JPWaitForDaemonExit(pid_t pid) {
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             }
             return cell;
-        } else {
+        } else if (indexPath.row == 3) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.textLabel.text = @"终止后自动拉起";
@@ -7818,6 +7831,21 @@ static BOOL JPWaitForDaemonExit(pid_t pid) {
             sw.on = self.relaunch;
             sw.enabled = self.isEnabled;
             [sw addTarget:self action:@selector(relaunchSwitchToggled:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+            return cell;
+        } else {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"允许后台断言态重启";
+            if (!self.isEnabled) {
+                cell.textLabel.textColor = UIColor.secondaryLabelColor;
+            } else {
+                cell.textLabel.textColor = UIColor.labelColor;
+            }
+            UISwitch *sw = [UISwitch new];
+            sw.on = self.allowAssert;
+            sw.enabled = self.isEnabled;
+            [sw addTarget:self action:@selector(allowAssertSwitchToggled:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
             return cell;
         }
@@ -7853,6 +7881,10 @@ static BOOL JPWaitForDaemonExit(pid_t pid) {
 
 - (void)relaunchSwitchToggled:(UISwitch *)sender {
     self.relaunch = sender.isOn;
+}
+
+- (void)allowAssertSwitchToggled:(UISwitch *)sender {
+    self.allowAssert = sender.isOn;
 }
 
 - (void)promptEditThreshold {
