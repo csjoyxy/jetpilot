@@ -48,8 +48,18 @@ done
 # If no explicit artifact provided and not skipped, auto-detect built tipa in src/
 # 预审 L9: 若本地自动探测到 src/JetPilot.tipa 但比源文件旧，打 [WARN] stale artifact, skipped 并跳过
 if [ -z "$ARTIFACT_PATH" ] && [ "$SKIP_ARTIFACT" -eq 0 ] && [ -f "$REPO_ROOT/src/JetPilot.tipa" ]; then
-    if [ "$REPO_ROOT/src/JetPilot.tipa" -ot "$REPO_ROOT/src/jetpilotd.c" ] || \
-       [ "$REPO_ROOT/src/JetPilot.tipa" -ot "$REPO_ROOT/src/app/main.m" ]; then
+    stale=0
+    if [ "$REPO_ROOT/src/JetPilot.tipa" -ot "$REPO_ROOT/src/jetpilotd.c" ]; then
+        stale=1
+    else
+        for src_file in "$REPO_ROOT"/src/app/*.m "$REPO_ROOT"/src/app/*.h; do
+            if [ -e "$src_file" ] && [ "$REPO_ROOT/src/JetPilot.tipa" -ot "$src_file" ]; then
+                stale=1
+                break
+            fi
+        done
+    fi
+    if [ "$stale" -eq 1 ]; then
         echo "[WARN] stale artifact, skipped: src/JetPilot.tipa is older than source files"
     else
         ARTIFACT_PATH="$REPO_ROOT/src/JetPilot.tipa"

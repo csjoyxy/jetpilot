@@ -50,7 +50,10 @@ jobs:
           xcrun -sdk iphoneos clang -arch arm64 -O2 -Wall -fobjc-arc \
             -miphoneos-version-min=15.0 \
             -DJP_COMMIT=\"${{ env.JP_COMMIT }}\" \
+            -Iapp \
             -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
+            app/JPModels.m app/JPDaemonManager.m app/JPSharedViews.m \
+            app/JPMainTabVC.m app/JPRestartPulseTabVC.m app/JPBgKillTabVC.m \
             app/main.m -o JetPilot
           ldid -Sentitlements-app.plist JetPilot
 
