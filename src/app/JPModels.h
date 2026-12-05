@@ -69,6 +69,7 @@ extern const NSInteger kRestartLowThrWarnMB;
 @property (nonatomic, copy) NSArray<JPBandsProcess *> *processes;
 @property (nonatomic, assign) BOOL timedOut;
 + (void)requestSnapshotWithCompletion:(void (^)(JPBandsSnapshot *snapshot))completion;
++ (JPBandsSnapshot *)parseSnapshotContent:(NSString *)content expectedToken:(NSString *)expectedToken;
 - (JPBandsProcess *)bestProcessForBundleId:(NSString *)bundleId;
 @end
 

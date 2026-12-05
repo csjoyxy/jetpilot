@@ -103,6 +103,7 @@
 @property (nonatomic, copy) NSString *logLevel;
 @property (nonatomic, copy) void (^onLogLevelChanged)(NSString *newLevel);
 @property (nonatomic, strong) UIButton *levelButton;
+- (void)updateLevelMenu;
 @end
 
 @interface JPProcessBandsViewController : UIViewController <UITableViewDataSource, UITableViewDelegate>
