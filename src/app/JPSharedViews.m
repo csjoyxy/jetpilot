@@ -2210,7 +2210,8 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
 }
 
 - (void)exportLogs {
-    if (self.presentedViewController) return;
+    if (self.isExporting || self.presentedViewController) return;
+    self.isExporting = YES;
 
     UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     [spinner startAnimating];
@@ -2312,16 +2313,13 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
 
+            strongSelf.isExporting = NO;
             strongSelf.exportItem.customView = nil;
             strongSelf.exportItem.title = @"导出";
 
             if (zipOk) {
-                // 分享成功时，分享项只有一个 zip
-                UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:zipPath]] applicationActivities:nil];
-                if (avc.popoverPresentationController) {
-                    avc.popoverPresentationController.barButtonItem = strongSelf.exportItem;
-                }
-                [strongSelf presentViewController:avc animated:YES completion:nil];
+                UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[[NSURL fileURLWithPath:zipPath]] asCopy:YES];
+                [strongSelf presentViewController:picker animated:YES completion:nil];
             } else {
                 // 打包失败：不要悄悄退回零散文件，弹窗显示「打包失败：<错误描述>」，提供「改为分享单个文件」和「取消」两个选项，并把错误写进 App 侧日志或复制到剪贴板
                 NSString *errDesc = zipErr.localizedDescription ?: @"未知错误";
@@ -2337,11 +2335,8 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
                     [alert addAction:[UIAlertAction actionWithTitle:@"改为分享单个文件"
                                                               style:UIAlertActionStyleDefault
                                                             handler:^(UIAlertAction * _Nonnull action) {
-                        UIActivityViewController *fallbackAvc = [[UIActivityViewController alloc] initWithActivityItems:fileURLs applicationActivities:nil];
-                        if (fallbackAvc.popoverPresentationController) {
-                            fallbackAvc.popoverPresentationController.barButtonItem = strongSelf.exportItem;
-                        }
-                        [strongSelf presentViewController:fallbackAvc animated:YES completion:nil];
+                        UIDocumentPickerViewController *fallbackPicker = [[UIDocumentPickerViewController alloc] initForExportingURLs:fileURLs asCopy:YES];
+                        [strongSelf presentViewController:fallbackPicker animated:YES completion:nil];
                     }]];
                 }
                 [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];

@@ -103,6 +103,7 @@
 @property (nonatomic, copy) NSString *logLevel;
 @property (nonatomic, copy) void (^onLogLevelChanged)(NSString *newLevel);
 @property (nonatomic, strong) UIButton *levelButton;
+@property (nonatomic, assign) BOOL isExporting;
 - (void)updateLevelMenu;
 @end
 
