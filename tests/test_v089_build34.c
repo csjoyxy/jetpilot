@@ -284,7 +284,7 @@ static void test_pulse_next_wait_ms_gate(void) {
 
     /* Normal active bg opens gate <= 5000ms */
     reset_pulse_gate_fixture(mono);
-    wms = pulse_next_wait_ms(mono, 60, &open);
+    wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 1 && wms <= 5000, "eligible bg opens fast gate");
 
     /* Unresponsive within active until window closes gate */
@@ -292,7 +292,7 @@ static void test_pulse_next_wait_ms_gate(void) {
     g_pulse_app_states[0].unresponsive = 1;
     g_pulse_app_states[0].unresponsive_until = wall + 3600;
     g_pulse_app_states[0].appmon_bg_pending_mono = mono;
-    wms = pulse_next_wait_ms(mono, 60, &open);
+    wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 0 && wms == 60000 && g_pulse_app_states[0].appmon_bg_pending_mono == 0,
           "active unresponsive closes fast gate and clears pending");
 
@@ -300,34 +300,34 @@ static void test_pulse_next_wait_ms_gate(void) {
     reset_pulse_gate_fixture(mono);
     g_pulse_app_states[0].unresponsive = 1;
     g_pulse_app_states[0].unresponsive_until = wall - 5;
-    wms = pulse_next_wait_ms(mono, 60, &open);
+    wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 1 && wms <= 5000, "expired unresponsive reopens fast gate");
 
     /* Cooldown hit WITH ctrl slots keeps gate open for control group */
     reset_pulse_gate_fixture(mono);
     g_pulse_app_states[0].last_pulse_mono = mono - 60; /* < 15*60 even +25s */
     g_pulse_app_states[0].ctrl_day_count = 0;
-    wms = pulse_next_wait_ms(mono, 60, &open);
+    wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 1 && wms <= 5000, "cooldown hit with ctrl quota keeps gate open");
 
     /* Cooldown hit WITHOUT per-app ctrl slots closes gate */
     reset_pulse_gate_fixture(mono);
     g_pulse_app_states[0].last_pulse_mono = mono - 60;
     g_pulse_app_states[0].ctrl_day_count = PULSE_CTRL_APP_DAYMAX;
-    wms = pulse_next_wait_ms(mono, 60, &open);
+    wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 0 && wms == 60000, "cooldown hit with exhausted app ctrl quota closes gate");
 
     /* Daymax hit WITHOUT global ctrl slots closes gate */
     reset_pulse_gate_fixture(mono);
     g_pulse_app_states[0].day_count = 6;
     g_pulse_ctrl_global_today_count = PULSE_CTRL_GLOBAL_DAYMAX;
-    wms = pulse_next_wait_ms(mono, 60, &open);
+    wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 0 && wms == 60000, "daymax hit with exhausted global ctrl quota closes gate");
 
     /* Global cap hit always closes gate */
     reset_pulse_gate_fixture(mono);
     g_pulse_global_today_count = PULSE_GLOBAL_DAYMAX;
-    wms = pulse_next_wait_ms(mono, 60, &open);
+    wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 0 && wms == 60000, "global cap hit closes gate");
 
     /* Cross-day stale yesterday caps must NOT close new day gate before slow scan reset */
@@ -339,7 +339,7 @@ static void test_pulse_next_wait_ms_gate(void) {
     g_pulse_app_states[0].restore_tripped_today = 1;
     g_pulse_global_today_count = PULSE_GLOBAL_DAYMAX;
     g_pulse_ctrl_global_today_count = PULSE_CTRL_GLOBAL_DAYMAX;
-    wms = pulse_next_wait_ms(mono, 60, &open);
+    wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 1 && wms <= 5000, "cross-day stale caps keep new-day fast gate open");
 
     printf("[3] pulse_next_wait_ms gate closing OK\n");

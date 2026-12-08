@@ -429,7 +429,7 @@ static void prop_e_next_wait_ms_random(void) {
         }
 
         int open = -1;
-        int wms = pulse_next_wait_ms(now_mono, default_secs, &open);
+        int wms = pulse_next_wait_ms(now_mono, default_secs, &open, NULL);
         CHECK_PROP(wms >= 1 && wms <= default_secs * 1000,
                    "pulse_next_wait_ms always within [1, default_secs * 1000]");
         CHECK_PROP(open == 0 || open == 1, "gate_open_out is boolean 0 or 1");

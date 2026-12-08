@@ -855,8 +855,24 @@ static void diag_jetsam_state_note(pid_t pid, const char *bid, int32_t band,
 static const char *proc_label_log(const char *path);  /* 前置声明：act_log_success 在其定义前调用 */
 static pthread_mutex_t s_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+#ifdef JP_TEST_LOG_SINK
+static void jp_test_log_sink(const char *line);
+#endif
+
 static void jp_log_write(const char *fmt, ...) {
     pthread_mutex_lock(&s_log_mutex);
+#ifdef JP_TEST_LOG_SINK
+    {
+        char tbuf[1024];
+        va_list tap;
+        va_start(tap, fmt);
+        vsnprintf(tbuf, sizeof(tbuf), fmt, tap);
+        va_end(tap);
+        jp_test_log_sink(tbuf);
+        pthread_mutex_unlock(&s_log_mutex);
+        return;
+    }
+#endif
     /* INT1：日志路径先过安全前置校验——symlink/非普通文件/非 root 属主/
      * 组或其他可写时直接拒绝写入（也不轮转），绝不回退 fopen。 */
     if (jp_secure_precheck(LOG_PATH) != 0) {
@@ -1692,9 +1708,48 @@ static void init_loglevel(void) {
     fclose(f);
 }
 
+enum {
+    JP_WAIT_REASON_NORMAL   = 0,
+    JP_WAIT_REASON_GATE_250 = 1,
+    JP_WAIT_REASON_GATE_5S  = 2,
+};
+
+typedef struct {
+    uint32_t wk_timeout_fast;
+    uint32_t wk_timeout_slow;
+    uint32_t wk_gate_250;
+    uint32_t wk_gate_5s;
+    uint32_t wk_appmon;
+    uint32_t wk_lock;
+    uint32_t wk_cfg_missing;
+
+    _Atomic uint32_t n_get_list;       /* get_list() 可被 pulse worker 兜底分支调用 */
+    uint32_t n_pidpath;
+    uint32_t n_cfg_parse;
+    uint32_t n_slow_round;
+    uint32_t n_fast_round;
+
+    _Atomic uint64_t pulse_worker_ms;  /* worker 写 (relaxed)，主循环每小时原子交换清零 */
+
+    int      locked_active;
+    time_t   locked_since_mono;
+    uint64_t locked_accum_sec;
+
+    int      rusage_inited;
+    uint64_t last_cpu_raw;
+    uint64_t last_idle_wk;
+    uint64_t last_intr_wk;
+    uint64_t last_energy;
+
+    int      last_emit_hour;           /* -1 = 未初始化 */
+} jp_self_stats_t;
+
+static jp_self_stats_t g_self = { .last_emit_hour = -1 };
+
 static int load_config(void) {
     FILE *f = fopen(CONFIG_PATH, "r");
     if (!f) return -1;
+    g_self.n_cfg_parse++;
     g_nprotect = g_ndemote = 0;
     g_has_bid_rules = 0;
     int parsed_loglevel = JP_LOG_INFO;
@@ -1797,6 +1852,7 @@ static int set_priority(pid_t pid, int32_t band) {
 
 /* 取回全系统档位表，调用方负责 free */
 static memorystatus_priority_entry_t *get_list(int *count_out) {
+    atomic_fetch_add_explicit(&g_self.n_get_list, 1, memory_order_relaxed);
     int size = memorystatus_control(MEMORYSTATUS_CMD_GET_PRIORITY_LIST, 0, 0, NULL, 0);
     if (size <= 0) return NULL;
     /* 多留一点，列表可能在两次调用之间变长 */
@@ -2061,9 +2117,10 @@ static void lockmon_init(void) {
 /* 多路事件睡眠（毫秒精度）：同时监听锁屏状态变化 fd 与 APPMON 前后台推送管道。
  * 任一事件到达立即唤醒；APPMON 唤醒后做 80ms 微聚合，待 runningboardd 完成
  * XNU Jetsam 档位切换再返回主循环，兼顾毫秒响应与单次到位。 */
-static void wait_events_ms(int timeout_ms, int *lock_changed_out, int *appmon_woke_out) {
+static void wait_events_ms(int timeout_ms, int *lock_changed_out, int *appmon_woke_out, int *lock_woke_out) {
     if (lock_changed_out) *lock_changed_out = 0;
     if (appmon_woke_out) *appmon_woke_out = 0;
+    if (lock_woke_out) *lock_woke_out = 0;
     if (g_got_sigterm || timeout_ms <= 0) return;
 
     int lfd = g_lock_fd;
@@ -2093,6 +2150,7 @@ static void wait_events_ms(int timeout_ms, int *lock_changed_out, int *appmon_wo
     if (select(max_fd + 1, &rf, NULL, NULL, &tv) > 0) {
         int lc = 0;
         if (lfd >= 0 && FD_ISSET(lfd, &rf)) {
+            if (lock_woke_out) *lock_woke_out = 1;
             int tok;
             while (read(lfd, &tok, sizeof(tok)) == sizeof(tok)) {
                 fd_set r2; FD_ZERO(&r2); FD_SET(lfd, &r2);
@@ -4994,6 +5052,145 @@ static uint64_t pulse_calc_cpu_ms(uint64_t cpu_start, uint64_t cpu_end) {
     return ms;
 }
 
+static void self_lock_sync(int locked_now, time_t now_mono) {
+    if (locked_now) {
+        if (!g_self.locked_active) {
+            g_self.locked_active = 1;
+            g_self.locked_since_mono = now_mono;
+        }
+    } else if (g_self.locked_active) {
+        if (now_mono > g_self.locked_since_mono) {
+            g_self.locked_accum_sec += (uint64_t)(now_mono - g_self.locked_since_mono);
+        }
+        g_self.locked_active = 0;
+        g_self.locked_since_mono = 0;
+    }
+}
+
+static uint32_t self_take_locked_min(int locked_now, time_t now_mono) {
+    self_lock_sync(locked_now, now_mono);
+    if (g_self.locked_active) {
+        if (now_mono > g_self.locked_since_mono) {
+            g_self.locked_accum_sec += (uint64_t)(now_mono - g_self.locked_since_mono);
+        }
+        g_self.locked_since_mono = now_mono;
+    }
+    uint64_t mins = (g_self.locked_accum_sec + 30ULL) / 60ULL;
+    if (mins > 60ULL) mins = 60ULL;
+    g_self.locked_accum_sec = 0;
+    return (uint32_t)mins;
+}
+
+static void self_init(int locked_now, time_t now_mono, int cur_hour) {
+    memset(&g_self, 0, sizeof(g_self));
+    g_self.last_emit_hour = cur_hour;
+    atomic_init(&g_self.n_get_list, 0);
+    atomic_init(&g_self.pulse_worker_ms, 0);
+    self_lock_sync(locked_now, now_mono);
+
+    struct rusage_info_v4 ri;
+    memset(&ri, 0, sizeof(ri));
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+        g_self.rusage_inited = 1;
+        g_self.last_cpu_raw = ri.ri_user_time + ri.ri_system_time;
+        g_self.last_idle_wk = ri.ri_pkg_idle_wkups;
+        g_self.last_intr_wk = ri.ri_interrupt_wkups;
+        g_self.last_energy  = ri.ri_billed_energy;
+    }
+}
+
+static void self_classify_wakeup(int lock_woke, int appmon_woke, int cfg_missing,
+                                 int wait_reason, int slow_round_now) {
+    if (lock_woke) g_self.wk_lock++;
+    else if (appmon_woke) g_self.wk_appmon++;
+    else if (cfg_missing) g_self.wk_cfg_missing++;
+    else if (wait_reason == JP_WAIT_REASON_GATE_250) g_self.wk_gate_250++;
+    else if (wait_reason == JP_WAIT_REASON_GATE_5S) g_self.wk_gate_5s++;
+    else if (slow_round_now) g_self.wk_timeout_slow++;
+    else g_self.wk_timeout_fast++;
+}
+
+static int self_hourly_check(int cur_hour, time_t now_mono) {
+    if (g_self.last_emit_hour < 0) {
+        g_self.last_emit_hour = cur_hour;
+        return 0;
+    }
+    if (g_self.last_emit_hour == cur_hour) {
+        return 0;
+    }
+    int emit_hour = g_self.last_emit_hour;
+    g_self.last_emit_hour = cur_hour;
+
+    uint64_t cpu_ms = 0;
+    uint64_t d_idle_wk = 0;
+    uint64_t d_intr_wk = 0;
+    uint64_t d_energy = 0;
+    struct rusage_info_v4 ri;
+    memset(&ri, 0, sizeof(ri));
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+        uint64_t cur_cpu = ri.ri_user_time + ri.ri_system_time;
+        if (g_self.rusage_inited) {
+            cpu_ms = pulse_calc_cpu_ms(g_self.last_cpu_raw, cur_cpu);
+            d_idle_wk = (ri.ri_pkg_idle_wkups >= g_self.last_idle_wk)
+                        ? (ri.ri_pkg_idle_wkups - g_self.last_idle_wk) : 0;
+            d_intr_wk = (ri.ri_interrupt_wkups >= g_self.last_intr_wk)
+                        ? (ri.ri_interrupt_wkups - g_self.last_intr_wk) : 0;
+            d_energy = (ri.ri_billed_energy >= g_self.last_energy)
+                       ? (ri.ri_billed_energy - g_self.last_energy) : 0;
+        }
+        g_self.rusage_inited = 1;
+        g_self.last_cpu_raw = cur_cpu;
+        g_self.last_idle_wk = ri.ri_pkg_idle_wkups;
+        g_self.last_intr_wk = ri.ri_interrupt_wkups;
+        g_self.last_energy  = ri.ri_billed_energy;
+    }
+
+    uint32_t locked_min = self_take_locked_min(g_locked, now_mono);
+    uint32_t wk_fast = g_self.wk_timeout_fast;
+    uint32_t wk_slow = g_self.wk_timeout_slow;
+    uint32_t wk_g250 = g_self.wk_gate_250;
+    uint32_t wk_g5   = g_self.wk_gate_5s;
+    uint32_t wk_app  = g_self.wk_appmon;
+    uint32_t wk_lock = g_self.wk_lock;
+    uint32_t wk_cfgm = g_self.wk_cfg_missing;
+    uint32_t n_get   = atomic_exchange_explicit(&g_self.n_get_list, 0, memory_order_relaxed);
+    uint32_t n_pidp  = g_self.n_pidpath;
+    uint32_t n_cfgp  = g_self.n_cfg_parse;
+    uint32_t n_slow  = g_self.n_slow_round;
+    uint32_t n_fast  = g_self.n_fast_round;
+    uint64_t pulse_ms = atomic_exchange_explicit(&g_self.pulse_worker_ms, 0, memory_order_relaxed);
+
+    g_self.wk_timeout_fast = 0;
+    g_self.wk_timeout_slow = 0;
+    g_self.wk_gate_250     = 0;
+    g_self.wk_gate_5s      = 0;
+    g_self.wk_appmon       = 0;
+    g_self.wk_lock         = 0;
+    g_self.wk_cfg_missing  = 0;
+    g_self.n_pidpath       = 0;
+    g_self.n_cfg_parse     = 0;
+    g_self.n_slow_round    = 0;
+    g_self.n_fast_round    = 0;
+
+    /* 独立于 diag_level_now() 门控之外，始终走 JPLOG(JP_INFO) 输出 */
+    JPLOG(JP_INFO,
+          "SELF h=%d locked_min=%u wk_fast=%u wk_slow=%u wk_g250=%u wk_g5=%u "
+          "wk_appmon=%u wk_lock=%u wk_cfgmiss=%u get_list=%u pidpath=%u "
+          "cfg_parse=%u slow=%u fast=%u pulse_ms=%llu cpu_ms=%llu "
+          "idle_wk=%llu intr_wk=%llu energy=%llu",
+          emit_hour, locked_min,
+          wk_fast, wk_slow, wk_g250, wk_g5,
+          wk_app, wk_lock, wk_cfgm,
+          n_get, n_pidp, n_cfgp,
+          n_slow, n_fast,
+          (unsigned long long)pulse_ms,
+          (unsigned long long)cpu_ms,
+          (unsigned long long)d_idle_wk,
+          (unsigned long long)d_intr_wk,
+          (unsigned long long)d_energy);
+    return 1;
+}
+
 /* 崩溃恢复状态与启动校验 (v0.7.8 C2-5 / Q5) */
 static void pulse_startup_recovery(void) {
     struct stat dir_st;
@@ -5102,6 +5299,8 @@ static pulse_drop_judge_t pulse_no_drop_judge(uint64_t fp0, uint64_t fp_final,
 }
 
 static void *pulse_worker_thread(void *arg) {
+    struct timespec ts_wk_enter;
+    clock_gettime(CLOCK_MONOTONIC, &ts_wk_enter);
     pulse_queue_entry_t *target = (pulse_queue_entry_t *)arg;
     /* 复审 P3：判空失败也要走收尾——直接 return 会绕过 thread_done，
      * running 恒 1 使 spawn 守卫永久 defer（free(NULL) 安全） */
@@ -5885,6 +6084,15 @@ static void *pulse_worker_thread(void *arg) {
 thread_done:
     /* H1: 先清逻辑态，最后清 running；running=0(release) 是 worker 完成的
      * 唯一权威信号，此后本线程不再写任何共享 pulse 状态 */
+    {
+        struct timespec ts_wk_exit;
+        clock_gettime(CLOCK_MONOTONIC, &ts_wk_exit);
+        int64_t ms_d = (int64_t)(ts_wk_exit.tv_sec - ts_wk_enter.tv_sec) * 1000LL +
+                       (int64_t)(ts_wk_exit.tv_nsec - ts_wk_enter.tv_nsec) / 1000000LL;
+        if (ms_d > 0) {
+            atomic_fetch_add_explicit(&g_self.pulse_worker_ms, (uint64_t)ms_d, memory_order_relaxed);
+        }
+    }
     atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_relaxed);
     atomic_store_explicit(&g_pulse_current_pid, 0, memory_order_relaxed);
     g_pulse_current_bid[0] = '\0';
@@ -6523,12 +6731,14 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
  * 1. 若 APPMON 已收到切后台推送但 XNU 档位尚处 >=100 过渡期（<3s），开门并以 250ms 快检紧盯跌落；
  * 2. 若候选已进后台且未满 delay_s，精确睡剩余秒数（<=5s），到点即发信号；
  * 3. 若已满 delay_s 但仍在 25s 死线内，维持 <=5s 门控巡检。 */
-static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_out) {
+static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_out, int *reason_out) {
     int wait_ms = (default_secs > 0) ? (default_secs * 1000) : 1000;
     if (gate_open_out) *gate_open_out = 0;
+    if (reason_out) *reason_out = JP_WAIT_REASON_NORMAL;
     if (g_npulse_rules <= 0 || g_pulse_cfg_file_absent) return wait_ms;
 
     int open = 0;
+    int reason = JP_WAIT_REASON_NORMAL;
     time_t wall_now = time(NULL);
     struct tm tm_now;
     char today_str[16];
@@ -6594,6 +6804,7 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
                 (now_mono - st->appmon_bg_pending_mono) < APPMON_BG_PENDING_MAX_SEC) {
                 open = 1;
                 if (wait_ms > 250) wait_ms = 250;
+                reason = JP_WAIT_REASON_GATE_250;
             } else {
                 st->appmon_bg_pending_mono = 0;
             }
@@ -6624,16 +6835,20 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
                     wait_ms = rem_ms;
                 }
             }
+            if (reason != JP_WAIT_REASON_GATE_250) {
+                reason = JP_WAIT_REASON_GATE_5S;
+            }
         }
     }
     pthread_mutex_unlock(&s_pulse_mutex);
     if (gate_open_out) *gate_open_out = open;
+    if (reason_out) *reason_out = reason;
     return wait_ms;
 }
 
 static int pulse_fast_gate_open(time_t now_mono) {
     int open = 0;
-    (void)pulse_next_wait_ms(now_mono, 60, &open);
+    (void)pulse_next_wait_ms(now_mono, 60, &open, NULL);
     return open;
 }
 
@@ -9125,18 +9340,36 @@ int main(int argc, char *argv[]) {
     JPLOG(JP_INFO, "%-6s v%s commit=%s pid=%d old_records=%d locked=%d appmon=%d",
            "START", JP_VERSION, JP_COMMIT, (int)getpid(), g_nold_targets, g_locked, g_appmon_active);
     mempressure_init();  /* 前台 App 内存压力触发初始化 (v0.7.0) */
+    {
+        time_t init_t = time(NULL);
+        struct tm init_tm;
+        localtime_r(&init_t, &init_tm);
+        self_init(g_locked, mono_now(), init_tm.tm_hour);
+    }
 
     /* E4: 启动探测定向查询命令，决定快轮初始模式（三级兜底见 fast_scan_probe） */
     fast_scan_probe();
 
     int lock_changed_prev = 0;  /* E1: 休眠期间锁屏状态是否变化（触发下一轮慢轮） */
     time_t last_appmon_slow_mono = 0;
+    int have_pending_wake = 0;
+    int prev_lock_woke = 0;
+    int prev_appmon_woke = 0;
+    int prev_wait_reason = JP_WAIT_REASON_NORMAL;
 
     while (!should_stop()) {
         /* v0.8.6 C3: 每轮推进 epoch；上轮缓存自动失效，rst_ensure_app_procs
          * 只在同轮内复用主扫描缓存，杜绝陈旧 pid→bid 映射跨轮使用。 */
         s_round_epoch++;
-        if (load_config() != 0) { sleep(BACKOFF_BASE_SECS); continue; }  /* E2: 基础间隔 */
+        if (load_config() != 0) {
+            if (have_pending_wake) {
+                self_classify_wakeup(prev_lock_woke, prev_appmon_woke, 0, prev_wait_reason, 0);
+                have_pending_wake = 0;
+            }
+            g_self.wk_cfg_missing++;
+            sleep(BACKOFF_BASE_SECS);
+            continue;
+        }  /* E2: 基础间隔 */
         pulse_load_config();
         bgkill_load_config();
 
@@ -9209,6 +9442,11 @@ int main(int argc, char *argv[]) {
             (now_mono_start >= g_slow_due_mono) ||
             lock_changed_prev || config_changed || handle_bands_req ||
             appmon_force_slow;
+        if (have_pending_wake) {
+            self_classify_wakeup(prev_lock_woke, prev_appmon_woke, 0,
+                                 prev_wait_reason, slow_round_now);
+            have_pending_wake = 0;
+        }
 
         int slow_actions = 0;              /* E2: 本轮 RAISE/LOWER/DEMOTE/RETURN 成功次数 */
         unsigned long creates_before = g_applied_creates;
@@ -9222,6 +9460,7 @@ int main(int argc, char *argv[]) {
         int pulse_gate_active = 0;   /* D-003: 本轮门控是否打开（用于约束下一次唤醒间隔） */
 
         if (!slow_round_now) {
+            g_self.n_fast_round++;
             /* E1 快轮：不调 proc_pidpath / mempressure_round / write_status */
             fast_round_actions = fast_round();
             appmon_sync_rules();
@@ -9252,8 +9491,10 @@ int main(int argc, char *argv[]) {
                 }
             }
         } else {
+        g_self.n_slow_round++;
         /* DIAG2: 小时级 DIAG_STATS 只在慢轮发出（慢轮最长 240s，足以覆盖整点）；
-         * 快轮分支内绝不写任何 DIAG 行。 */
+         * 快轮分支内绝不写任何 DIAG 行。
+         * SELF: 与小时级汇总同时机，但完全独立于 diag_level_now() 门控。 */
         {
             time_t diag_t = time(NULL);
             struct tm diag_tm;
@@ -9268,6 +9509,7 @@ int main(int argc, char *argv[]) {
             if (emit_stats) {
                 diag_stats_emit();
             }
+            (void)self_hourly_check(diag_tm.tm_hour, now_mono_start);
         }
         int count = 0;
         memorystatus_priority_entry_t *list = get_list(&count);
@@ -9283,6 +9525,7 @@ int main(int argc, char *argv[]) {
                 if (pid <= 0) continue;
 
                 char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+                g_self.n_pidpath++;
                 if (proc_pidpath(pid, path, sizeof(path)) <= 0) continue;
                 /* 只碰用户 App，绝不动系统进程 */
                 if (!strstr(path, "/var/containers/Bundle/Application/")) continue;
@@ -9573,7 +9816,8 @@ int main(int argc, char *argv[]) {
 
         /* v0.8.6 A3 + v0.8.7: 统一重算门控与精确等待毫秒数（含 250ms 档位跌落快检与 delay_s 到点唤醒） */
         int base_secs = g_locked ? ((g_locked_passes < 2) ? 10 : 60) : g_interval;
-        int wait_ms = pulse_next_wait_ms(mono_now(), base_secs, &pulse_gate_active);
+        int wait_reason = JP_WAIT_REASON_NORMAL;
+        int wait_ms = pulse_next_wait_ms(mono_now(), base_secs, &pulse_gate_active, &wait_reason);
 
         if (should_stop() || g_got_sigterm) break;
 
@@ -9583,8 +9827,13 @@ int main(int argc, char *argv[]) {
             g_locked_passes = 0;
         }
         int appmon_woke = 0;
-        wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke);
-        (void)appmon_woke;
+        int lock_woke = 0;
+        wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke);
+        self_lock_sync(g_locked, mono_now());
+        have_pending_wake = 1;
+        prev_lock_woke = lock_woke;
+        prev_appmon_woke = appmon_woke;
+        prev_wait_reason = wait_reason;
         /* 注意：锁屏时最长 60 秒才发现 running.flag 被删（停止变慢），
          * 但点「停止」时人在用手机、是亮屏状态，实际不影响。 */
     }
