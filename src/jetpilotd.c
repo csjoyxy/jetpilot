@@ -1746,15 +1746,79 @@ typedef struct {
 
 static jp_self_stats_t g_self = { .last_emit_hour = -1 };
 
-static int load_config(void) {
+/* 配置文件状态变更检查通用结构体 (供 config.txt、restart.txt、pulse.txt、diag.txt 共同复用) */
+typedef struct {
+    int             initialized;   /* 0: 未初始化; 1: 已记录状态 */
+    int             file_absent;   /* 上次检查时文件是否不存在 (1: 不存在; 0: 存在) */
+    ino_t           ino;           /* 上次文件的 st_ino */
+    off_t           size;          /* 上次文件的 st_size */
+    struct timespec mtimespec;     /* 上次文件的 st_mtimespec (含纳秒 tv_nsec) */
+    int             open_failed;   /* 是否处于打开失败状态 (用于只打一次 Warn) */
+} jp_file_stamp_t;
+
+static jp_file_stamp_t s_config_stamp = {0}; /* config.txt 唯一变更戳（仅 load_config 消费） */
+static int g_config_missing = 0;             /* 1 = 处于缺失/读失败告警态（变化时打一次日志） */
+static int g_config_stop_requested = 0;      /* 已缓存的首行 "stop" 指令 */
+
+static int jp_file_stat_changed(const char *path, jp_file_stamp_t *stamp, int *out_file_absent);
+
+/* 只读校验磁盘 stat 是否仍与已缓存 stamp 完全一致，绝不修改 stamp */
+static int jp_file_stamp_matches_disk(const char *path, const jp_file_stamp_t *stamp) {
+    if (!path || !stamp || !stamp->initialized || stamp->open_failed) return 0;
+    struct stat st;
+    int cur_absent = (stat(path, &st) != 0);
+    if (cur_absent != stamp->file_absent) return 0;
+    if (cur_absent) return 1;
+    return (st.st_ino == stamp->ino &&
+            st.st_size == stamp->size &&
+            st.st_mtimespec.tv_sec == stamp->mtimespec.tv_sec &&
+            st.st_mtimespec.tv_nsec == stamp->mtimespec.tv_nsec);
+}
+
+static int load_config(int *changed_out) {
+    if (changed_out) *changed_out = 0;
+    int absent = 0;
+    int changed = jp_file_stat_changed(CONFIG_PATH, &s_config_stamp, &absent);
+    if (absent) {
+        s_config_stamp.open_failed = 0;
+        if (!g_config_missing) {
+            g_config_missing = 1;
+            JPLOG(JP_WARN, "CFG   config.txt missing (keeping previous rules)");
+        }
+        return -1;
+    }
+    if (!changed && !s_config_stamp.open_failed) {
+        return 0; /* 未变更，直接沿用内存规则，不 fopen */
+    }
+
     FILE *f = fopen(CONFIG_PATH, "r");
-    if (!f) return -1;
+    if (!f) {
+        s_config_stamp.open_failed = 1;
+        if (!g_config_missing) {
+            g_config_missing = 1;
+            JPLOG(JP_WARN, "CFG   config.txt open_fail errno=%d (keeping previous rules)", errno);
+        }
+        return -1;
+    }
     g_self.n_cfg_parse++;
-    g_nprotect = g_ndemote = 0;
-    g_has_bid_rules = 0;
+
+    rule_t new_protect[MAX_RULES];
+    rule_t new_demote[MAX_RULES];
+    memset(new_protect, 0, sizeof(new_protect));
+    memset(new_demote, 0, sizeof(new_demote));
+    int new_nprotect = 0;
+    int new_ndemote = 0;
+    int new_has_bid = 0;
     int parsed_loglevel = JP_LOG_INFO;
+    int new_stop = 0;
+    int line_no = 0;
+
     char line[512];
     while (fgets(line, sizeof(line), f)) {
+        if (line_no == 0 && strncmp(line, "stop", 4) == 0) {
+            new_stop = 1;
+        }
+        line_no++;
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == '\n' || *p == '\0') continue;
@@ -1762,29 +1826,49 @@ static int load_config(void) {
         int n = sscanf(p, "%31s %255s %d", verb, frag, &band);
         if (n < 2) continue;
         int is_bid = (strncmp(frag, "bid:", 4) == 0);
-        if (strcmp(verb, "protect") == 0 && g_nprotect < MAX_RULES) {
+        if (strcmp(verb, "protect") == 0 && new_nprotect < MAX_RULES) {
             if (n < 3 || band <= 0) band = BAND_PROTECT_DEFAULT; /* 默认保护档 */
             if (band < BAND_BACKGROUND) band = BAND_BACKGROUND;   /* 与 App 滑杆最小值一致 */
             if (band > BAND_MAX_PROTECT) band = BAND_MAX_PROTECT;
-            strncpy(g_protect[g_nprotect].frag, frag, 255);
-            g_protect[g_nprotect].target = band;
-            g_protect[g_nprotect].is_bid = is_bid;
-            if (is_bid) g_has_bid_rules = 1;
-            g_nprotect++;
-        } else if (strcmp(verb, "demote") == 0 && g_ndemote < MAX_RULES) {
+            strncpy(new_protect[new_nprotect].frag, frag, 255);
+            new_protect[new_nprotect].frag[255] = '\0';
+            new_protect[new_nprotect].target = band;
+            new_protect[new_nprotect].is_bid = is_bid;
+            if (is_bid) new_has_bid = 1;
+            new_nprotect++;
+        } else if (strcmp(verb, "demote") == 0 && new_ndemote < MAX_RULES) {
             if (n < 3) band = BAND_BACKGROUND;                    /* 默认后台档 */
             if (band < BAND_IDLE) band = BAND_IDLE;               /* 夹到自然后台区间 */
             if (band > BAND_BACKGROUND) band = BAND_BACKGROUND;
-            strncpy(g_demote[g_ndemote].frag, frag, 255);
-            g_demote[g_ndemote].target = band;
-            g_demote[g_ndemote].is_bid = is_bid;
-            if (is_bid) g_has_bid_rules = 1;
-            g_ndemote++;
+            strncpy(new_demote[new_ndemote].frag, frag, 255);
+            new_demote[new_ndemote].frag[255] = '\0';
+            new_demote[new_ndemote].target = band;
+            new_demote[new_ndemote].is_bid = is_bid;
+            if (is_bid) new_has_bid = 1;
+            new_ndemote++;
         } else if (strcmp(verb, "loglevel") == 0) {
             parsed_loglevel = parse_loglevel_str(frag);
         }
     }
+    int read_err = ferror(f);
     fclose(f);
+    if (read_err != 0) {
+        s_config_stamp.open_failed = 1;
+        if (!g_config_missing) {
+            g_config_missing = 1;
+            JPLOG(JP_WARN, "CFG   config.txt read_fail (keeping previous rules)");
+        }
+        return -1;
+    }
+
+    s_config_stamp.open_failed = 0;
+    if (new_nprotect > 0) memcpy(g_protect, new_protect, (size_t)new_nprotect * sizeof(rule_t));
+    if (new_ndemote > 0) memcpy(g_demote, new_demote, (size_t)new_ndemote * sizeof(rule_t));
+    g_nprotect = new_nprotect;
+    g_ndemote = new_ndemote;
+    g_has_bid_rules = new_has_bid;
+    g_config_stop_requested = new_stop;
+
     if (parsed_loglevel != g_loglevel) {
         int old_lvl = g_loglevel;
         g_loglevel = parsed_loglevel;
@@ -1792,6 +1876,11 @@ static int load_config(void) {
             JPLOG(JP_INFO, "LOGLVL %s->%s", loglevel_to_str(old_lvl), loglevel_to_str(g_loglevel));
         }
     }
+    if (g_config_missing) {
+        g_config_missing = 0;
+        JPLOG(JP_INFO, "CFG   config.txt recovered protect=%d demote=%d", g_nprotect, g_ndemote);
+    }
+    if (changed_out) *changed_out = 1;
     return 0;
 }
 
@@ -1807,6 +1896,10 @@ static void sigterm_handler(int sig) {
 static int should_stop(void) {
     if (g_got_sigterm) return 1;
     if (access(FLAG_PATH, F_OK) != 0) return 1;  /* 标记文件被删 */
+    if (g_config_stop_requested) return 1;
+    if (jp_file_stamp_matches_disk(CONFIG_PATH, &s_config_stamp)) {
+        return 0; /* config.txt 未变或持续缺失：免 fopen */
+    }
     FILE *f = fopen(CONFIG_PATH, "r");
     if (f) {
         char first[16] = {0};
@@ -2379,16 +2472,6 @@ typedef struct {
     int      self_written;
 } pulse_saved_state_t;
 
-/* 配置文件状态变更检查通用结构体 (供 restart.txt 与 pulse.txt 共同复用) */
-typedef struct {
-    int             initialized;   /* 0: 未初始化; 1: 已记录状态 */
-    int             file_absent;   /* 上次检查时文件是否不存在 (1: 不存在; 0: 存在) */
-    ino_t           ino;           /* 上次文件的 st_ino */
-    off_t           size;          /* 上次文件的 st_size */
-    struct timespec mtimespec;     /* 上次文件的 st_mtimespec (含纳秒 tv_nsec) */
-    int             open_failed;   /* 是否处于打开失败状态 (用于只打一次 Warn) */
-} jp_file_stamp_t;
-
 static pulse_rule_t g_pulse_rules[PULSE_MAX_RULES];
 static int g_npulse_rules = 0;
 static int g_pulse_cfg_file_absent = 1;
@@ -2760,7 +2843,6 @@ static int          g_interval        = BACKOFF_BASE_SECS; /* 亮屏休眠间隔
 static int          g_last_protected_now = -1;          /* 上个慢轮 protected_now 基准（空转判定） */
 static int          g_slow_list_fail_streak = 0;        /* 慢轮 get_list 连续失败计数（LEGACY 触发） */
 static int          g_fast_pulse_list_fail_streak = 0;   /* D-003: 门控快轮为 pulse 取全表连续失败计数 */
-static jp_file_stamp_t s_config_stamp = {0};            /* config.txt 变更戳（E1 慢轮判定） */
 
 static time_t mono_now(void) {
     struct timespec ts;
@@ -9356,20 +9438,14 @@ int main(int argc, char *argv[]) {
     int prev_lock_woke = 0;
     int prev_appmon_woke = 0;
     int prev_wait_reason = JP_WAIT_REASON_NORMAL;
+    int prev_cfg_missing = 0;
 
     while (!should_stop()) {
         /* v0.8.6 C3: 每轮推进 epoch；上轮缓存自动失效，rst_ensure_app_procs
          * 只在同轮内复用主扫描缓存，杜绝陈旧 pid→bid 映射跨轮使用。 */
         s_round_epoch++;
-        if (load_config() != 0) {
-            if (have_pending_wake) {
-                self_classify_wakeup(prev_lock_woke, prev_appmon_woke, 0, prev_wait_reason, 0);
-                have_pending_wake = 0;
-            }
-            g_self.wk_cfg_missing++;
-            sleep(BACKOFF_BASE_SECS);
-            continue;
-        }  /* E2: 基础间隔 */
+        int config_changed = 0;
+        int cfg_missing_now = (load_config(&config_changed) != 0);
         pulse_load_config();
         bgkill_load_config();
 
@@ -9429,7 +9505,6 @@ int main(int argc, char *argv[]) {
          * 首轮 / 周期到期 / 锁屏状态变化 / config 变化 / bands.req / APPMON 退后台事件（2s 节流）；
          * E4 最坏兜底 FAST_MODE_LEGACY 时每轮都是慢轮（回退现状） */
         time_t now_mono_start = mono_now();
-        int config_changed = jp_file_stat_changed(CONFIG_PATH, &s_config_stamp, NULL);
         int appmon_force_slow = 0;
         if (appmon_need_bg_scan && (last_appmon_slow_mono == 0 ||
             (now_mono_start - last_appmon_slow_mono) >= 2)) {
@@ -9443,7 +9518,7 @@ int main(int argc, char *argv[]) {
             lock_changed_prev || config_changed || handle_bands_req ||
             appmon_force_slow;
         if (have_pending_wake) {
-            self_classify_wakeup(prev_lock_woke, prev_appmon_woke, 0,
+            self_classify_wakeup(prev_lock_woke, prev_appmon_woke, prev_cfg_missing,
                                  prev_wait_reason, slow_round_now);
             have_pending_wake = 0;
         }
@@ -9461,8 +9536,10 @@ int main(int argc, char *argv[]) {
 
         if (!slow_round_now) {
             g_self.n_fast_round++;
-            /* E1 快轮：不调 proc_pidpath / mempressure_round / write_status */
-            fast_round_actions = fast_round();
+            if (!cfg_missing_now) {
+                /* E1 快轮：不调 proc_pidpath / mempressure_round / write_status */
+                fast_round_actions = fast_round();
+            }
             appmon_sync_rules();
             diag_load_config();   /* DIAG2: 快轮仅 stat 感知，未变零日志/零写盘，≤5s 生效 */
             /* D-003 (F1): 门控打开才临时恢复全表，仅跑 pulse 状态推进/候选评估。
@@ -9511,6 +9588,7 @@ int main(int argc, char *argv[]) {
             }
             (void)self_hourly_check(diag_tm.tm_hour, now_mono_start);
         }
+        if (!cfg_missing_now) {
         int count = 0;
         memorystatus_priority_entry_t *list = get_list(&count);
 
@@ -9756,6 +9834,7 @@ int main(int argc, char *argv[]) {
                 JPLOG(JP_WARN, "%-6s get_list_fail x3 -> legacy full-scan every round", "E4");
             }
         }
+        }  /* end if (!cfg_missing_now) */
         }  /* end if (slow_round_now) */
 
         if (bf) {
@@ -9772,8 +9851,9 @@ int main(int argc, char *argv[]) {
         }
 
         /* E3: status 只在慢轮写（快轮不重建 plist/dlist，避免用空列表写出错误 body）；
-         * force=handle_bands_req：用户在看档位页时即使内容没变也刷新 updated= */
-        if (slow_round_now) {
+         * force=handle_bands_req：用户在看档位页时即使内容没变也刷新 updated=；
+         * config.txt 缺失沿用旧规则时不覆盖 status.txt 为空。 */
+        if (slow_round_now && !cfg_missing_now) {
             write_status(protected_now, demoted_pids, plist, nplist, dlist, ndlist, handle_bands_req);
             mempressure_write_state();
         }
@@ -9781,7 +9861,9 @@ int main(int argc, char *argv[]) {
         /* ---- E2: 自适应退避（快/慢轮都统计；锁屏 10/60s 独立，不参与退避） ---- */
         {
             int idle;
-            if (slow_round_now) {
+            if (cfg_missing_now) {
+                idle = 1;
+            } else if (slow_round_now) {
                 /* 慢轮空转：无动作 + config 未变 + 无 bands.req +
                  * 无新受保护进程（protected_now 与上轮同、无新建 applied 条目） */
                 idle = (slow_actions == 0 && !config_changed && !handle_bands_req &&
@@ -9834,6 +9916,7 @@ int main(int argc, char *argv[]) {
         prev_lock_woke = lock_woke;
         prev_appmon_woke = appmon_woke;
         prev_wait_reason = wait_reason;
+        prev_cfg_missing = cfg_missing_now;
         /* 注意：锁屏时最长 60 秒才发现 running.flag 被删（停止变慢），
          * 但点「停止」时人在用手机、是亮屏状态，实际不影响。 */
     }
