@@ -10,6 +10,7 @@ on:
       - "v*"
     paths:
       - "src/**"
+      - "tests/**"
       - "scripts/**"
       - ".github/workflows/build-jetpilot.yml"
 
@@ -17,7 +18,63 @@ permissions:
   contents: write
 
 jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux test toolchain
+        run: |
+          if ! command -v clang >/dev/null 2>&1 || ! dpkg -s libblocksruntime-dev >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang libblocksruntime-dev
+          fi
+
+      - name: Syntax check jetpilotd.c (GCC & Clang)
+        run: |
+          gcc -fsyntax-only -std=gnu11 -Wall -Wextra -Werror -Itests -include tests/jp_apple_compat.h src/jetpilotd.c
+          clang -fsyntax-only -fblocks -std=gnu11 -Wall -Wextra -Wno-unused-function -Werror -Itests -include tests/jp_apple_compat.h src/jetpilotd.c
+
+      - name: Run Linux unit, static-assertion & sanitizer tests
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          mkdir -p /tmp/jp_test_bin
+
+          gcc -O2 -std=gnu11 -Wall -Wextra -Werror tests/test_v089_safety_batch1.c -o /tmp/jp_test_bin/v089_safety
+          (cd tests && /tmp/jp_test_bin/v089_safety)
+
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+            -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Wno-format-truncation \
+            -DCONFIG_DIR='"/tmp/jp_build34_t"' -Itests -Isrc tests/test_v089_build34.c -o /tmp/jp_test_bin/v089_b34 -lpthread
+          /tmp/jp_test_bin/v089_b34
+
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+            -Wall -Wextra -Werror -Itests -Isrc tests/test_invariants_prop.c -o /tmp/jp_test_bin/invariants_prop -lpthread
+          /tmp/jp_test_bin/invariants_prop
+
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 \
+            -Wall -Wextra -Werror tests/test_v087_appmon.c -o /tmp/jp_test_bin/v087_asan -lpthread
+          /tmp/jp_test_bin/v087_asan
+
+          gcc -O1 -g -fsanitize=thread -std=gnu11 \
+            -Wall -Wextra -Werror tests/test_v087_appmon.c -o /tmp/jp_test_bin/v087_tsan -lpthread
+          setarch "$(uname -m)" -R /tmp/jp_test_bin/v087_tsan
+
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 \
+            -Wall -Wextra -Werror tests/test_v086_batch1.c -o /tmp/jp_test_bin/v086_asan
+          /tmp/jp_test_bin/v086_asan
+
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 \
+            -Wall -Wextra -Werror tests/test_v083.c -o /tmp/jp_test_bin/v083_asan
+          /tmp/jp_test_bin/v083_asan
+
+      - name: Check release gate
+        run: bash scripts/check-release.sh --skip-artifact
+
   build:
+    needs: test-linux
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

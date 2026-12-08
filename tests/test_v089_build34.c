@@ -625,19 +625,45 @@ static void test_worker_model_and_source_anchors(void) {
         free(jsrc);
     }
 
-    /* Static source anchors: src/app/main.m */
-    char *msrc = read_text_file("JP_APP_SOURCE", "src/app/main.m", "../src/app/main.m");
-    CHECK(msrc != NULL, "read src/app/main.m");
-    if (msrc) {
-        CHECK(strstr(msrc, "assert=1") != NULL, "main.m parses/serializes assert=1");
-        CHECK(strstr(msrc, "allowAssert") != NULL, "main.m has allowAssert property");
-        CHECK(strstr(msrc, "允许后台断言态重启") != NULL,
-              "main.m renders switch label 允许后台断言态重启");
-        CHECK(strstr(msrc, "· 含后台断言") != NULL,
-              "main.m renders card subtitle · 含后台断言");
-        CHECK(strstr(msrc, "allowAssertSwitchToggled:") != NULL,
-              "main.m implements allowAssertSwitchToggled:");
-        free(msrc);
+    /* Static source anchors: split App sources (or single file via JP_APP_SOURCE) */
+    const char *app_override = getenv("JP_APP_SOURCE");
+    if (app_override && app_override[0]) {
+        char *msrc = read_text_file("JP_APP_SOURCE", NULL, NULL);
+        CHECK(msrc != NULL, "read JP_APP_SOURCE");
+        if (msrc) {
+            CHECK(strstr(msrc, "assert=1") != NULL, "App source parses/serializes assert=1");
+            CHECK(strstr(msrc, "allowAssert") != NULL, "App source has allowAssert property");
+            CHECK(strstr(msrc, "允许后台断言态重启") != NULL,
+                  "App source renders switch label 允许后台断言态重启");
+            CHECK(strstr(msrc, "· 含后台断言") != NULL,
+                  "App source renders card subtitle · 含后台断言");
+            CHECK(strstr(msrc, "allowAssertSwitchToggled:") != NULL,
+                  "App source implements allowAssertSwitchToggled:");
+            free(msrc);
+        }
+    } else {
+        char *models_src = read_text_file(NULL, "src/app/JPModels.m", "../src/app/JPModels.m");
+        CHECK(models_src != NULL, "read src/app/JPModels.m");
+        if (models_src) {
+            CHECK(strstr(models_src, "assert=1") != NULL,
+                  "JPModels.m parses/serializes assert=1");
+            CHECK(strstr(models_src, "allowAssert") != NULL,
+                  "JPModels.m handles allowAssert property");
+            free(models_src);
+        }
+        char *rp_src = read_text_file(NULL, "src/app/JPRestartPulseTabVC.m", "../src/app/JPRestartPulseTabVC.m");
+        CHECK(rp_src != NULL, "read src/app/JPRestartPulseTabVC.m");
+        if (rp_src) {
+            CHECK(strstr(rp_src, "allowAssert") != NULL,
+                  "JPRestartPulseTabVC.m uses allowAssert property");
+            CHECK(strstr(rp_src, "允许后台断言态重启") != NULL,
+                  "JPRestartPulseTabVC.m renders switch label 允许后台断言态重启");
+            CHECK(strstr(rp_src, "· 含后台断言") != NULL,
+                  "JPRestartPulseTabVC.m renders card subtitle · 含后台断言");
+            CHECK(strstr(rp_src, "allowAssertSwitchToggled:") != NULL,
+                  "JPRestartPulseTabVC.m implements allowAssertSwitchToggled:");
+            free(rp_src);
+        }
     }
 
     printf("[6] worker model & source anchors OK\n");

@@ -1407,6 +1407,7 @@ static int jp_is_frozen_idle(int32_t natural_band, uint32_t state, int state_kno
 
 static int jp_kill_allowed_with_state(int32_t natural_band, uint32_t state, int state_known,
                                       const char *bid, pid_t pid) {
+    if (natural_band < BAND_IDLE) return 0;
     if (natural_band <= BAND_BACKGROUND) return 1;
     return jp_is_frozen_idle(natural_band, state, state_known, bid, pid);
 }

@@ -1676,17 +1676,26 @@
     self.deadBanner.hidden = YES;
     [self.contentStackView addArrangedSubview:self.deadBanner];
 
+    UIButtonConfiguration *warnConfig = [UIButtonConfiguration plainButtonConfiguration];
+    warnConfig.title = @"守护进程不是当前版本，请重启。点击重启守护进程。";
+    warnConfig.baseForegroundColor = UIColor.whiteColor;
+    warnConfig.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
+    warnConfig.titleLineBreakMode = NSLineBreakByWordWrapping;
+    warnConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 14, 10, 14);
+    NSMutableParagraphStyle *warnStyle = [NSMutableParagraphStyle new];
+    warnStyle.alignment = NSTextAlignmentCenter;
+    warnConfig.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+        NSMutableDictionary<NSAttributedStringKey, id> *attrs = [incoming mutableCopy];
+        attrs[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+        attrs[NSParagraphStyleAttributeName] = warnStyle;
+        return attrs;
+    };
     self.versionWarningBanner = [UIButton buttonWithType:UIButtonTypeSystem];
     self.versionWarningBanner.translatesAutoresizingMaskIntoConstraints = NO;
     self.versionWarningBanner.backgroundColor = UIColor.systemRedColor;
     self.versionWarningBanner.layer.cornerRadius = 12;
     self.versionWarningBanner.layer.cornerCurve = kCACornerCurveContinuous;
-    [self.versionWarningBanner setTitle:@"守护进程不是当前版本，请重启。点击重启守护进程。" forState:UIControlStateNormal];
-    [self.versionWarningBanner setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    self.versionWarningBanner.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    self.versionWarningBanner.titleLabel.numberOfLines = 0;
-    self.versionWarningBanner.titleLabel.textAlignment = NSTextAlignmentCenter;
-    self.versionWarningBanner.contentEdgeInsets = UIEdgeInsetsMake(10, 14, 10, 14);
+    self.versionWarningBanner.configuration = warnConfig;
     [self.versionWarningBanner addTarget:self action:@selector(restartDaemon) forControlEvents:UIControlEventTouchUpInside];
     self.versionWarningBanner.hidden = YES;
     [self.contentStackView addArrangedSubview:self.versionWarningBanner];
