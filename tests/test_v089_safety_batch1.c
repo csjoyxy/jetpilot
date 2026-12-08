@@ -657,7 +657,7 @@ int main(void) {
         CHECK(src_count(src, "#define OBS_ONCE_PER_DAY_SLOTS 256") == 1);
         CHECK(src_count(src, "256 >= 160") == 1);                 /* 5 tag×32 bid = 160 键 */
         CHECK(src_count(src, "PULSE_MAX_RULES(32) = 160") == 1);
-        CHECK(src_count(src, "#define JP_VERSION   \"0.8.9\"") == 1);
+        CHECK(src_count(src, "#define JP_VERSION   \"0.9.1\"") == 1);
 
         /* A14: 不变量锚点仍在 + 常量值断言（m15 25→30 / m16 95→90 须 FAIL） */
         CHECK(src_count(src, "calc_pulse_limit") >= 2);

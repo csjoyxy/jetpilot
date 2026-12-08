@@ -91,11 +91,11 @@
    - 实锤案例：`2026-12-03 22:07:18` 币安（`pid=15055`）`fp0=485 MB`，`t=1s` 系统首次改写记录 `fp_ovr=485` 后 `PULSE_REASSERT ok=1`，`t=5s` 实际暴降 `91 MB` 至 `394 MB`，随后系统二次改写直接 `break` 未更新 `fp_ovr`，收尾拿旧 `fp_ovr=485` 算出 `0 MB` 降幅并触发 `BL-021` 拉黑币安一整天。另：`TARGET_REACHED` 后若 `<15s` 用户回前台提前结束只读采样，`fp_final` 也会回退 `fp0`。
 2. **[P1 窗口过短] 退后台前 2 秒 `runningboardd` 连续切档冲掉限额，`PULSE_REASSERT` 上限仅 `1` 次导致 2 秒即中止**
    - 推特、币安多次在 `t=1s` 重设、`t=2s` 再被刷掉直接退出（`cpu_ms` 仅 `129~262ms`），建议前 15s 允许重设最多 `3` 次，且 `<5s` 被系统二次改写打断的窗口不计入 `no_drop` 惩罚；并考虑对前 5s 活跃但无降幅的进程实施两阶试探（`85% WARN` → `90% CRITICAL`，保持 `95%` 护栏）。
-3. **[P1 耗电空转] `BL-021` `unresponsive` 停用闸与冷却期未接入 `pulse_next_wait_ms()`**
+3. **[P1 耗电空转] `BL-021` `unresponsive` 停用闸与冷却期未接入 `pulse_next_wait_ms()`（已于 build 34/35 修复）**
    - 位置：`src/jetpilotd.c` 约 `L6444-L6466`。被标 `unresponsive` 的 App（如币安）每次切后台仍在 `pulse_check_candidate()` 早退，但 `pulse_next_wait_ms()` 仍打开 25 秒快轮门控连续唤醒 6 次扫全表。
-4. **[P1 高频唤醒] 纯 `bgkill` 规则（如 `com.lili.jetbrowser`，`min=60`）每次退后台触发全表慢扫描**
+4. **[P1 高频唤醒] 纯 `bgkill` 规则（如 `com.lili.jetbrowser`，`min=60`）每次退后台触发全表慢扫描（已于 build 34/35 修复）**
    - 位置：`src/jetpilotd.c` 约 `L8666-L8667`（`appmon_apply_single_event()` 无条件置 `*need_bg_scan_io = 1`）。12 月 3 日全天 `APPMON` 达 916 次，头号来源为高频切换的 `JetBrowser`。应仅在命中 `protect`/`demote`/已启用 `pulse` 时置 `*need_bg_scan_io = 1`。
-5. **[P2 性能] `pulse_get_cur_priority()`（`src/jetpilotd.c:5054-5068`）仍在每次 `malloc` 拉全机进程表**
+5. **[P2 性能] `pulse_get_cur_priority()`（`src/jetpilotd.c:5054-5068`）仍在每次 `malloc` 拉全机进程表（已于 build 34/35 修复）**
    - 应直接复用 O(1) 单 PID 查询 `jp_read_current_band()`。
 6. **[P2 需核实] 小米运动健康（`com.xiaomi.miwatch.pro`）与手表蓝牙失联问题**
    - 日志显示其长期处于 `band=40` 或 `band=75, state=0x46`（冷冻但持 `0x40` 蓝牙断言），多次触发 `RST skip=band` 跳过重启，且当前 `config.txt` 中用户已移除了小米运动的 `protect` 规则（仅剩微信与推特两条 `protect`），导致其在后台易被系统压缩/冷冻或蓝牙断连；具体是因内存涨高假死还是因缺少 `protect` 档位被系统冻住失联，**需在修复前结合用户预期进一步确认**（未确认具体失联根因是「缺保活档」还是「需允许带 `0x40` 超内存重启」）。

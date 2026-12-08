@@ -24,6 +24,8 @@ theos 真实 SDK，见 `.github/workflows/build-jetpilot.yml`），也不进入 
 | `test_v089_safety_batch1.c` | v0.8.9 安全批（自包含逻辑模型 + 负向对照 + **源码切片静态断言**） | BL-021 fp 序列三态判定（近目标豁免写进函数本体、连续 2 次无降幅置位到 EOD、单次有效降幅只清连击、不读 PULSE_OVERRIDE）、`tracked_pid` 变更清三字段 + 同 pid 回前台不清 + APPMON-first 先于 pulse_round（A19-a/b/c/d/f 与 C1/C2/C3 负向对照）、配置两阶段只改本 bid 自身字段。**静态断言全部读源码切片**：A1/A2/A5 `jp_prekill_verify` 恰 1 定义 + 恰 2 调用、两调用各在按内容定位的 `kill(main_pid,SIGKILL)` 前 30 行内、函数体禁用符号 0 命中、三个失败返回字面量齐备且 `return e;`/`return errno;` 0 命中、BL-021 闸只在 `pulse_check_candidate`（其余两函数各 0、闸在 delay 之前）；A6①/② `pulse_load_config` 的 wrlock→unlock 窗口无 `s_pulse_mutex` 且清除调用恰 1 次在 unlock 之后；A6③=4；A19-e **全文件按持有者类型**扫描（helper 外 `pulse_app_state_t.tracked_pid` 直接赋值 0，rst 3 / bgkill 4 同名字段排除，空白容忍 `tracked_pid=` 亦命中）；A19-f APPMON 锁内 helper；A3 按内容定位 kill 行（窗口 30 行）；BL-021 三处字面锚点（阈值 2/2、EOD 23:59:59、`time(NULL) < unresponsive_until`）；A14 常量值（25s=25 / 95% / BAND_FREEZER=75）；A20 `state=NA` 二态渲染、obs 256 槽覆盖 160 键（5 tag×32 bid）、version 0.8.9。**已删除恒返回 0 的 `verify_pre_failopen()` 无判别力负向模型**，fail-open 负向改由源码断言判定。不替代真机日志验收 |
 | `test_v089_diag_channels.c` | V9-DEV-R2 diag 通道（**白盒** `#include "jetpilotd.c"`，需 root 落盘 daemon.log） | 分路预算（diag_set_cat_caps 随 diag_load_config/diag_reset_day 双接入点生效；500×PLS_SKIP 只压 PLS_SKIP 自己的 300/日，APPMON/JETSAM 不被挤占，dropped=203 精确）、JETSAM 独立 40/日且 `cat_jetsam_dropped` 镜像与 `diag_jetsam_drop` 分离、PLS_SKIP `(bid,bg_session,reason)` 去重（闩锁不进 diag_latch、终态 PLS_FINAL 保留且首态/终态原因齐）、APPMON 只状态变更打行 + **drain 全链路**业务 `need_bg_scan` 无条件推进（日志去重零判定副作用的负向对照：把 apply 短路在日志闸内必 FAIL）、每条 DIAG 行恰一个 `day=`/`hh=`、跨日重置（计数+预算重建）、diag.txt 非法值回落 off 且等级恢复后预算重建。**FIX1（V9-AUD4 闭合）**：[8] PLS_OVERRIDE 专属类别归因——305× 只压本类 300/日（dropped=5）不污染 OTHER，**源码静态断言**唯一发射点必须 `DIAGLOG_PLS_OVERRIDE(` 且禁回退 plain `DIAGLOG(`（MUT-F1 回退必 FAIL）；[9] OTHER 桶丢弃可见——310× plain DIAGLOG 超 300/日 → `cat_other_dropped=10` 计入 diag_budget，DIAG_STATS 行 7 个 `cat_*_dropped` 字段齐备且与桶同值（MUT-F2 删字段必 FAIL）。含 Darwin API 链接桩（stub 头仅声明）。不替代真机日志验收 |
 | `test_v089_build34.c` | v0.8.9 Build 34/35 实机日志修复与评审收口（**白盒** `#include "jetpilotd.c"`，含可控 `memorystatus_control` mock + 模型 + 源码静态断言） | `pulse_get_cur_priority()` O(1) 单 PID 定向查询与 `ESRCH` 处理；`calc_pulse_limit_stage2()` `ceil(fp/0.90)` 安全边界；`pulse_next_wait_ms()` 跨日校验、`unresponsive` 有效期及冷却/日上限无对照组配额时关闭 5s 快轮门控；`appmon_is_slow_bgkill_only()` 排除 `protect`/`demote`/`pulse`/`restart` 后对纯慢速 `bgkill(min>0)` 跳过全表慢扫描；`restart_load_config()` 可选 `assert=0|1` 解析与 `[BAND_IDLE, BAND_PROTECT_DEFAULT)` 门禁；二次 `OVERRIDDEN` `fp_final` 真实降幅、早退 `TARGET_REACHED`、`<5s` 豁免 `PD_NO_DROP`、`escalated=1` 回读后置位及 `PLS_OVERRIDE` `reassert=0` 复位源码锚点 |
+| `test_invariants_prop.c` | v0.9.0 不变量穷举 + 20 万次随机属性测试（**白盒** `#include "jetpilotd.c"`） | (a) `fp` 穷举 `[1,16384]` 水位与 `<95%` 护栏及单调性；(b) `band[-10..200]×state[0..255]×known[0..1]` 穷举 `jp_kill_allowed_with_state()` fail-closed 语义（含 `band < BAND_IDLE`）；(c) 10 万次随机 `pulse_no_drop_judge()`；(d) 5 万次随机时钟 `pulse_circuit_on_gone()`/`pulse_circuit_skip_reason()` 冷却与跨日过期；(e) 5 万次随机状态 `pulse_next_wait_ms()` 区间 `[1, default_secs*1000]` 与 `unresponsive` 关门 |
+| `test_v091_idle.c` | v0.9.1 / Build 36 空转/唤醒修复与 `SELF` 自计量（**白盒** `#include "jetpilotd.c"`，`JP_TEST_LOG_SINK` 编译期测试桩） | F1 `load_config()`/`should_stop()` 共享 `s_config_stamp` 门控与读失败零半更新；F2 缺失配置沿用旧规则与 `g_applied`（零 `RETURN`/零 `sleep(5)`/边沿 1 WARN + 1 INFO）；F3 锁屏退避 `10,10,60,120,180`（`< JP_SNAPSHOT_TTL_SECS`）及 5 类重置、门控优先；`SELF` 7 类唤醒、`DIAG_OFF` 独立输出、`pulse_calc_cpu_ms` 复用、小时清零与 TSan 并发原子累加 |
 
 ### v0.8.9 静态断言能力边界（据实声明）
 
@@ -107,6 +109,22 @@ sudo rm -rf /tmp/jp_diag_t && sudo /tmp/jp_test_bin/v089diag
 #                                # ALL v0.8.9 DIAG CHANNELS TESTS OK
 # TSan / ASan+UBSan 同参替换 -fsanitize=thread / -fsanitize=address,undefined 各跑一遍。
 # 注意：不要把 gcc 输出管道进 head（SIGPIPE 会留下空产物）；日志断言直接读 /tmp/jp_diag_t/daemon.log。
+
+# --- v0.9.0 不变量穷举 + 20 万次随机属性测试（白盒整源码编译） ---
+cd <仓库根>
+gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+    -Wall -Wextra -Werror -Itests -Isrc tests/test_invariants_prop.c -o /tmp/jp_test_bin/invariants_prop -lpthread
+/tmp/jp_test_bin/invariants_prop   # ALL INVARIANT PROPERTY TESTS OK
+
+# --- v0.9.1 / Build 36 空转修复 + SELF 自计量（ASan+UBSan 与 TSan） ---
+gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+    -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_v091_t"' -Itests -Isrc \
+    tests/test_v091_idle.c -o /tmp/jp_test_bin/v091_idle_asan -lpthread
+/tmp/jp_test_bin/v091_idle_asan    # ALL v0.9.1 IDLE TESTS OK
+gcc -O1 -g -fsanitize=thread -std=gnu11 -D_GNU_SOURCE \
+    -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_v091_tsan"' -Itests -Isrc \
+    tests/test_v091_idle.c -o /tmp/jp_test_bin/v091_idle_tsan -lpthread
+setarch $(uname -m) -R /tmp/jp_test_bin/v091_idle_tsan   # ALL v0.9.1 IDLE TESTS OK
 
 # --- 批次2 P2 文档性用例 ---
 gcc -O2 -std=gnu11 -Wall -Wextra jp_stale_seen.c -o /tmp/jp_test_bin/stale
