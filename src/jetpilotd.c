@@ -2817,11 +2817,29 @@ static int jp_file_stat_changed(const char *path, jp_file_stamp_t *stamp, int *o
 /* =========================================================================
  * E1 快慢双节奏 / E2 自适应退避 / E4 定向查询兜底 (docs/optimization-design.md)
  * ========================================================================= */
-/* E2: 退避常量集中定义（亮屏 5→60s；慢轮周期 30→240s；锁屏 10/60s 独立、不参与退避） */
+/* E2: 退避常量集中定义（亮屏 5→60s；慢轮周期 30→240s；锁屏退避 10/10/60/120/180s < TTL） */
 #define BACKOFF_BASE_SECS 5
 #define BACKOFF_MAX_SECS  60
 #define SLOW_BASE_SECS    30
 #define SLOW_MAX_SECS     JP_SNAPSHOT_TTL_SECS
+#define LOCKED_MAX_SECS   180
+_Static_assert(LOCKED_MAX_SECS + 30 < JP_SNAPSHOT_TTL_SECS,
+               "LOCKED_MAX_SECS must stay strictly below JP_SNAPSHOT_TTL_SECS with >=30s margin");
+
+static int jp_locked_backoff_secs(int passes) {
+    static const int k_steps[] = { 10, 10, 60, 120, LOCKED_MAX_SECS };
+    const int n = (int)(sizeof(k_steps) / sizeof(k_steps[0]));
+    if (passes < 0) passes = 0;
+    if (passes >= n) return LOCKED_MAX_SECS;
+    return k_steps[passes];
+}
+
+static int jp_locked_backoff_should_reset(int has_actions, int has_appmon_event,
+                                          int lock_changed, int config_changed,
+                                          int handle_bands_req) {
+    return (has_actions || has_appmon_event || lock_changed ||
+            config_changed || handle_bands_req) ? 1 : 0;
+}
 
 /* E4: 快轮模式（三级兜底链）
  *   PID1     GET_PRIORITY_LIST(1, pid>0) 单 pid 定向查有效档位（XNU memorystatus_get_priority_pid）
@@ -9450,7 +9468,7 @@ int main(int argc, char *argv[]) {
         bgkill_load_config();
 
         int appmon_need_bg_scan = 0;
-        (void)appmon_drain_events(&appmon_need_bg_scan);
+        int appmon_events = appmon_drain_events(&appmon_need_bg_scan);
 
         char bands_token[128] = {0};
         int handle_bands_req = 0;
@@ -9896,15 +9914,25 @@ int main(int argc, char *argv[]) {
             if (slow_round_now) g_slow_due_mono = mono_now() + g_slow_period;
         }
 
-        /* v0.8.6 A3 + v0.8.7: 统一重算门控与精确等待毫秒数（含 250ms 档位跌落快检与 delay_s 到点唤醒） */
-        int base_secs = g_locked ? ((g_locked_passes < 2) ? 10 : 60) : g_interval;
+        /* v0.8.6 A3 + v0.8.7 + v0.9.1 F3: 锁屏逐级退避 10/10/60/120/180s（< TTL），并由门控优先 */
+        if (g_locked) {
+            if (jp_locked_backoff_should_reset(slow_actions > 0 || fast_round_actions > 0,
+                                               appmon_events > 0 || prev_appmon_woke,
+                                               lock_changed_prev, config_changed,
+                                               handle_bands_req)) {
+                g_locked_passes = 0;
+            }
+        } else {
+            g_locked_passes = 0;
+        }
+        int base_secs = g_locked ? jp_locked_backoff_secs(g_locked_passes) : g_interval;
         int wait_reason = JP_WAIT_REASON_NORMAL;
         int wait_ms = pulse_next_wait_ms(mono_now(), base_secs, &pulse_gate_active, &wait_reason);
 
         if (should_stop() || g_got_sigterm) break;
 
         if (g_locked) {
-            g_locked_passes++;
+            if (g_locked_passes < 4) g_locked_passes++;
         } else {
             g_locked_passes = 0;
         }
@@ -9917,7 +9945,7 @@ int main(int argc, char *argv[]) {
         prev_appmon_woke = appmon_woke;
         prev_wait_reason = wait_reason;
         prev_cfg_missing = cfg_missing_now;
-        /* 注意：锁屏时最长 60 秒才发现 running.flag 被删（停止变慢），
+        /* 注意：锁屏时最长 180 秒才发现 running.flag 被删（停止变慢），
          * 但点「停止」时人在用手机、是亮屏状态，实际不影响。 */
     }
 
