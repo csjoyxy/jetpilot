@@ -1221,6 +1221,12 @@ const NSInteger kBgKillMaxRules = 32;
         JPBgKillLine *gl = [JPBgKillLine new];
         gl.isGlobalLine = YES;
         [self.lines insertObject:gl atIndex:0];
+        for (NSUInteger i = 0; i < self.lines.count; i++) {
+            JPBgKillLine *l = self.lines[i];
+            if (!l.isUnknownOrComment && l.rule) {
+                l.rule.lineIndex = (NSInteger)i;
+            }
+        }
     }
 
     NSMutableArray<NSString *> *outputLines = [NSMutableArray array];
@@ -1291,12 +1297,12 @@ const NSInteger kBgKillMaxRules = 32;
         }
     }
 
-    for (NSUInteger i = 0; i < self.lines.count; i++) {
-        JPBgKillLine *l = self.lines[i];
+    /* 其次按 lineIndex + 同 bid 定位（与 JPPulseConfig / JPRestartConfig 对齐，避免重复行错位） */
+    if (rule.lineIndex >= 0 && (NSUInteger)rule.lineIndex < self.lines.count) {
+        JPBgKillLine *l = self.lines[(NSUInteger)rule.lineIndex];
         if (!l.isUnknownOrComment && l.rule && [l.rule.bid isEqualToString:bid]) {
             JPBgKillRule *oldRule = l.rule;
             l.rule = rule;
-            rule.lineIndex = (NSInteger)i;
             if (oldRule != rule) {
                 NSUInteger rIdx = [self.rules indexOfObjectIdenticalTo:oldRule];
                 if (rIdx != NSNotFound) {
@@ -1310,22 +1316,32 @@ const NSInteger kBgKillMaxRules = 32;
         }
     }
 
-    if (rule.lineIndex >= 0 && (NSUInteger)rule.lineIndex < self.lines.count) {
-        JPBgKillLine *l = self.lines[(NSUInteger)rule.lineIndex];
-        if (!l.isUnknownOrComment && l.rule) {
-            JPBgKillRule *oldRule = l.rule;
-            l.rule = rule;
-            if (oldRule != rule) {
-                NSUInteger rIdx = [self.rules indexOfObjectIdenticalTo:oldRule];
-                if (rIdx != NSNotFound) {
-                    self.rules[rIdx] = rule;
-                } else {
-                    [self.rules addObject:rule];
-                }
-            }
-            [self updateDuplicateRules];
-            return;
+    /* 再次仅在单条匹配该 bid 时替换（非重复行场景） */
+    JPBgKillLine *singleMatch = nil;
+    NSUInteger singleIdx = 0;
+    int matchCount = 0;
+    for (NSUInteger i = 0; i < self.lines.count; i++) {
+        JPBgKillLine *l = self.lines[i];
+        if (!l.isUnknownOrComment && l.rule && [l.rule.bid isEqualToString:bid]) {
+            singleMatch = l;
+            singleIdx = i;
+            matchCount++;
         }
+    }
+    if (matchCount == 1 && singleMatch) {
+        JPBgKillRule *oldRule = singleMatch.rule;
+        singleMatch.rule = rule;
+        rule.lineIndex = (NSInteger)singleIdx;
+        if (oldRule != rule) {
+            NSUInteger rIdx = [self.rules indexOfObjectIdenticalTo:oldRule];
+            if (rIdx != NSNotFound) {
+                self.rules[rIdx] = rule;
+            } else {
+                [self.rules addObject:rule];
+            }
+        }
+        [self updateDuplicateRules];
+        return;
     }
 
     JPBgKillLine *newLine = [JPBgKillLine new];
@@ -1420,12 +1436,21 @@ const NSInteger kRestartLowThrWarnMB = 100;
 }
 
 + (instancetype)loadFromPath:(NSString *)path {
-    JPRestartConfig *cfg = [JPRestartConfig new];
-    cfg.hasTrailingNewline = YES;
-    if (!path || path.length == 0) return cfg;
+    if (!path || path.length == 0) return nil;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:path]) {
+        JPRestartConfig *cfg = [JPRestartConfig new];
+        cfg.hasTrailingNewline = YES;
+        return cfg;
+    }
 
     NSString *raw = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-    if (!raw || raw.length == 0) return cfg;
+    if (!raw) return nil;
+
+    JPRestartConfig *cfg = [JPRestartConfig new];
+    cfg.hasTrailingNewline = YES;
+    if (raw.length == 0) return cfg;
 
     BOOL hasTrailingNewline = [raw hasSuffix:@"\n"] || [raw hasSuffix:@"\r"];
     NSString *normalized = [raw stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];

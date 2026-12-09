@@ -242,7 +242,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.9.1"
+#define JP_VERSION   "0.9.2"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -1758,6 +1758,7 @@ typedef struct {
 
 static jp_file_stamp_t s_config_stamp = {0}; /* config.txt 唯一变更戳（仅 load_config 消费） */
 static int g_config_missing = 0;             /* 1 = 处于缺失/读失败告警态（变化时打一次日志） */
+static int g_config_ever_loaded = 0;         /* 1 = 进程生命周期内至少成功加载过一次 config.txt */
 static int g_config_stop_requested = 0;      /* 已缓存的首行 "stop" 指令 */
 
 static int jp_file_stat_changed(const char *path, jp_file_stamp_t *stamp, int *out_file_absent);
@@ -1862,6 +1863,7 @@ static int load_config(int *changed_out) {
     }
 
     s_config_stamp.open_failed = 0;
+    g_config_ever_loaded = 1;
     if (new_nprotect > 0) memcpy(g_protect, new_protect, (size_t)new_nprotect * sizeof(rule_t));
     if (new_ndemote > 0) memcpy(g_demote, new_demote, (size_t)new_ndemote * sizeof(rule_t));
     g_nprotect = new_nprotect;
@@ -2839,6 +2841,13 @@ static int jp_locked_backoff_should_reset(int has_actions, int has_appmon_event,
                                           int handle_bands_req) {
     return (has_actions || has_appmon_event || lock_changed ||
             config_changed || handle_bands_req) ? 1 : 0;
+}
+
+static int jp_locked_backoff_next_passes(int cur_passes, int locked_now, int wait_reason) {
+    if (!locked_now) return 0;
+    if (wait_reason != JP_WAIT_REASON_NORMAL) return cur_passes;
+    if (cur_passes < 0) return 1;
+    return (cur_passes < 4) ? (cur_passes + 1) : 4;
 }
 
 /* E4: 快轮模式（三级兜底链）
@@ -5736,8 +5745,8 @@ static void *pulse_worker_thread(void *arg) {
                 break;
             }
 
-            /* 卡 P-2 + Build 34: 30s 内允许最多 PULSE_REASSERT_MAX_COUNT (3) 次重设限；
-             * 已置 JP_MEMSTAT_SUSPENDED 位时不重设；现读档位 < BAND_PROTECT_DEFAULT 且 fp_ovr > target */
+            /* 卡 P-2 + Build 34 + v0.9.2: 30s 内允许最多 PULSE_REASSERT_MAX_COUNT (3) 次重设限；
+             * 已置 JP_MEMSTAT_SUSPENDED 位时不重设；现读档位须在候选后台区间 jp_is_candidate(0..95，绝不触碰前台>=100) 且 fp_ovr > target */
             pulse_rule_t rule_snap;
             int have_rule = pulse_find_rule(bid, &rule_snap);
             uint64_t target_mb = have_rule ? (uint64_t)rule_snap.target_mb : 0;
@@ -5747,8 +5756,8 @@ static void *pulse_worker_thread(void *arg) {
                 reassert_count < PULSE_REASSERT_MAX_COUNT &&
                 !is_suspended &&
                 ovr_t <= PULSE_REASSERT_MAX_SEC &&
-                band >= BAND_IDLE &&
-                band < BAND_PROTECT_DEFAULT &&
+                band_ok &&
+                jp_is_candidate(band) &&
                 fp_ovr > target_mb) {
                 reassert_count++;
                 proc_identity_t check_reassert_ident;
@@ -5847,9 +5856,9 @@ static void *pulse_worker_thread(void *arg) {
                 int esc_entry_ok = (jp_read_current_entry(pid, &esc_band, &esc_state) == 0);
                 int esc_suspended = (esc_entry_ok && (esc_state & JP_MEMSTAT_SUSPENDED) != 0);
                 int esc_band_ok = esc_entry_ok
-                                  ? (esc_band >= BAND_IDLE && esc_band < BAND_PROTECT_DEFAULT)
+                                  ? jp_is_candidate(esc_band)
                                   : (pulse_get_cur_priority(pid, &esc_band) == 0 &&
-                                     esc_band >= BAND_IDLE && esc_band < BAND_PROTECT_DEFAULT);
+                                     jp_is_candidate(esc_band));
                 if (esc_cpu_ms > 0 && !esc_suspended && esc_band_ok) {
                     uint64_t L2 = calc_pulse_limit_stage2(cur_fp);
                     if (loop_props.memlimit_active > 0 && L2 > (uint64_t)loop_props.memlimit_active) {
@@ -5985,8 +5994,8 @@ static void *pulse_worker_thread(void *arg) {
             }
 
             int32_t cur_prio = -1;
-            if (pulse_get_cur_priority(pid, &cur_prio) == 0 && cur_prio == BAND_FOREGROUND) {
-                break; /* 采样期间回到前台，停止采样 */
+            if (pulse_get_cur_priority(pid, &cur_prio) == 0 && jp_is_foreground(cur_prio)) {
+                break; /* 采样期间回到前台或系统抬升档，停止采样 */
             }
 
             uint64_t post_fp = 0;
@@ -9552,9 +9561,11 @@ int main(int argc, char *argv[]) {
         int fast_round_actions = 0;
         int pulse_gate_active = 0;   /* D-003: 本轮门控是否打开（用于约束下一次唤醒间隔） */
 
+        int run_cfg_rules = (!cfg_missing_now || g_config_ever_loaded);
+
         if (!slow_round_now) {
             g_self.n_fast_round++;
-            if (!cfg_missing_now) {
+            if (run_cfg_rules) {
                 /* E1 快轮：不调 proc_pidpath / mempressure_round / write_status */
                 fast_round_actions = fast_round();
             }
@@ -9586,10 +9597,10 @@ int main(int argc, char *argv[]) {
                 }
             }
         } else {
-        g_self.n_slow_round++;
         /* DIAG2: 小时级 DIAG_STATS 只在慢轮发出（慢轮最长 240s，足以覆盖整点）；
          * 快轮分支内绝不写任何 DIAG 行。
-         * SELF: 与小时级汇总同时机，但完全独立于 diag_level_now() 门控。 */
+         * SELF: 与小时级汇总同时机，但完全独立于 diag_level_now() 门控；
+         * 先结算上一小时再计入本轮 slow/get_list/pidpath，避免跨整点首轮计数分裂。 */
         {
             time_t diag_t = time(NULL);
             struct tm diag_tm;
@@ -9606,7 +9617,8 @@ int main(int argc, char *argv[]) {
             }
             (void)self_hourly_check(diag_tm.tm_hour, now_mono_start);
         }
-        if (!cfg_missing_now) {
+        g_self.n_slow_round++;
+        {
         int count = 0;
         memorystatus_priority_entry_t *list = get_list(&count);
 
@@ -9633,13 +9645,13 @@ int main(int argc, char *argv[]) {
                 const char *demote_frag = NULL;
                 int32_t demote_target = BAND_BACKGROUND;
                 int skip_this_round = 0;   /* 本轮是否走了 SKIP：非 SKIP 路径要清去重项 */
-                applied_t *prev = applied_find(pid);
+                applied_t *prev = run_cfg_rules ? applied_find(pid) : NULL;
                 if (prev) {
                     prev->seen = 1;
                     applied_observe_band(prev, cur);
                 }
                 /* 首轮认领：上个实例记录过、且当前档位仍等于它设的值 */
-                if (!prev && g_nold_targets > 0 && !jp_is_foreground(cur)) {
+                if (run_cfg_rules && !prev && g_nold_targets > 0 && !jp_is_foreground(cur)) {
                     int32_t ot = 0, oorig = 0;
                     int ok = 0;
                     if (old_target_find(pid, &ot, &oorig, &ok) && cur == ot) {
@@ -9682,7 +9694,7 @@ int main(int argc, char *argv[]) {
                  * once/bid/day 去重，纯观测不改任何判定/门槛/动作。 */
                 jp_frozen_obs_note(cur, list[i].state, 1,
                                    app_bid ? app_bid : app_bid_for_path(path), pid);
-                if (path_matches(path, app_bid, g_protect, g_nprotect, &target, &frag)) {
+                if (run_cfg_rules && path_matches(path, app_bid, g_protect, g_nprotect, &target, &frag)) {
                     protected_now++;
                     if (!app_bid) {
                         app_bid = app_bid_for_path(path);
@@ -9749,7 +9761,7 @@ int main(int argc, char *argv[]) {
                             }
                         }
                     }
-                } else if (path_matches(path, app_bid, g_demote, g_ndemote, &demote_target, &demote_frag)) {
+                } else if (run_cfg_rules && path_matches(path, app_bid, g_demote, g_ndemote, &demote_target, &demote_frag)) {
                     if (!app_bid) {
                         app_bid = app_bid_for_path(path);
                     }
@@ -9784,7 +9796,7 @@ int main(int argc, char *argv[]) {
                                    g_last_err_no, strerror(g_last_err_no));
                         }
                     }
-                } else if (prev && prev->band == cur && !jp_is_foreground(cur) &&
+                } else if (run_cfg_rules && prev && prev->band == cur && !jp_is_foreground(cur) &&
                            jp_attribution_trusted(prev, applied_mono_now())) {
                     /* T3-IMP 3.3: 同上，数值相等不足以推断归属 */
                     if (cur > BAND_BACKGROUND) {
@@ -9840,8 +9852,10 @@ int main(int argc, char *argv[]) {
             }
             mempressure_round(list, count);
             free(list);
-            applied_prune();
-            g_nold_targets = 0;  /* 首轮结束，清空旧记录 */
+            if (run_cfg_rules) {
+                applied_prune();
+                g_nold_targets = 0;  /* 首轮结束，清空旧记录 */
+            }
             g_slow_list_fail_streak = 0;   /* E4: 全表恢复，清连续失败计数 */
             fast_mode_recover_on_slow_success();   /* E4/P2: SLEEP/失败 LEGACY 回升 LISTSCAN（env 强制除外） */
         } else {
@@ -9852,7 +9866,7 @@ int main(int argc, char *argv[]) {
                 JPLOG(JP_WARN, "%-6s get_list_fail x3 -> legacy full-scan every round", "E4");
             }
         }
-        }  /* end if (!cfg_missing_now) */
+        }  /* end slow scan block */
         }  /* end if (slow_round_now) */
 
         if (bf) {
@@ -9870,16 +9884,18 @@ int main(int argc, char *argv[]) {
 
         /* E3: status 只在慢轮写（快轮不重建 plist/dlist，避免用空列表写出错误 body）；
          * force=handle_bands_req：用户在看档位页时即使内容没变也刷新 updated=；
-         * config.txt 缺失沿用旧规则时不覆盖 status.txt 为空。 */
-        if (slow_round_now && !cfg_missing_now) {
-            write_status(protected_now, demoted_pids, plist, nplist, dlist, ndlist, handle_bands_req);
+         * 仅在从未成功加载过 config.txt 时避免覆盖 status.txt 为空，已有内存规则时正常更新。 */
+        if (slow_round_now) {
+            if (run_cfg_rules) {
+                write_status(protected_now, demoted_pids, plist, nplist, dlist, ndlist, handle_bands_req);
+            }
             mempressure_write_state();
         }
 
-        /* ---- E2: 自适应退避（快/慢轮都统计；锁屏 10/60s 独立，不参与退避） ---- */
+        /* ---- E2: 自适应退避（快/慢轮都统计；锁屏 10/10/60/120/180s 独立，不参与退避） ---- */
         {
             int idle;
-            if (cfg_missing_now) {
+            if (!run_cfg_rules) {
                 idle = 1;
             } else if (slow_round_now) {
                 /* 慢轮空转：无动作 + config 未变 + 无 bands.req +
@@ -9931,11 +9947,7 @@ int main(int argc, char *argv[]) {
 
         if (should_stop() || g_got_sigterm) break;
 
-        if (g_locked) {
-            if (g_locked_passes < 4) g_locked_passes++;
-        } else {
-            g_locked_passes = 0;
-        }
+        g_locked_passes = jp_locked_backoff_next_passes(g_locked_passes, g_locked, wait_reason);
         int appmon_woke = 0;
         int lock_woke = 0;
         wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke);

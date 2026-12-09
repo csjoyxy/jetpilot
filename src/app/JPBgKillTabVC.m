@@ -376,7 +376,7 @@
             min0Label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
             min0Label.textColor = UIColor.systemOrangeColor;
             min0Label.numberOfLines = 0;
-            min0Label.text = @"⚠️ 切到后台约 10 秒内就会被结束（锁屏时最长约 2 分钟），包括跳到别的 App 付款或验证的情况。";
+            min0Label.text = @"⚠️ 切到后台约 10 秒内就会被结束（锁屏时最长约 3 分钟），包括跳到别的 App 付款或验证的情况。";
             [stack addArrangedSubview:min0Label];
         }
 
@@ -584,6 +584,11 @@
     }]];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (alert.popoverPresentationController) {
+        alert.popoverPresentationController.sourceView = self.view;
+        alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+        alert.popoverPresentationController.permittedArrowDirections = 0;
+    }
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -612,7 +617,7 @@
     [self refreshStatus];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(refreshStatus)
+                                             selector:@selector(handleDidBecomeActive)
                                                  name:UIApplicationDidBecomeActiveNotification
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -621,12 +626,37 @@
                                                object:nil];
 }
 
+- (void)handleDidBecomeActive {
+    if (self.isViewLoaded && self.view.window != nil) {
+        [self refreshStatus];
+        [self startPollingTimer];
+    }
+}
+
+- (void)refreshInstalledAppsAsync {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSArray<JPInstalledApp *> *scanned = [JPInstalledApp scanInstalledApps];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (scanned.count != strongSelf.installedApps.count) {
+                strongSelf.installedApps = scanned;
+                [strongSelf rebuildRulesCards];
+            } else {
+                strongSelf.installedApps = scanned;
+            }
+        });
+    });
+}
+
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self loadConfig];
     [self rebuildRulesCards];
     [self refreshStatus];
     [self startPollingTimer];
+    [self refreshInstalledAppsAsync];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -755,7 +785,7 @@
     footer.textColor = UIColor.tertiaryLabelColor;
     footer.textAlignment = NSTextAlignmentCenter;
     footer.numberOfLines = 0;
-    footer.text = @"改动实时自动保存 · 亮屏约 10 秒内，锁屏最长约 60 秒生效";
+    footer.text = @"改动实时自动保存 · 亮屏约 10 秒内，锁屏最长约 3 分钟生效";
     [self.contentStackView addArrangedSubview:footer];
 }
 
@@ -943,7 +973,9 @@
 - (void)loadConfig {
     self.config = [JPBgKillConfig loadFromPath:kBgKillConfig];
     self.masterSwitch.on = self.config ? self.config.isGlobalEnabled : NO;
-    self.installedApps = [JPInstalledApp scanInstalledApps];
+    if (self.installedApps.count == 0) {
+        self.installedApps = [JPInstalledApp scanInstalledApps];
+    }
 }
 
 - (void)updateMasterSwitchUIAnimated:(BOOL)animated {
@@ -1293,60 +1325,71 @@
     s_restartInProgress = YES;
     self.versionWarningBanner.enabled = NO;
 
-    int pre_rc = 0, pre_exit = 0, pre_sig = 0, pre_errno = 0;
-    NSString *pre_reason = nil;
-    if (![JPDaemonManager precheckDaemonWithRc:&pre_rc exitOut:&pre_exit sigOut:&pre_sig errOut:&pre_errno reason:&pre_reason]) {
-        self.restartInProgress = NO;
-        s_restartInProgress = NO;
-        self.versionWarningBanner.enabled = YES;
-        NSString *errDetail = (pre_errno == ETIMEDOUT)
-            ? @"(5 秒内未退出，已结束探测进程)"
-            : ((pre_errno != 0)
-                ? [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d, errno=%d: %s)", pre_rc, pre_exit, pre_sig, pre_errno, strerror(pre_errno)]
-                : [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d)", pre_rc, pre_exit, pre_sig]);
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"预检失败，已保持旧守护进程运行"
-                                                                       message:[NSString stringWithFormat:@"重启预检失败: %@\n%@\n旧守护进程未停止，继续保持运行。",
-                                                                                pre_reason ?: @"未知错误", errDetail]
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
-    }
-
-    [JPDaemonManager stopDaemon];
-    NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
-    pid_t pid = (pid_t)[pidStr intValue];
-    if (pid > 0 && JPIsPidJetpilotd(pid)) {
-        kill(pid, SIGTERM);
-    } else {
-        [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
-        pid = 0;
-    }
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (!JPWaitForDaemonExit(pid)) {
-            [@"run" writeToFile:kFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                weakSelf.restartInProgress = NO;
-                s_restartInProgress = NO;
-                weakSelf.versionWarningBanner.enabled = YES;
-                [weakSelf refreshStatus];
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重启失败"
-                                                                               message:@"旧守护进程未退出，请稍后再试"
-                                                                        preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-                [weakSelf presentViewController:alert animated:YES completion:nil];
-            });
+    [JPDaemonManager precheckDaemonAsyncWithCompletion:^(BOOL passed, int pre_rc, int pre_exit, int pre_sig, int pre_errno, NSString *pre_reason) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!passed) {
+            NSLog(@"SPAWN_PRECHECK_FAIL rc=%d exit=%d sig=%d errno=%d", pre_rc, pre_exit, pre_sig, pre_errno);
+            s_restartInProgress = NO;
+            if (!strongSelf) return;
+            strongSelf.restartInProgress = NO;
+            strongSelf.versionWarningBanner.enabled = YES;
+            NSString *errDetail = (pre_errno == ETIMEDOUT)
+                ? @"(5 秒内未退出，已结束探测进程)"
+                : ((pre_errno != 0)
+                    ? [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d, errno=%d: %s)", pre_rc, pre_exit, pre_sig, pre_errno, strerror(pre_errno)]
+                    : [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d)", pre_rc, pre_exit, pre_sig]);
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"预检失败，已保持旧守护进程运行"
+                                                                           message:[NSString stringWithFormat:@"重启预检失败: %@\n%@\n旧守护进程未停止，继续保持运行。",
+                                                                                    pre_reason ?: @"未知错误", errDetail]
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [strongSelf presentViewController:alert animated:YES completion:nil];
             return;
         }
-        [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            weakSelf.restartInProgress = NO;
+        if (!strongSelf) {
             s_restartInProgress = NO;
-            weakSelf.versionWarningBanner.enabled = YES;
-            [weakSelf startDaemon];
+            return;
+        }
+
+        [JPDaemonManager stopDaemon];
+        NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
+        pid_t pid = (pid_t)[pidStr intValue];
+        if (pid > 0 && JPIsPidJetpilotd(pid)) {
+            kill(pid, SIGTERM);
+        } else {
+            [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
+            pid = 0;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!JPWaitForDaemonExit(pid)) {
+                [@"run" writeToFile:kFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    s_restartInProgress = NO;
+                    __strong typeof(weakSelf) innerSelf = weakSelf;
+                    if (!innerSelf) return;
+                    innerSelf.restartInProgress = NO;
+                    innerSelf.versionWarningBanner.enabled = YES;
+                    [innerSelf refreshStatus];
+                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重启失败"
+                                                                                   message:@"旧守护进程未退出，请稍后再试"
+                                                                            preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                    [innerSelf presentViewController:alert animated:YES completion:nil];
+                });
+                return;
+            }
+            [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                s_restartInProgress = NO;
+                __strong typeof(weakSelf) innerSelf = weakSelf;
+                if (!innerSelf) return;
+                innerSelf.restartInProgress = NO;
+                innerSelf.versionWarningBanner.enabled = YES;
+                [innerSelf startDaemon];
+            });
         });
-    });
+    }];
 }
 
 @end

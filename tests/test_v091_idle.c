@@ -250,6 +250,7 @@ static void reset_config_test_env(void) {
     unlink(FLAG_PATH);
     memset(&s_config_stamp, 0, sizeof(s_config_stamp));
     g_config_missing = 0;
+    g_config_ever_loaded = 0;
     g_config_stop_requested = 0;
     g_got_sigterm = 0;
     g_nprotect = 0;
@@ -364,6 +365,8 @@ static void test_f2_missing_config_preserve_and_logs(void) {
     }
     CHECK(g_nprotect == 1 && strcmp(g_protect[0].frag, "bid:com.tencent.xin") == 0,
           "F2 missing config keeps previous g_protect rules");
+    CHECK(g_config_ever_loaded == 1,
+          "F2 g_config_ever_loaded stays 1 after config.txt disappears");
     CHECK(g_napplied == 1 && g_applied[0].pid == 4321 && g_applied[0].band == 90,
           "F2 missing config does NOT trigger RETURN or wipe g_applied");
     CHECK(g_test_cfg_fopen_count == fopens_before_missing,
@@ -383,7 +386,8 @@ static void test_f2_missing_config_preserve_and_logs(void) {
           test_logs_count_substr("config.txt missing") == 1,
           "F2 zero duplicate logs after recovery");
 
-    /* Static check: main loop must no longer sleep(BACKOFF_BASE_SECS) or sleep(5) */
+    /* Static check: main loop must no longer sleep(BACKOFF_BASE_SECS) or sleep(5),
+     * must keep mempressure_round running on missing config, and must settle SELF before n_slow_round++ */
     char *jsrc = read_jetpilotd_source();
     CHECK(jsrc != NULL, "F2 read src/jetpilotd.c");
     if (jsrc) {
@@ -391,6 +395,16 @@ static void test_f2_missing_config_preserve_and_logs(void) {
         CHECK(m != NULL && strstr(m, "sleep(BACKOFF_BASE_SECS)") == NULL &&
               strstr(m, "sleep(5)") == NULL,
               "F2 main() no longer sleeps in a 5s hot loop on missing config");
+        if (m) {
+            const char *p_self = strstr(m, "self_hourly_check(diag_tm.tm_hour, now_mono_start);");
+            const char *p_slow = strstr(m, "g_self.n_slow_round++;");
+            CHECK(p_self != NULL && p_slow != NULL && p_self < p_slow,
+                  "SELF hourly check runs before g_self.n_slow_round++");
+            CHECK(strstr(m, "int run_cfg_rules = (!cfg_missing_now || g_config_ever_loaded);") != NULL,
+                  "F2 main() uses run_cfg_rules so preserved rules & mempressure_round stay active");
+            CHECK(strstr(m, "g_locked_passes = jp_locked_backoff_next_passes(g_locked_passes, g_locked, wait_reason);") != NULL,
+                  "F3 main() advances g_locked_passes via jp_locked_backoff_next_passes");
+        }
         free(jsrc);
     }
 
@@ -465,6 +479,20 @@ static void test_f3_locked_backoff(void) {
     wms = pulse_next_wait_ms(mono, 180, &open, &reason);
     CHECK(open == 0 && wms == 180000 && reason == JP_WAIT_REASON_NORMAL,
           "F3 closed gate uses 180000ms and NORMAL reason");
+
+    /* v0.9.2: gate short sleeps (250ms / 5s) must NOT advance locked backoff passes */
+    CHECK(jp_locked_backoff_next_passes(0, 1, JP_WAIT_REASON_GATE_250) == 0 &&
+          jp_locked_backoff_next_passes(2, 1, JP_WAIT_REASON_GATE_250) == 2 &&
+          jp_locked_backoff_next_passes(0, 1, JP_WAIT_REASON_GATE_5S) == 0 &&
+          jp_locked_backoff_next_passes(2, 1, JP_WAIT_REASON_GATE_5S) == 2,
+          "F3 gate short sleeps do not advance g_locked_passes");
+    CHECK(jp_locked_backoff_next_passes(0, 1, JP_WAIT_REASON_NORMAL) == 1 &&
+          jp_locked_backoff_next_passes(1, 1, JP_WAIT_REASON_NORMAL) == 2 &&
+          jp_locked_backoff_next_passes(3, 1, JP_WAIT_REASON_NORMAL) == 4 &&
+          jp_locked_backoff_next_passes(4, 1, JP_WAIT_REASON_NORMAL) == 4,
+          "F3 normal locked sleeps advance 0->1->2->3->4 and cap at 4");
+    CHECK(jp_locked_backoff_next_passes(3, 0, JP_WAIT_REASON_NORMAL) == 0,
+          "F3 unlocked resets passes to 0");
 
     printf("[3] F3 locked backoff + 5 resets + gate priority OK\n");
 }

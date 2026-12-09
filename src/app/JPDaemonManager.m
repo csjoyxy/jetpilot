@@ -135,13 +135,16 @@ static int JPSpawnPlainProbe(int *exitCodeOut, int *sigOut, int *errOut) {
 }
 
 
+static CFAbsoluteTime s_sharedLastSpawnTime = 0;
+
 @implementation JPDaemonManager
 
 + (JPDaemonState)daemonStateWithLastSpawnTime:(CFAbsoluteTime)lastSpawnTime {
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm fileExistsAtPath:kFlag]) return JPDaemonStateStopped;
 
-    if (lastSpawnTime > 0 && CFAbsoluteTimeGetCurrent() - lastSpawnTime < 10.0)
+    CFAbsoluteTime effectiveSpawn = (lastSpawnTime > s_sharedLastSpawnTime) ? lastSpawnTime : s_sharedLastSpawnTime;
+    if (effectiveSpawn > 0 && CFAbsoluteTimeGetCurrent() - effectiveSpawn < 10.0)
         return JPDaemonStateRunning;
 
     NSDate *mtime = [[fm attributesOfItemAtPath:kStatus error:nil] fileModificationDate];
@@ -171,13 +174,18 @@ static int JPSpawnPlainProbe(int *exitCodeOut, int *sigOut, int *errOut) {
     const char *argv[] = { bin.fileSystemRepresentation, NULL };
     int rc = posix_spawn(&pid, bin.fileSystemRepresentation, NULL, &attr, (char **)argv, environ);
     posix_spawnattr_destroy(&attr);
-    if (rc == 0 && lastSpawnTimeOut) {
-        *lastSpawnTimeOut = CFAbsoluteTimeGetCurrent();
+    if (rc == 0) {
+        CFAbsoluteTime nowSpawn = CFAbsoluteTimeGetCurrent();
+        s_sharedLastSpawnTime = nowSpawn;
+        if (lastSpawnTimeOut) {
+            *lastSpawnTimeOut = nowSpawn;
+        }
     }
     return rc;
 }
 
 + (void)stopDaemon {
+    s_sharedLastSpawnTime = 0;
     [NSFileManager.defaultManager removeItemAtPath:kFlag error:nil];
 }
 
@@ -372,6 +380,19 @@ static int JPSpawnPlainProbe(int *exitCodeOut, int *sigOut, int *errOut) {
     if (errOut) *errOut = 0;
     if (reasonOut) *reasonOut = nil;
     return YES;
+}
+
++ (void)precheckDaemonAsyncWithCompletion:(void (^)(BOOL passed, int rc, int exitCode, int sig, int err, NSString *reason))completion {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int pre_rc = 0, pre_exit = 0, pre_sig = 0, pre_errno = 0;
+        NSString *pre_reason = nil;
+        BOOL ok = [self precheckDaemonWithRc:&pre_rc exitOut:&pre_exit sigOut:&pre_sig errOut:&pre_errno reason:&pre_reason];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(ok, pre_rc, pre_exit, pre_sig, pre_errno, pre_reason);
+            }
+        });
+    });
 }
 
 + (void)handleSpawnFailure:(int)rc fromViewController:(UIViewController *)vc {

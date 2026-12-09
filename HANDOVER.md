@@ -8,26 +8,22 @@
 
 - **一句话目标**：面向非越狱 TrollStore 环境（目标机型 iPhone 11 / 4 GB RAM / iOS 16.4.1）的 iOS 后台保活与内存治理工具，由 UIKit 管理 App（`src/app/main.m`）与常驻 root 守护进程（`src/jetpilotd.c`）协同提供 **Jetsam 档位保护/降级**、**后台无损内存释放（`pulse`）**、**后台定时清理（`bgkill`）** 与 **超内存自动重启静默重拉（`restart`）**。
 - **当前状态**：
-  - 线上最新正式 Tag：`v0.8.8`（`06f978e`，`origin/main`）；此前本会话主导验收并正式发版 `v0.8.7`（`e9b0e0e`，Build `31`）。
-  - 最新开发分支与用户真机当前运行版本：`fix/v0.8.9-safety-batch1`（`2cc6135`，版本号 `0.8.9` / Build `33`，非发版预览包，尚未合入 `main`）。
-  - 刚完成跨 5 天真机日志复盘（2026-11-29 ~ 2026-12-04），已定位 `v0.8.9` 的关键误判 Bug 与优化项并获用户拍板开工，但代码尚未开始改动。
-- **最后活动时间**：2026-12-04（最近代码提交 `2cc6135` 时间为 `2026-12-02 16:02:32 UTC`；最近真机日志分析与用户确认开工时间为 `2026-12-03` 下午；交接归档时间为 `2026-12-04`）。
+  - 线上最新正式 Tag：`v0.9.1`（`fee55f6`，`origin/main`，Build `36`）。
+  - 当前开发预览分支：`review/v0.9.2`（基于 `fee55f6`，版本号 `0.9.2` / Build `37`，待推送触发 CI 出包并真机实测，尚未合入 `main`）。
+  - 已完成 `v0.9.1` 全量源码深审，并直接在 `review/v0.9.2` 落地 C 端（`src/jetpilotd.c`）与 App 端（7 个拆分 Objective-C 模块）全部 P1/P2 修复及单测更新。
+- **最后活动时间**：2026-12-09（`v0.9.1` 合入 `main` 后完成全量代码审查并在 `review/v0.9.2` 落盘 Build `37` 修复）。
 
 ---
 
 ## 2. 仓库状态
 
-- **当前分支**：`fix/v0.8.9-safety-batch1`（追踪 `origin/fix/v0.8.9-safety-batch1`）
-- **最新提交哈希（本 `HANDOVER.md` 提交前）**：`2cc6135`（完整 SHA：`2cc6135...`，`fix(v0.8.9): V9-AUD4 F1/F2 closure — PLS_OVERRIDE category routing + cat_other_dropped (non-release)`）
+- **当前分支**：`review/v0.9.2`（基于 `main` / `fee55f6` 切出，待推远端触发 Actions 验证与打包）
+- **基线提交哈希**：`fee55f6`（Tag `v0.9.1`，`origin/main`）
 - **其他关键分支 / Tag 指针**：
-  - `origin/main` & Tag `v0.8.8`：`06f978e`
-  - 本地 `main`：`e9b0e0e`（落后 `origin/main` 2 个提交，未 fast-forward）
-  - Tag `v0.8.7` & `review/v0.8.7`：`e9b0e0e`
-  - `origin/review/v0.8.9-safety-batch1`：`7dc3d6d`
-  - `origin/preview/0.8.9-pre2-artifacts`：`1fac363`（预发布 `.tipa` 暂存分支，未确认是否仍需保留）
-- **未提交 / 未推送的改动**：
-  - 新增 `HANDOVER.md` 之前，`git status` 工作区完全干净（`nothing to commit, working tree clean`），无未提交业务改动。
-  - 提交 `HANDOVER.md` 后，该提交位于本地 `fix/v0.8.9-safety-batch1` 分支（尚未推送到 `origin`）。
+  - `main` & `origin/main` & Tag `v0.9.1`：`fee55f6`（Build `36`）
+  - Tag `v0.8.9`：`52f78be`（Build `35`）
+  - Tag `v0.8.8`：`06f978e`
+  - Tag `v0.8.7`：`e9b0e0e`（Build `31`）
 
 ---
 

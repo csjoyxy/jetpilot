@@ -119,6 +119,11 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
         [weakSelf dismissViewControllerAnimated:YES completion:nil];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (alert.popoverPresentationController) {
+        alert.popoverPresentationController.sourceView = self.view;
+        alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+        alert.popoverPresentationController.permittedArrowDirections = 0;
+    }
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -422,13 +427,20 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     [self refreshStatus];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(refreshStatus)
+                                             selector:@selector(handleDidBecomeActive)
                                                  name:UIApplicationDidBecomeActiveNotification
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(stopPollingTimer)
                                                  name:UIApplicationDidEnterBackgroundNotification
                                                object:nil];
+}
+
+- (void)handleDidBecomeActive {
+    if (self.isViewLoaded && self.view.window != nil) {
+        [self refreshStatus];
+        [self startPollingTimer];
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -588,7 +600,7 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     footer.textColor = UIColor.tertiaryLabelColor;
     footer.textAlignment = NSTextAlignmentCenter;
     footer.numberOfLines = 0;
-    footer.text = @"改动实时自动保存 · 亮屏约 10 秒内，锁屏最长约 60 秒生效";
+    footer.text = @"改动实时自动保存 · 亮屏约 10 秒内，锁屏最长约 3 分钟生效";
     [self.contentStackView addArrangedSubview:footer];
 }
 
@@ -771,7 +783,7 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     lbl.translatesAutoresizingMaskIntoConstraints = NO;
     lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     lbl.textColor = UIColor.labelColor;
-    lbl.text = @"改动已保存 · 亮屏约 10 秒内，锁屏最长约 60 秒生效";
+    lbl.text = @"改动已保存 · 亮屏约 10 秒内，锁屏最长约 3 分钟生效";
 
     [self.saveNoticeToast addSubview:icon];
     [self.saveNoticeToast addSubview:lbl];
@@ -846,11 +858,24 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     [self.rules removeAllObjects];
     self.configExtraLines = [NSMutableArray array];
     self.logLevel = @"info";
+    self.configReadFailed = NO;
+
+    NSFileManager *fm = NSFileManager.defaultManager;
     NSError *err = nil;
-    NSString *content = [NSString stringWithContentsOfFile:kConfig encoding:NSUTF8StringEncoding error:&err];
-    if (!content || content.length == 0) {
+    NSString *content = nil;
+    if (![fm fileExistsAtPath:kConfig]) {
         content = DefaultConfig();
         [content writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } else {
+        content = [NSString stringWithContentsOfFile:kConfig encoding:NSUTF8StringEncoding error:&err];
+        if (!content) {
+            self.configReadFailed = YES;
+            return;
+        }
+        if (content.length == 0) {
+            content = DefaultConfig();
+            [content writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
     }
 
     NSArray<NSString *> *lines = [content componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
@@ -869,11 +894,11 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
         if ([verb isEqualToString:@"protect"]) {
             if (cleanTokens.count < 2) continue;
             NSString *frag = cleanTokens[1];
-            NSInteger band = 50;
+            NSInteger band = 90;
             if (cleanTokens.count >= 3) {
                 band = [cleanTokens[2] integerValue];
             }
-            if (band <= 0) band = 50;
+            if (band <= 0) band = 90;
             if (band < 30) band = 30;
             if (band > 95) band = 95;
 
@@ -927,6 +952,14 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
 }
 
 - (BOOL)saveConfigWithError:(NSError **)errorOut {
+    if (self.configReadFailed) {
+        if (errorOut) {
+            *errorOut = [NSError errorWithDomain:@"JetPilot"
+                                            code:1001
+                                        userInfo:@{NSLocalizedDescriptionKey: @"config.txt 读取失败，已禁止写入以保护原文件"}];
+        }
+        return NO;
+    }
     NSMutableString *outStr = [NSMutableString string];
     [outStr appendString:@"# JetPilot 规则（iOS 16 档位：后台 30，前台 100）\n"];
     [outStr appendString:@"# protect <路径片段> <档位，最高 95>\n"];
@@ -1173,6 +1206,62 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
         r.hasSameBand = ([bandCounts countForObject:@(r.targetBand)] > 1);
     }
 
+    if (self.configReadFailed) {
+        UIView *errCard = [UIView new];
+        errCard.translatesAutoresizingMaskIntoConstraints = NO;
+        errCard.backgroundColor = [UIColor.systemRedColor colorWithAlphaComponent:0.08];
+        errCard.layer.borderColor = [UIColor.systemRedColor colorWithAlphaComponent:0.35].CGColor;
+        errCard.layer.borderWidth = 1.0;
+        errCard.layer.cornerRadius = 14;
+        errCard.layer.cornerCurve = kCACornerCurveContinuous;
+        errCard.clipsToBounds = YES;
+
+        UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"exclamationmark.triangle.fill"]];
+        icon.translatesAutoresizingMaskIntoConstraints = NO;
+        icon.tintColor = UIColor.systemRedColor;
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        [errCard addSubview:icon];
+
+        UILabel *badge = [UILabel new];
+        badge.translatesAutoresizingMaskIntoConstraints = NO;
+        badge.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+        badge.textColor = UIColor.systemRedColor;
+        badge.text = @"配置文件读取失败 (config.txt)";
+        [errCard addSubview:badge];
+
+        UILabel *tip = [UILabel new];
+        tip.translatesAutoresizingMaskIntoConstraints = NO;
+        tip.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+        tip.textColor = UIColor.secondaryLabelColor;
+        tip.numberOfLines = 0;
+        tip.text = @"文件存在但编码非 UTF-8 或无法读取。已禁止写入以保护原文件，请修复后重新打开本页面。";
+        [errCard addSubview:tip];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [icon.leadingAnchor constraintEqualToAnchor:errCard.leadingAnchor constant:14],
+            [icon.topAnchor constraintEqualToAnchor:errCard.topAnchor constant:14],
+            [icon.widthAnchor constraintEqualToConstant:24],
+            [icon.heightAnchor constraintEqualToConstant:24],
+
+            [badge.topAnchor constraintEqualToAnchor:errCard.topAnchor constant:14],
+            [badge.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:10],
+            [badge.trailingAnchor constraintEqualToAnchor:errCard.trailingAnchor constant:-14],
+
+            [tip.topAnchor constraintEqualToAnchor:badge.bottomAnchor constant:4],
+            [tip.leadingAnchor constraintEqualToAnchor:badge.leadingAnchor],
+            [tip.trailingAnchor constraintEqualToAnchor:errCard.trailingAnchor constant:-14],
+            [tip.bottomAnchor constraintEqualToAnchor:errCard.bottomAnchor constant:-14]
+        ]];
+
+        [self.rulesStackView addArrangedSubview:errCard];
+        self.rulesSectionHeaderLabel.text = @"保护规则 (读取失败)";
+        self.addRuleCard.alpha = 0.5;
+        self.addRuleCard.userInteractionEnabled = NO;
+        return;
+    }
+    self.addRuleCard.alpha = 1.0;
+    self.addRuleCard.userInteractionEnabled = YES;
+
     if (self.rules.count == 0) {
         UIView *emptyCard = [UIView new];
         emptyCard.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1245,64 +1334,71 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     s_restartInProgress = YES;
     self.versionWarningBanner.enabled = NO;
 
-    int pre_rc = 0;
-    int pre_exit = 0;
-    int pre_sig = 0;
-    int pre_errno = 0;
-    NSString *pre_reason = nil;
-    if (![JPDaemonManager precheckDaemonWithRc:&pre_rc exitOut:&pre_exit sigOut:&pre_sig errOut:&pre_errno reason:&pre_reason]) {
-        NSLog(@"SPAWN_PRECHECK_FAIL rc=%d exit=%d sig=%d errno=%d", pre_rc, pre_exit, pre_sig, pre_errno);
-        self.restartInProgress = NO;
-        s_restartInProgress = NO;
-        self.versionWarningBanner.enabled = YES;
-        NSString *errDetail = (pre_errno == ETIMEDOUT)
-            ? @"(5 秒内未退出，已结束探测进程)"
-            : ((pre_errno != 0)
-                ? [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d, errno=%d: %s)", pre_rc, pre_exit, pre_sig, pre_errno, strerror(pre_errno)]
-                : [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d)", pre_rc, pre_exit, pre_sig]);
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"预检失败，已保持旧守护进程运行"
-                                                                       message:[NSString stringWithFormat:@"重启预检失败: %@\n%@\n旧守护进程未停止，继续保持运行。",
-                                                                                pre_reason ?: @"未知错误", errDetail]
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
-    }
-
-    [self stopDaemon];
-    NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
-    pid_t pid = (pid_t)[pidStr intValue];
-    if (pid > 0 && JPIsPidJetpilotd(pid)) {
-        kill(pid, SIGTERM);
-    } else {
-        [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
-        pid = 0;
-    }
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (!JPWaitForDaemonExit(pid)) {
-            [@"run" writeToFile:kFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                weakSelf.restartInProgress = NO;
-                s_restartInProgress = NO;
-                weakSelf.versionWarningBanner.enabled = YES;
-                [weakSelf refreshStatus];
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重启失败"
-                                                                               message:@"旧守护进程未退出，请稍后再试"
-                                                                        preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-                [weakSelf presentViewController:alert animated:YES completion:nil];
-            });
+    [JPDaemonManager precheckDaemonAsyncWithCompletion:^(BOOL passed, int pre_rc, int pre_exit, int pre_sig, int pre_errno, NSString *pre_reason) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!passed) {
+            NSLog(@"SPAWN_PRECHECK_FAIL rc=%d exit=%d sig=%d errno=%d", pre_rc, pre_exit, pre_sig, pre_errno);
+            s_restartInProgress = NO;
+            if (!strongSelf) return;
+            strongSelf.restartInProgress = NO;
+            strongSelf.versionWarningBanner.enabled = YES;
+            NSString *errDetail = (pre_errno == ETIMEDOUT)
+                ? @"(5 秒内未退出，已结束探测进程)"
+                : ((pre_errno != 0)
+                    ? [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d, errno=%d: %s)", pre_rc, pre_exit, pre_sig, pre_errno, strerror(pre_errno)]
+                    : [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d)", pre_rc, pre_exit, pre_sig]);
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"预检失败，已保持旧守护进程运行"
+                                                                           message:[NSString stringWithFormat:@"重启预检失败: %@\n%@\n旧守护进程未停止，继续保持运行。",
+                                                                                    pre_reason ?: @"未知错误", errDetail]
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [strongSelf presentViewController:alert animated:YES completion:nil];
             return;
         }
-        [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            weakSelf.restartInProgress = NO;
+        if (!strongSelf) {
             s_restartInProgress = NO;
-            weakSelf.versionWarningBanner.enabled = YES;
-            [weakSelf startDaemon];
+            return;
+        }
+
+        [strongSelf stopDaemon];
+        NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
+        pid_t pid = (pid_t)[pidStr intValue];
+        if (pid > 0 && JPIsPidJetpilotd(pid)) {
+            kill(pid, SIGTERM);
+        } else {
+            [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
+            pid = 0;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!JPWaitForDaemonExit(pid)) {
+                [@"run" writeToFile:kFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    s_restartInProgress = NO;
+                    __strong typeof(weakSelf) innerSelf = weakSelf;
+                    if (!innerSelf) return;
+                    innerSelf.restartInProgress = NO;
+                    innerSelf.versionWarningBanner.enabled = YES;
+                    [innerSelf refreshStatus];
+                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重启失败"
+                                                                                   message:@"旧守护进程未退出，请稍后再试"
+                                                                            preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                    [innerSelf presentViewController:alert animated:YES completion:nil];
+                });
+                return;
+            }
+            [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                s_restartInProgress = NO;
+                __strong typeof(weakSelf) innerSelf = weakSelf;
+                if (!innerSelf) return;
+                innerSelf.restartInProgress = NO;
+                innerSelf.versionWarningBanner.enabled = YES;
+                [innerSelf startDaemon];
+            });
         });
-    });
+    }];
 }
 
 - (void)handleStatusCardLongPress:(UILongPressGestureRecognizer *)gesture {
@@ -1387,6 +1483,12 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
 }
 
 - (void)refreshStatus {
+    if (self.configReadFailed) {
+        [self loadConfig];
+        if (!self.configReadFailed) {
+            [self rebuildRulesCards];
+        }
+    }
     JPDaemonState state = [self daemonState];
     BOOL running = (state == JPDaemonStateRunning);
     self.deadBanner.hidden = (state != JPDaemonStateDead);
@@ -1403,7 +1505,7 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
             [(JPRuleCardView *)v updateStatusWithInfo:st daemonRunning:running];
         }
     }
-    if (running && st.bidSupport) {
+    if (running && st.bidSupport && !self.configReadFailed) {
         [self checkAndMigrateLegacyRulesIfNeeded:st];
     }
 }
@@ -1586,6 +1688,14 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
 }
 
 - (void)showAddRuleSheet {
+    if (self.configReadFailed) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"配置读取失败"
+                                                                       message:@"config.txt 读取失败或损坏，已禁止写入。请修复后重试。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     if (self.rules.count >= 32) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"规则已达上限"
                                                                        message:@"最多支持添加 32 条保护规则"

@@ -579,6 +579,19 @@ static void test_worker_model_and_source_anchors(void) {
               "worker resets diag_reassert_ok on each override");
         CHECK(range_has(wb, we, "have_rule && rule_snap.enabled &&"),
               "worker requires active rule before reasserting");
+        CHECK(range_has(wb, we, "jp_is_candidate(band)"),
+              "worker allows protected background bands (90..95) on PULSE_REASSERT via jp_is_candidate");
+        CHECK(range_has(wb, we, "jp_is_candidate(esc_band)"),
+              "worker allows protected background bands (90..95) on PULSE_ESCALATE via jp_is_candidate");
+        CHECK(range_has(wb, we, "jp_is_foreground(cur_prio)"),
+              "worker post-restore sampling stops on both 100 and 120 via jp_is_foreground");
+        CHECK(jp_is_candidate(-1) == 0 && jp_is_candidate(0) == 1 &&
+              jp_is_candidate(90) == 1 && jp_is_candidate(95) == 1 &&
+              jp_is_candidate(100) == 0 && jp_is_candidate(120) == 0,
+              "jp_is_candidate covers [0, 95] and excludes foreground >=100");
+        CHECK(jp_is_foreground(95) == 0 && jp_is_foreground(100) == 1 &&
+              jp_is_foreground(120) == 1,
+              "jp_is_foreground covers >=100 including BAND_SYSTEM_ELEVATED");
         CHECK(range_has(wb, we, "escalate_attempts < 3 && loop_props_ok && !reasserted_this_sec"),
               "worker guards stage2 escalation with attempts/props/reassert check");
         CHECK(range_has(wb, we, "calc_pulse_limit_stage2("),

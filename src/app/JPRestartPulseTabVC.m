@@ -678,8 +678,10 @@
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         NSString *txt = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        NSInteger val = [txt integerValue];
-        if (txt.length == 0 || val < 1 || val > 120) {
+        NSScanner *scanner = [NSScanner scannerWithString:txt];
+        NSInteger val = 0;
+        BOOL validNum = [scanner scanInteger:&val] && [scanner isAtEnd];
+        if (txt.length == 0 || !validNum || val < 1 || val > 120) {
             UIAlertController *err = [UIAlertController alertControllerWithTitle:@"数值超出范围"
                                                                          message:@"后台判定时长必须在 1 到 120 分钟之间"
                                                                   preferredStyle:UIAlertControllerStyleAlert];
@@ -710,8 +712,10 @@
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         NSString *txt = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        NSInteger val = [txt integerValue];
-        if (txt.length == 0 || val < 1 || val > 10) {
+        NSScanner *scanner = [NSScanner scannerWithString:txt];
+        NSInteger val = 0;
+        BOOL validNum = [scanner scanInteger:&val] && [scanner isAtEnd];
+        if (txt.length == 0 || !validNum || val < 1 || val > 10) {
             UIAlertController *err = [UIAlertController alertControllerWithTitle:@"数值超出范围"
                                                                          message:@"每天重启上限必须在 1 到 10 次之间"
                                                                   preferredStyle:UIAlertControllerStyleAlert];
@@ -761,6 +765,11 @@
         [strongSelf dismissViewControllerAnimated:YES completion:nil];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (alert.popoverPresentationController) {
+        alert.popoverPresentationController.sourceView = self.view;
+        alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+        alert.popoverPresentationController.permittedArrowDirections = 0;
+    }
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -1026,8 +1035,8 @@
         self.statusLabel.textColor = UIColor.systemRedColor;
         self.alpha = 1.0;
     } else if (targetBlocked) {
-        self.statusLabel.text = @"⚠️ 目标不低于重启阈值，不会释放";
-        self.statusLabel.textColor = UIColor.systemRedColor;
+        self.statusLabel.text = @"⚠️ 目标不低于重启阈值（将先尝试释放，仍由重启兜底）";
+        self.statusLabel.textColor = UIColor.systemOrangeColor;
         self.alpha = 1.0;
     } else if (targetNear) {
         self.statusLabel.text = @"目标离重启阈值不到 200 MB，释放可能来不及";
@@ -1213,20 +1222,6 @@
             [self presentViewController:err animated:YES completion:nil];
             return;
         }
-
-        // 有重启规则且已开启的才做 target < 重启阈值 校验 (Q14)
-        JPRestartConfig *restartCfg = [JPRestartConfig loadFromPath:kRestartConfig];
-        JPRestartRule *rst = [restartCfg ruleForBundleId:self.rule.bid];
-        if (rst && rst.isEnabled && rst.thr > 0) {
-            if (self.currentTarget >= rst.thr) {
-                UIAlertController *err = [UIAlertController alertControllerWithTitle:@"目标值过高"
-                                                                             message:[NSString stringWithFormat:@"目标值必须低于该 App 的超内存重启阈值（%ld MB）。当前目标 %ld MB。", (long)rst.thr, (long)self.currentTarget]
-                                                                      preferredStyle:UIAlertControllerStyleAlert];
-                [err addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-                [self presentViewController:err animated:YES completion:nil];
-                return;
-            }
-        }
     }
 
     self.rule.target = self.currentTarget;
@@ -1298,8 +1293,18 @@
         label.translatesAutoresizingMaskIntoConstraints = NO;
         label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
         label.numberOfLines = 0;
-        label.textColor = UIColor.secondaryLabelColor;
-        label.text = [NSString stringWithFormat:@"后台等待时间：%ld 秒（0 = 一进后台就判定）。\n目标内存：进入后台且物理内存达到此值时，向系统设置一个非致命后台内存水位；系统可在内存紧张时优先回收，不保证占用下降，也不会由我们主动结束 App（系统紧张时仍可能按 jetsam 规则终止）", (long)self.currentDelay];
+
+        JPRestartConfig *restartCfg = [JPRestartConfig loadFromPath:kRestartConfig];
+        JPRestartRule *rst = [restartCfg ruleForBundleId:self.rule.bid];
+        BOOL overRestartThr = self.isEnabled && rst && rst.isEnabled && rst.thr > 0 && self.currentTarget >= rst.thr;
+        NSString *baseText = [NSString stringWithFormat:@"后台等待时间：%ld 秒（0 = 一进后台就判定）。\n目标内存：进入后台且物理内存达到此值时，向系统设置一个非致命后台内存水位；系统可在内存紧张时优先回收，不保证占用下降，也不会由我们主动结束 App（系统紧张时仍可能按 jetsam 规则终止）", (long)self.currentDelay];
+        if (overRestartThr) {
+            label.textColor = UIColor.systemOrangeColor;
+            label.text = [NSString stringWithFormat:@"⚠️ 当前目标值不低于该 App 的超内存重启阈值（%ld MB）；守护进程仍会先尝试温和释放，并由超内存重启兜底。\n%@", (long)rst.thr, baseText];
+        } else {
+            label.textColor = UIColor.secondaryLabelColor;
+            label.text = baseText;
+        }
         [footer addSubview:label];
         [NSLayoutConstraint activateConstraints:@[
             [label.topAnchor constraintEqualToAnchor:footer.topAnchor constant:6],
@@ -1510,8 +1515,10 @@
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         NSString *txt = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        NSInteger val = [txt integerValue];
-        if (txt.length == 0 || val < 1 || val > 100) {
+        NSScanner *scanner = [NSScanner scannerWithString:txt];
+        NSInteger val = 0;
+        BOOL validNum = [scanner scanInteger:&val] && [scanner isAtEnd];
+        if (txt.length == 0 || !validNum || val < 1 || val > 100) {
             UIAlertController *err = [UIAlertController alertControllerWithTitle:@"数值超出范围"
                                                                          message:@"每天释放上限必须在 1 到 100 次之间"
                                                                   preferredStyle:UIAlertControllerStyleAlert];
@@ -1561,6 +1568,11 @@
         [strongSelf dismissViewControllerAnimated:YES completion:nil];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (alert.popoverPresentationController) {
+        alert.popoverPresentationController.sourceView = self.view;
+        alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+        alert.popoverPresentationController.permittedArrowDirections = 0;
+    }
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -1592,13 +1604,38 @@
     [self refreshStatus];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(refreshStatus)
+                                             selector:@selector(handleDidBecomeActive)
                                                  name:UIApplicationDidBecomeActiveNotification
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(stopPollingTimer)
                                                  name:UIApplicationDidEnterBackgroundNotification
                                                object:nil];
+}
+
+- (void)handleDidBecomeActive {
+    if (self.isViewLoaded && self.view.window != nil) {
+        [self refreshStatus];
+        [self startPollingTimer];
+    }
+}
+
+- (void)refreshInstalledAppsAsync {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSArray<JPInstalledApp *> *scanned = [JPInstalledApp scanInstalledApps];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (scanned.count != strongSelf.installedApps.count) {
+                strongSelf.installedApps = scanned;
+                [strongSelf rebuildRulesCards];
+                [strongSelf rebuildPulseCards];
+            } else {
+                strongSelf.installedApps = scanned;
+            }
+        });
+    });
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1608,6 +1645,7 @@
     [self rebuildPulseCards];
     [self refreshStatus];
     [self startPollingTimer];
+    [self refreshInstalledAppsAsync];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -1835,7 +1873,7 @@
     footer.textColor = UIColor.tertiaryLabelColor;
     footer.textAlignment = NSTextAlignmentCenter;
     footer.numberOfLines = 0;
-    footer.text = @"改动实时自动保存 · 亮屏约 10 秒内，锁屏最长约 60 秒生效";
+    footer.text = @"改动实时自动保存 · 亮屏约 10 秒内，锁屏最长约 3 分钟生效";
     [self.contentStackView addArrangedSubview:footer];
 }
 
@@ -1971,7 +2009,7 @@
     lbl.translatesAutoresizingMaskIntoConstraints = NO;
     lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     lbl.textColor = UIColor.labelColor;
-    lbl.text = @"改动已保存 · 亮屏约 10 秒内，锁屏最长约 60 秒生效";
+    lbl.text = @"改动已保存 · 亮屏约 10 秒内，锁屏最长约 3 分钟生效";
 
     [self.saveNoticeToast addSubview:icon];
     [self.saveNoticeToast addSubview:lbl];
@@ -2020,7 +2058,9 @@
 - (void)loadConfig {
     self.config = [JPRestartConfig loadFromPath:kRestartConfig];
     self.pulseConfig = [JPPulseConfig loadFromPath:kPulseConfig];
-    self.installedApps = [JPInstalledApp scanInstalledApps];
+    if (self.installedApps.count == 0) {
+        self.installedApps = [JPInstalledApp scanInstalledApps];
+    }
 }
 
 /* DIAG2: 读取 diag.txt 当前等级。严格单行 level=off|basic|detailed|full；
@@ -2099,7 +2139,64 @@
     return ok;
 }
 
+- (UIView *)createConfigReadErrorCardWithFileName:(NSString *)fileName {
+    UIView *errCard = [UIView new];
+    errCard.translatesAutoresizingMaskIntoConstraints = NO;
+    errCard.backgroundColor = [UIColor.systemRedColor colorWithAlphaComponent:0.08];
+    errCard.layer.borderColor = [UIColor.systemRedColor colorWithAlphaComponent:0.35].CGColor;
+    errCard.layer.borderWidth = 1.0;
+    errCard.layer.cornerRadius = 14;
+    errCard.layer.cornerCurve = kCACornerCurveContinuous;
+    errCard.clipsToBounds = YES;
+
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"exclamationmark.triangle.fill"]];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.tintColor = UIColor.systemRedColor;
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    [errCard addSubview:icon];
+
+    UILabel *badge = [UILabel new];
+    badge.translatesAutoresizingMaskIntoConstraints = NO;
+    badge.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+    badge.textColor = UIColor.systemRedColor;
+    badge.text = [NSString stringWithFormat:@"配置文件读取失败 (%@)", fileName];
+    [errCard addSubview:badge];
+
+    UILabel *tip = [UILabel new];
+    tip.translatesAutoresizingMaskIntoConstraints = NO;
+    tip.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    tip.textColor = UIColor.secondaryLabelColor;
+    tip.numberOfLines = 0;
+    tip.text = @"文件存在但编码非 UTF-8 或无法读取。已禁止写入以保护原文件，请使用文本编辑器修复后重新打开本页面。";
+    [errCard addSubview:tip];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [icon.leadingAnchor constraintEqualToAnchor:errCard.leadingAnchor constant:14],
+        [icon.topAnchor constraintEqualToAnchor:errCard.topAnchor constant:14],
+        [icon.widthAnchor constraintEqualToConstant:24],
+        [icon.heightAnchor constraintEqualToConstant:24],
+
+        [badge.topAnchor constraintEqualToAnchor:errCard.topAnchor constant:14],
+        [badge.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:10],
+        [badge.trailingAnchor constraintEqualToAnchor:errCard.trailingAnchor constant:-14],
+
+        [tip.topAnchor constraintEqualToAnchor:badge.bottomAnchor constant:4],
+        [tip.leadingAnchor constraintEqualToAnchor:badge.leadingAnchor],
+        [tip.trailingAnchor constraintEqualToAnchor:errCard.trailingAnchor constant:-14],
+        [tip.bottomAnchor constraintEqualToAnchor:errCard.bottomAnchor constant:-14]
+    ]];
+    return errCard;
+}
+
 - (BOOL)saveConfigWithError:(NSError **)error {
+    if (!self.config) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"JetPilot"
+                                         code:1001
+                                     userInfo:@{NSLocalizedDescriptionKey: @"restart.txt 读取失败，已禁止写入以保护原文件"}];
+        }
+        return NO;
+    }
     NSError *err = nil;
     BOOL ok = [self.config saveToPath:kRestartConfig error:&err];
     if (error && err) {
@@ -2122,6 +2219,12 @@
     for (UIView *v in self.rulesStackView.arrangedSubviews) {
         [self.rulesStackView removeArrangedSubview:v];
         [v removeFromSuperview];
+    }
+
+    if (!self.config) {
+        [self.rulesStackView addArrangedSubview:[self createConfigReadErrorCardWithFileName:@"restart.txt"]];
+        self.rulesSectionHeaderLabel.text = @"超内存重启 (读取失败)";
+        return;
     }
 
     NSUInteger visibleCardsCount = 0;
@@ -2182,6 +2285,12 @@
         [v removeFromSuperview];
     }
 
+    if (!self.pulseConfig) {
+        [self.pulseRulesStackView addArrangedSubview:[self createConfigReadErrorCardWithFileName:@"pulse.txt"]];
+        self.pulseSectionHeaderLabel.text = @"后台释放 (读取失败)";
+        return;
+    }
+
     NSUInteger visibleCardsCount = 0;
     for (JPPulseLine *line in self.pulseConfig.lines) {
         if (!line.isUnknownOrComment && line.rule) {
@@ -2233,6 +2342,14 @@
 }
 
 - (void)refreshStatus {
+    BOOL hadNoRestart = (self.config == nil);
+    BOOL hadNoPulse = (self.pulseConfig == nil);
+    if (hadNoRestart || hadNoPulse) {
+        [self loadConfig];
+        if (hadNoRestart && self.config) [self rebuildRulesCards];
+        if (hadNoPulse && self.pulseConfig) [self rebuildPulseCards];
+    }
+
     JPDaemonState dState = [JPDaemonManager daemonStateWithLastSpawnTime:self.lastSpawnTime];
     BOOL running = (dState == JPDaemonStateRunning);
     self.deadBanner.hidden = (dState != JPDaemonStateDead);
@@ -2296,10 +2413,10 @@
         if (st.pulseCfgBad > 0) [badParts addObject:[NSString stringWithFormat:@"释放配置 %ld 行无效", (long)st.pulseCfgBad]];
         self.moduleStatusLabel.text = [badParts componentsJoinedByString:@" · "];
         self.moduleStatusLabel.textColor = UIColor.systemOrangeColor;
-        self.addRuleCard.alpha = 1.0;
-        self.addRuleCard.userInteractionEnabled = YES;
-        self.addPulseRuleCard.alpha = 1.0;
-        self.addPulseRuleCard.userInteractionEnabled = YES;
+        self.addRuleCard.alpha = self.config ? 1.0 : 0.5;
+        self.addRuleCard.userInteractionEnabled = (self.config != nil);
+        self.addPulseRuleCard.alpha = self.pulseConfig ? 1.0 : 0.5;
+        self.addPulseRuleCard.userInteractionEnabled = (self.pulseConfig != nil);
     } else {
         if (st.pulseToday > 0) {
             self.moduleStatusLabel.text = [NSString stringWithFormat:@"模块状态：正常运行中 · 今日释放 %ld 次", (long)st.pulseToday];
@@ -2307,10 +2424,10 @@
             self.moduleStatusLabel.text = @"模块状态：正常运行中";
         }
         self.moduleStatusLabel.textColor = UIColor.systemGreenColor;
-        self.addRuleCard.alpha = 1.0;
-        self.addRuleCard.userInteractionEnabled = YES;
-        self.addPulseRuleCard.alpha = 1.0;
-        self.addPulseRuleCard.userInteractionEnabled = YES;
+        self.addRuleCard.alpha = self.config ? 1.0 : 0.5;
+        self.addRuleCard.userInteractionEnabled = (self.config != nil);
+        self.addPulseRuleCard.alpha = self.pulseConfig ? 1.0 : 0.5;
+        self.addPulseRuleCard.userInteractionEnabled = (self.pulseConfig != nil);
     }
 }
 
@@ -2343,69 +2460,84 @@
     s_restartInProgress = YES;
     self.versionWarningBanner.enabled = NO;
 
-    int pre_rc = 0;
-    int pre_exit = 0;
-    int pre_sig = 0;
-    int pre_errno = 0;
-    NSString *pre_reason = nil;
-    if (![JPDaemonManager precheckDaemonWithRc:&pre_rc exitOut:&pre_exit sigOut:&pre_sig errOut:&pre_errno reason:&pre_reason]) {
-        NSLog(@"SPAWN_PRECHECK_FAIL rc=%d exit=%d sig=%d errno=%d", pre_rc, pre_exit, pre_sig, pre_errno);
-        self.restartInProgress = NO;
-        s_restartInProgress = NO;
-        self.versionWarningBanner.enabled = YES;
-        NSString *errDetail = (pre_errno == ETIMEDOUT)
-            ? @"(5 秒内未退出，已结束探测进程)"
-            : ((pre_errno != 0)
-                ? [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d, errno=%d: %s)", pre_rc, pre_exit, pre_sig, pre_errno, strerror(pre_errno)]
-                : [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d)", pre_rc, pre_exit, pre_sig]);
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"预检失败，已保持旧守护进程运行"
-                                                                       message:[NSString stringWithFormat:@"重启预检失败: %@\n%@\n旧守护进程未停止，继续保持运行。",
-                                                                                pre_reason ?: @"未知错误", errDetail]
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
-    }
-
-    [JPDaemonManager stopDaemon];
-    NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
-    pid_t pid = (pid_t)[pidStr intValue];
-    if (pid > 0 && JPIsPidJetpilotd(pid)) {
-        kill(pid, SIGTERM);
-    } else {
-        [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
-        pid = 0;
-    }
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (!JPWaitForDaemonExit(pid)) {
-            [@"run" writeToFile:kFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                weakSelf.restartInProgress = NO;
-                s_restartInProgress = NO;
-                weakSelf.versionWarningBanner.enabled = YES;
-                [weakSelf refreshStatus];
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重启失败"
-                                                                               message:@"旧守护进程未退出，请稍后再试"
-                                                                        preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-                [weakSelf presentViewController:alert animated:YES completion:nil];
-            });
+    [JPDaemonManager precheckDaemonAsyncWithCompletion:^(BOOL passed, int pre_rc, int pre_exit, int pre_sig, int pre_errno, NSString *pre_reason) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!passed) {
+            NSLog(@"SPAWN_PRECHECK_FAIL rc=%d exit=%d sig=%d errno=%d", pre_rc, pre_exit, pre_sig, pre_errno);
+            s_restartInProgress = NO;
+            if (!strongSelf) return;
+            strongSelf.restartInProgress = NO;
+            strongSelf.versionWarningBanner.enabled = YES;
+            NSString *errDetail = (pre_errno == ETIMEDOUT)
+                ? @"(5 秒内未退出，已结束探测进程)"
+                : ((pre_errno != 0)
+                    ? [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d, errno=%d: %s)", pre_rc, pre_exit, pre_sig, pre_errno, strerror(pre_errno)]
+                    : [NSString stringWithFormat:@"(rc=%d, exit=%d, sig=%d)", pre_rc, pre_exit, pre_sig]);
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"预检失败，已保持旧守护进程运行"
+                                                                           message:[NSString stringWithFormat:@"重启预检失败: %@\n%@\n旧守护进程未停止，继续保持运行。",
+                                                                                    pre_reason ?: @"未知错误", errDetail]
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [strongSelf presentViewController:alert animated:YES completion:nil];
             return;
         }
-        [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            weakSelf.restartInProgress = NO;
+        if (!strongSelf) {
             s_restartInProgress = NO;
-            weakSelf.versionWarningBanner.enabled = YES;
-            [weakSelf startDaemon];
+            return;
+        }
+
+        [JPDaemonManager stopDaemon];
+        NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
+        pid_t pid = (pid_t)[pidStr intValue];
+        if (pid > 0 && JPIsPidJetpilotd(pid)) {
+            kill(pid, SIGTERM);
+        } else {
+            [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
+            pid = 0;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (!JPWaitForDaemonExit(pid)) {
+                [@"run" writeToFile:kFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    s_restartInProgress = NO;
+                    __strong typeof(weakSelf) innerSelf = weakSelf;
+                    if (!innerSelf) return;
+                    innerSelf.restartInProgress = NO;
+                    innerSelf.versionWarningBanner.enabled = YES;
+                    [innerSelf refreshStatus];
+                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重启失败"
+                                                                                   message:@"旧守护进程未退出，请稍后再试"
+                                                                            preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                    [innerSelf presentViewController:alert animated:YES completion:nil];
+                });
+                return;
+            }
+            [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                s_restartInProgress = NO;
+                __strong typeof(weakSelf) innerSelf = weakSelf;
+                if (!innerSelf) return;
+                innerSelf.restartInProgress = NO;
+                innerSelf.versionWarningBanner.enabled = YES;
+                [innerSelf startDaemon];
+            });
         });
-    });
+    }];
 }
 
 #pragma mark - Actions
 
 - (void)showAddRuleSheet {
+    if (!self.config) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"配置读取失败"
+                                                                       message:@"restart.txt 读取失败或损坏，已禁止写入。请修复后重试。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     if (!self.restartSupport) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"守护进程版本过旧"
                                                                        message:@"当前守护进程不支持超内存重启，请先重启守护进程"
@@ -2493,6 +2625,7 @@
 #pragma mark - JPRestartUnknownLineCardViewDelegate
 
 - (void)restartUnknownLineCardViewDidRequestDelete:(JPRestartLine *)line {
+    if (!self.config) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"移除无效配置行"
                                                                    message:[NSString stringWithFormat:@"确定要移除此无效配置行吗？\n\n%@", line.rawText ?: @""]
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
@@ -2503,6 +2636,11 @@
         [weakSelf rebuildRulesCards];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (alert.popoverPresentationController) {
+        alert.popoverPresentationController.sourceView = self.view;
+        alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+        alert.popoverPresentationController.permittedArrowDirections = 0;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         [self presentViewController:alert animated:YES completion:nil];
     });
@@ -2511,11 +2649,27 @@
 #pragma mark - JPRestartRuleEditViewControllerDelegate
 
 - (BOOL)restartRuleEditViewControllerDidSave:(JPRestartRule *)rule error:(NSError **)error {
+    if (!self.config) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"JetPilot"
+                                         code:1001
+                                     userInfo:@{NSLocalizedDescriptionKey: @"restart.txt 读取失败，已禁止写入以保护原文件"}];
+        }
+        return NO;
+    }
     [self.config setRule:rule forBundleId:rule.bid];
     return [self saveConfigWithError:error];
 }
 
 - (BOOL)restartRuleEditViewControllerDidDelete:(JPRestartRule *)rule error:(NSError **)error {
+    if (!self.config) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"JetPilot"
+                                         code:1001
+                                     userInfo:@{NSLocalizedDescriptionKey: @"restart.txt 读取失败，已禁止写入以保护原文件"}];
+        }
+        return NO;
+    }
     JPRestartLine *line = [self.config lineForRule:rule];
     if (!line) {
         if (error) {
@@ -2579,6 +2733,14 @@
 }
 
 - (void)showAddPulseRuleSheet {
+    if (!self.pulseConfig) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"配置读取失败"
+                                                                       message:@"pulse.txt 读取失败或损坏，已禁止写入。请修复后重试。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     if (!self.pulseSupport) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"守护进程版本过旧"
                                                                        message:@"当前守护进程不支持后台释放，请先重启守护进程"
@@ -2695,6 +2857,14 @@
 }
 
 - (BOOL)savePulseConfigWithError:(NSError **)error {
+    if (!self.pulseConfig) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"JetPilot"
+                                         code:1001
+                                     userInfo:@{NSLocalizedDescriptionKey: @"pulse.txt 读取失败，已禁止写入以保护原文件"}];
+        }
+        return NO;
+    }
     NSError *err = nil;
     BOOL ok = [self.pulseConfig saveToPath:kPulseConfig error:&err];
     if (error && err) {
@@ -2718,22 +2888,14 @@
 }
 
 - (void)pulseRuleCardViewDidToggle:(JPPulseRuleCardView *)card enabled:(BOOL)enabled {
-    if (enabled) {
-        JPRestartConfig *restartCfg = [JPRestartConfig loadFromPath:kRestartConfig];
-        JPRestartRule *rst = [restartCfg ruleForBundleId:card.rule.bid];
-        if (rst && rst.isEnabled && rst.thr > 0 && card.rule.target >= rst.thr) {
-            UIAlertController *err = [UIAlertController alertControllerWithTitle:@"目标值过高"
-                                                                         message:[NSString stringWithFormat:@"目标值必须低于该 App 的超内存重启阈值（%ld MB）。当前目标 %ld MB。", (long)rst.thr, (long)card.rule.target]
-                                                                  preferredStyle:UIAlertControllerStyleAlert];
-            [err addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:err animated:YES completion:nil];
-            card.toggleSwitch.on = NO;
-            card.rule.enabled = NO;
-            [card updateStatus];
-            return;
-        }
+    if (!self.pulseConfig) {
+        card.toggleSwitch.on = !enabled;
+        card.rule.enabled = !enabled;
+        [card updateStatusWithStatusInfo:nil restartConfig:self.config];
+        return;
     }
     card.rule.enabled = enabled;
+    [card updateStatusWithStatusInfo:nil restartConfig:self.config];
     NSError *err = nil;
     BOOL ok = [self.pulseConfig saveToPath:kPulseConfig error:&err];
     if (!ok) {
@@ -2754,6 +2916,7 @@
 #pragma mark - JPPulseUnknownLineCardViewDelegate
 
 - (void)pulseUnknownLineCardViewDidRequestDelete:(JPPulseLine *)line {
+    if (!self.pulseConfig) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"移除无效配置行"
                                                                    message:[NSString stringWithFormat:@"确定要移除此无效配置行吗？\n\n%@", line.rawText ?: @""]
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
@@ -2764,6 +2927,11 @@
         [weakSelf rebuildPulseCards];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (alert.popoverPresentationController) {
+        alert.popoverPresentationController.sourceView = self.view;
+        alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+        alert.popoverPresentationController.permittedArrowDirections = 0;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         [self presentViewController:alert animated:YES completion:nil];
     });
@@ -2772,11 +2940,27 @@
 #pragma mark - JPPulseRuleEditViewControllerDelegate
 
 - (BOOL)pulseRuleEditViewControllerDidSave:(JPPulseRule *)rule error:(NSError **)error {
+    if (!self.pulseConfig) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"JetPilot"
+                                         code:1001
+                                     userInfo:@{NSLocalizedDescriptionKey: @"pulse.txt 读取失败，已禁止写入以保护原文件"}];
+        }
+        return NO;
+    }
     [self.pulseConfig setRule:rule forBundleId:rule.bid];
     return [self savePulseConfigWithError:error];
 }
 
 - (BOOL)pulseRuleEditViewControllerDidDelete:(JPPulseRule *)rule error:(NSError **)error {
+    if (!self.pulseConfig) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"JetPilot"
+                                         code:1001
+                                     userInfo:@{NSLocalizedDescriptionKey: @"pulse.txt 读取失败，已禁止写入以保护原文件"}];
+        }
+        return NO;
+    }
     JPPulseLine *line = [self.pulseConfig lineForRule:rule];
     if (!line) {
         if (error) {

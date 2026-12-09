@@ -10,6 +10,7 @@
 + (void)stopDaemon;
 + (void)runProbeDiagnosticsFromViewController:(UIViewController *)vc;
 + (BOOL)precheckDaemonWithRc:(int *)rcOut exitOut:(int *)exitOut sigOut:(int *)sigOut errOut:(int *)errOut reason:(NSString **)reasonOut;
++ (void)precheckDaemonAsyncWithCompletion:(void (^)(BOOL passed, int rc, int exitCode, int sig, int err, NSString *reason))completion;
 + (void)handleSpawnFailure:(int)rc fromViewController:(UIViewController *)vc;
 @end
 

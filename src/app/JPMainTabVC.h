@@ -58,5 +58,6 @@ extern BOOL JPWaitForDaemonExit(pid_t pid);
 @property (nonatomic, assign) BOOL migrationAttemptedThisSession;
 @property (nonatomic, strong) JPStatusInfo *lastLoadedStatus;
 @property (nonatomic, assign) BOOL restartInProgress;
+@property (nonatomic, assign) BOOL configReadFailed;
 @end
 

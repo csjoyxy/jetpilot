@@ -2036,29 +2036,6 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
     }
 }
 
-- (void)saveLogLevelToConfigFile:(NSString *)level {
-    NSError *err = nil;
-    NSString *content = [NSString stringWithContentsOfFile:kConfig encoding:NSUTF8StringEncoding error:&err];
-    if (!content) return;
-    NSArray *lines = [content componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    NSMutableArray *newLines = [NSMutableArray array];
-    BOOL found = NO;
-    for (NSString *line in lines) {
-        NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if ([trimmed hasPrefix:@"loglevel"]) {
-            [newLines addObject:[NSString stringWithFormat:@"loglevel %@", level]];
-            found = YES;
-        } else {
-            [newLines addObject:line];
-        }
-    }
-    if (!found) {
-        [newLines insertObject:[NSString stringWithFormat:@"loglevel %@", level] atIndex:0];
-    }
-    NSString *outContent = [newLines componentsJoinedByString:@"\n"];
-    [outContent writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:nil];
-}
-
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self loadLog];
@@ -2298,7 +2275,7 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
         NSString *zipFileName = [NSString stringWithFormat:@"JetPilot-logs-%@-v%@.zip", dateStr, ver];
         NSString *zipPath = [exportDir stringByAppendingPathComponent:zipFileName];
 
-        NSData *zipData = JPCreateZipArchive(entries);
+        NSData *zipData = (entries.count > 0) ? JPCreateZipArchive(entries) : nil;
         NSError *zipErr = nil;
         BOOL zipOk = NO;
         if (zipData.length > 0) {
