@@ -292,6 +292,10 @@ NSString *const kCrashReporterDir = @"/var/mobile/Library/Logs/CrashReporter";
     st.lastErrorTarget = 0;
     st.lastErrorTime = @"";
     st.hasLastError = NO;
+    st.diagEffective = @"";
+    st.diagFallback = NO;
+    st.loglevelEffective = @"";
+    st.loglevelFallback = NO;
     NSString *raw = [NSString stringWithContentsOfFile:kStatus encoding:NSUTF8StringEncoding error:nil];
     if (!raw || raw.length == 0) return st;
 
@@ -309,6 +313,14 @@ NSString *const kCrashReporterDir = @"/var/mobile/Library/Logs/CrashReporter";
             st.version = [[line substringFromIndex:8] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         } else if ([line hasPrefix:@"commit="]) {
             st.commit = [[line substringFromIndex:7] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        } else if ([line hasPrefix:@"diag_effective="]) {
+            st.diagEffective = [[line substringFromIndex:15] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        } else if ([line hasPrefix:@"diag_fallback="]) {
+            st.diagFallback = ([[line substringFromIndex:14] intValue] == 1);
+        } else if ([line hasPrefix:@"loglevel_effective="]) {
+            st.loglevelEffective = [[line substringFromIndex:19] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        } else if ([line hasPrefix:@"loglevel_fallback="]) {
+            st.loglevelFallback = ([[line substringFromIndex:18] intValue] == 1);
         } else if ([line hasPrefix:@"cfg_bad="]) {
             st.cfgBad = [[line substringFromIndex:8] integerValue];
         } else if ([line hasPrefix:@"bid_support="]) {

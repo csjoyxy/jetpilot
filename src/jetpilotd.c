@@ -242,7 +242,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.9.2"
+#define JP_VERSION   "0.9.3"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -273,7 +273,12 @@ enum {
 #define JP_INFO  JP_LOG_INFO
 #define JP_DEBUG JP_LOG_DEBUG
 
-static int g_loglevel = JP_LOG_INFO;
+#define JP_LOGLEVEL_AUTO_FALLBACK_SEC (24 * 3600)
+#define JP_DIAG_AUTO_FALLBACK_SEC     (24 * 3600)
+
+static int    g_loglevel = JP_LOG_INFO;
+static time_t g_loglevel_debug_since = 0;   /* debug 挂钟计时起点，0 = 非 debug 计时态 */
+static int    g_loglevel_auto_fallback = 0; /* 1 = 当前由 debug 满 24h 自动回落为 info */
 static const char *loglevel_to_str(int lvl) {
     switch (lvl) {
         case JP_LOG_OFF:   return "off";
@@ -413,6 +418,8 @@ typedef struct {
 /* DIAG2 并发保护：纯叶锁 s_diag_mutex（严格低于 s_pulse_mutex，且绝不嵌套 s_log_mutex） */
 static pthread_mutex_t s_diag_mutex     = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int     g_diag_level     = DIAG_OFF;   /* 全局单值 0..3 */
+static time_t          g_diag_elevated_since = 0;     /* detailed/full 挂钟计时起点，0 = 未计时 */
+static int             g_diag_auto_fallback  = 0;     /* 1 = 当前由 detailed/full 满 24h 自动回落为 off */
 static int             g_diag_events    = 0;          /* 当日事件计数 (s_diag_mutex) */
 static unsigned long   g_diag_bytes     = 0;          /* 当日字节计数 (s_diag_mutex) */
 static int             g_diag_jetsam_events = 0;      /* v0.8.8 BL-015: JETSAM_STATE 独立日计数 (s_diag_mutex) */
@@ -1706,6 +1713,18 @@ static void init_loglevel(void) {
         }
     }
     fclose(f);
+    if (g_loglevel == JP_LOG_DEBUG) {
+        struct stat st;
+        time_t now_wall = time(NULL);
+        if (stat(CONFIG_PATH, &st) == 0 &&
+            st.st_mtimespec.tv_sec > 0 &&
+            now_wall >= st.st_mtimespec.tv_sec &&
+            (now_wall - st.st_mtimespec.tv_sec) >= JP_LOGLEVEL_AUTO_FALLBACK_SEC) {
+            /* 启动时旧 config.txt 里的 debug 已超 24h：启动首行即按 info 过滤，
+             * 正式回落标记与 LOGLVL 留痕由主循环首轮 load_config() 统一落地。 */
+            g_loglevel = JP_LOG_INFO;
+        }
+    }
 }
 
 enum {
@@ -1862,6 +1881,33 @@ static int load_config(int *changed_out) {
         return -1;
     }
 
+    int first_load = !g_config_ever_loaded;
+    int rules_changed = 0;
+    if (!first_load) {
+        if (new_nprotect != g_nprotect || new_ndemote != g_ndemote) {
+            rules_changed = 1;
+        } else {
+            for (int i = 0; i < new_nprotect; i++) {
+                if (new_protect[i].target != g_protect[i].target ||
+                    new_protect[i].is_bid != g_protect[i].is_bid ||
+                    strcmp(new_protect[i].frag, g_protect[i].frag) != 0) {
+                    rules_changed = 1;
+                    break;
+                }
+            }
+            if (!rules_changed) {
+                for (int i = 0; i < new_ndemote; i++) {
+                    if (new_demote[i].target != g_demote[i].target ||
+                        new_demote[i].is_bid != g_demote[i].is_bid ||
+                        strcmp(new_demote[i].frag, g_demote[i].frag) != 0) {
+                        rules_changed = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     s_config_stamp.open_failed = 0;
     g_config_ever_loaded = 1;
     if (new_nprotect > 0) memcpy(g_protect, new_protect, (size_t)new_nprotect * sizeof(rule_t));
@@ -1871,11 +1917,55 @@ static int load_config(int *changed_out) {
     g_has_bid_rules = new_has_bid;
     g_config_stop_requested = new_stop;
 
-    if (parsed_loglevel != g_loglevel) {
-        int old_lvl = g_loglevel;
-        g_loglevel = parsed_loglevel;
-        if (old_lvl != JP_LOG_OFF && g_loglevel != JP_LOG_OFF) {
-            JPLOG(JP_INFO, "LOGLVL %s->%s", loglevel_to_str(old_lvl), loglevel_to_str(g_loglevel));
+    time_t now_wall = time(NULL);
+    if (parsed_loglevel == JP_LOG_DEBUG) {
+        if (first_load) {
+            time_t since = s_config_stamp.mtimespec.tv_sec;
+            if (since <= 0 || since > now_wall) since = now_wall;
+            if (now_wall - since >= JP_LOGLEVEL_AUTO_FALLBACK_SEC) {
+                g_loglevel = JP_LOG_INFO;
+                g_loglevel_debug_since = 0;
+                g_loglevel_auto_fallback = 1;
+                JPLOG(JP_INFO, "LOGLVL debug->info reason=auto_fallback_24h");
+            } else {
+                g_loglevel = JP_LOG_DEBUG;
+                g_loglevel_debug_since = since;
+                g_loglevel_auto_fallback = 0;
+            }
+        } else if (g_loglevel_auto_fallback) {
+            if (!rules_changed) {
+                /* 仅重写 loglevel（规则未变）视为用户在日志页显式重选 Debug，开启新一轮 24h */
+                g_loglevel = JP_LOG_DEBUG;
+                g_loglevel_debug_since = now_wall;
+                g_loglevel_auto_fallback = 0;
+                JPLOG(JP_INFO, "LOGLVL info->debug");
+            }
+            /* 仅修改保护/降级规则时保持 info 自动回落态，不误重启 debug */
+        } else if (g_loglevel == JP_LOG_DEBUG) {
+            if (!rules_changed) {
+                /* 显式重新选择 Debug：刷新 24h 计时；仅改规则时保留原计时起点不顺延 */
+                g_loglevel_debug_since = now_wall;
+            } else if (g_loglevel_debug_since <= 0) {
+                g_loglevel_debug_since = now_wall;
+            }
+        } else {
+            int old_lvl = g_loglevel;
+            g_loglevel = JP_LOG_DEBUG;
+            g_loglevel_debug_since = now_wall;
+            g_loglevel_auto_fallback = 0;
+            if (old_lvl != JP_LOG_OFF) {
+                JPLOG(JP_INFO, "LOGLVL %s->%s", loglevel_to_str(old_lvl), loglevel_to_str(g_loglevel));
+            }
+        }
+    } else {
+        g_loglevel_debug_since = 0;
+        g_loglevel_auto_fallback = 0;
+        if (parsed_loglevel != g_loglevel) {
+            int old_lvl = g_loglevel;
+            g_loglevel = parsed_loglevel;
+            if (old_lvl != JP_LOG_OFF && g_loglevel != JP_LOG_OFF) {
+                JPLOG(JP_INFO, "LOGLVL %s->%s", loglevel_to_str(old_lvl), loglevel_to_str(g_loglevel));
+            }
         }
     }
     if (g_config_missing) {
@@ -1883,6 +1973,28 @@ static int load_config(int *changed_out) {
         JPLOG(JP_INFO, "CFG   config.txt recovered protect=%d demote=%d", g_nprotect, g_ndemote);
     }
     if (changed_out) *changed_out = 1;
+    return 0;
+}
+
+/* v0.9.3: loglevel debug 满 24h 自动回落为 info（仅改内存生效态，不回写用户 config.txt） */
+static int loglevel_auto_fallback_check(time_t now_wall) {
+    if (g_loglevel != JP_LOG_DEBUG) return 0;
+    if (g_loglevel_debug_since <= 0) {
+        g_loglevel_debug_since = now_wall;
+        return 0;
+    }
+    if (now_wall < g_loglevel_debug_since) {
+        /* 挂钟回拨保护：重置起点不误触发 */
+        g_loglevel_debug_since = now_wall;
+        return 0;
+    }
+    if (now_wall - g_loglevel_debug_since >= JP_LOGLEVEL_AUTO_FALLBACK_SEC) {
+        g_loglevel = JP_LOG_INFO;
+        g_loglevel_debug_since = 0;
+        g_loglevel_auto_fallback = 1;
+        JPLOG(JP_INFO, "LOGLVL debug->info reason=auto_fallback_24h");
+        return 1;
+    }
     return 0;
 }
 
@@ -2085,9 +2197,17 @@ static void write_status(int protected_now, int demoted_pids,
                "version=" JP_VERSION "\n"
                "commit=" JP_COMMIT "\n"
                "mempressure_state=retired\n"
+               "diag_effective=%s\n"
+               "diag_fallback=%d\n"
+               "loglevel_effective=%s\n"
+               "loglevel_fallback=%d\n"
                "cfg_bad=%d\n"
                "protect_rules=%d\ndemote_rules=%d\n"
                "protected_pids=%d\ndemoted_pids=%d\nreasserts_total=%lu\n",
+            diag_level_to_str(diag_level_now()),
+            g_diag_auto_fallback ? 1 : 0,
+            loglevel_to_str(g_loglevel),
+            g_loglevel_auto_fallback ? 1 : 0,
             g_restart_cfg_bad_count,
             g_nprotect, g_ndemote, protected_now, demoted_pids, g_reassert_count);
     /* 失败记录：无失败时只写总数 0，App 端隐藏红色区域 */
@@ -3166,12 +3286,12 @@ static int jp_diag_config_precheck(const char *path) {
     return 0;
 }
 
-static void diag_load_config(void) {
+static int diag_load_config(void) {
     int first = !s_diag_cfg_stamp.initialized;
     int absent = 0;
     int changed = jp_file_stat_changed(DIAG_CONFIG_PATH, &s_diag_cfg_stamp, &absent);
     g_diag_cfg_file_absent = absent;
-    if (!changed) return;
+    if (!changed) return 0;
 
     int new_level = DIAG_OFF;
     const char *reason = first ? "boot" : "file_change";
@@ -3188,12 +3308,12 @@ static void diag_load_config(void) {
             DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
                     "DIAG event=PLS_CFG reason=diag_cfg_rejected from=%s to=%s file=ok diag_dropped=%d diag_latch=%d diag_budget=%d",
                     diag_level_to_str(cur_lv), diag_level_to_str(cur_lv), diag_dropped_now(), diag_latch_now(), diag_budget_now());
-            return;
+            return 0;
         }
         FILE *f = fopen(DIAG_CONFIG_PATH, "r");
         if (!f) {
             s_diag_cfg_stamp.initialized = 0;  /* 打开失败：下一轮重试 */
-            return;
+            return 0;
         }
         char line[96];
         int valid = 0;
@@ -3220,6 +3340,33 @@ static void diag_load_config(void) {
         }
     }
 
+    /* v0.9.3: detailed/full 满 24h 自动回落（basic 不强制回落）；
+     * 启动首次加载以文件 mtime 为起点，防止守护进程重启无限续期。 */
+    time_t now_wall = time(NULL);
+    if (new_level >= DIAG_DETAILED) {
+        if (first) {
+            time_t since = s_diag_cfg_stamp.mtimespec.tv_sec;
+            if (since <= 0 || since > now_wall) since = now_wall;
+            if (now_wall - since >= JP_DIAG_AUTO_FALLBACK_SEC) {
+                int orig_level = new_level;
+                new_level = DIAG_OFF;
+                reason = "auto_fallback";
+                g_diag_elevated_since = 0;
+                g_diag_auto_fallback = 1;
+                JPLOG(JP_INFO, "DIAG auto_fallback %s->off after 24h", diag_level_to_str(orig_level));
+            } else {
+                g_diag_elevated_since = since;
+                g_diag_auto_fallback = 0;
+            }
+        } else {
+            g_diag_elevated_since = now_wall;
+            g_diag_auto_fallback = 0;
+        }
+    } else {
+        g_diag_elevated_since = 0;
+        g_diag_auto_fallback = 0;
+    }
+
     int old = diag_level_now();
     if (new_level != old) {
         atomic_store_explicit(&g_diag_level, new_level, memory_order_release);
@@ -3234,6 +3381,38 @@ static void diag_load_config(void) {
                 file_state, diag_dropped_now(), diag_latch_now(), diag_budget_now());
         diag_stats_emit();  /* 等级切换即时汇总，验证即时生效 */
     }
+    return 1;
+}
+
+/* v0.9.3: diag detailed/full 满 24h 自动回落为 off（仅改内存生效态，不回写用户 diag.txt） */
+static int diag_auto_fallback_check(time_t now_wall) {
+    int cur = diag_level_now();
+    if (cur < DIAG_DETAILED) return 0; /* off / basic 不强制回落 */
+    if (g_diag_elevated_since <= 0) {
+        g_diag_elevated_since = now_wall;
+        return 0;
+    }
+    if (now_wall < g_diag_elevated_since) {
+        /* 挂钟回拨保护：重置起点不误触发 */
+        g_diag_elevated_since = now_wall;
+        return 0;
+    }
+    if (now_wall - g_diag_elevated_since >= JP_DIAG_AUTO_FALLBACK_SEC) {
+        /* 先在 cur>=DIAG_DETAILED 时发 DIAG PLS_CFG，避免切 off 后 DIAGLOG 短路吞行 */
+        DIAGLOG_CFGCIRCUIT(DIAG_BASIC,
+                "DIAG event=PLS_CFG reason=auto_fallback from=%s to=off file=%s diag_dropped=%d diag_latch=%d diag_budget=%d",
+                diag_level_to_str(cur), g_diag_cfg_file_absent ? "absent" : "ok",
+                diag_dropped_now(), diag_latch_now(), diag_budget_now());
+        atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
+        pthread_mutex_lock(&s_diag_mutex);
+        diag_set_cat_caps(DIAG_OFF);
+        pthread_mutex_unlock(&s_diag_mutex);
+        g_diag_elevated_since = 0;
+        g_diag_auto_fallback = 1;
+        JPLOG(JP_INFO, "DIAG auto_fallback %s->off after 24h", diag_level_to_str(cur));
+        return 1;
+    }
+    return 0;
 }
 
 static jp_file_stamp_t s_restart_cfg_stamp = {0};
@@ -8593,7 +8772,7 @@ static void mempressure_round(memorystatus_priority_entry_t *list, int count) {
     /* 自动重启与后台释放配置及判定 (v0.7.7 C2, v0.7.8 C2, v0.8.0 K, v0.8.7 APPMON) */
     restart_load_config();
     pulse_load_config();
-    diag_load_config();   /* DIAG2: 慢轮感知 diag.txt 变更（stat 去重，未变零开销） */
+    /* DIAG2/v0.9.3: diag_load_config() 已统一上移至主循环顶部（避免每轮重复 stat） */
     bgkill_load_config();
     appmon_sync_rules();
     restart_round(list, count);
@@ -9473,6 +9652,7 @@ int main(int argc, char *argv[]) {
         s_round_epoch++;
         int config_changed = 0;
         int cfg_missing_now = (load_config(&config_changed) != 0);
+        int diag_changed = diag_load_config();
         pulse_load_config();
         bgkill_load_config();
 
@@ -9542,7 +9722,7 @@ int main(int argc, char *argv[]) {
             (g_fast_mode == FAST_MODE_LEGACY) ||
             (g_slow_due_mono == 0) ||
             (now_mono_start >= g_slow_due_mono) ||
-            lock_changed_prev || config_changed || handle_bands_req ||
+            lock_changed_prev || config_changed || diag_changed || handle_bands_req ||
             appmon_force_slow;
         if (have_pending_wake) {
             self_classify_wakeup(prev_lock_woke, prev_appmon_woke, prev_cfg_missing,
@@ -9570,7 +9750,6 @@ int main(int argc, char *argv[]) {
                 fast_round_actions = fast_round();
             }
             appmon_sync_rules();
-            diag_load_config();   /* DIAG2: 快轮仅 stat 感知，未变零日志/零写盘，≤5s 生效 */
             /* D-003 (F1): 门控打开才临时恢复全表，仅跑 pulse 状态推进/候选评估。
              * 拿不到全表时按 S12 用 NULL 调用（pulse_round 安全跳过且不清状态）；
              * 连续 3 次失败回退 LEGACY（每轮慢轮），与 E4 慢轮兜底一致。 */
@@ -9886,6 +10065,9 @@ int main(int argc, char *argv[]) {
          * force=handle_bands_req：用户在看档位页时即使内容没变也刷新 updated=；
          * 仅在从未成功加载过 config.txt 时避免覆盖 status.txt 为空，已有内存规则时正常更新。 */
         if (slow_round_now) {
+            time_t fallback_now = time(NULL);
+            (void)diag_auto_fallback_check(fallback_now);
+            (void)loglevel_auto_fallback_check(fallback_now);
             if (run_cfg_rules) {
                 write_status(protected_now, demoted_pids, plist, nplist, dlist, ndlist, handle_bands_req);
             }
@@ -9898,9 +10080,9 @@ int main(int argc, char *argv[]) {
             if (!run_cfg_rules) {
                 idle = 1;
             } else if (slow_round_now) {
-                /* 慢轮空转：无动作 + config 未变 + 无 bands.req +
+                /* 慢轮空转：无动作 + config/diag 未变 + 无 bands.req +
                  * 无新受保护进程（protected_now 与上轮同、无新建 applied 条目） */
-                idle = (slow_actions == 0 && !config_changed && !handle_bands_req &&
+                idle = (slow_actions == 0 && !config_changed && !diag_changed && !handle_bands_req &&
                         protected_now == g_last_protected_now &&
                         g_applied_creates == creates_before);
                 g_last_protected_now = protected_now;

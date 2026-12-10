@@ -1,5 +1,6 @@
 #import "JPMainTabVC.h"
 #import "JPDaemonManager.h"
+#import "JPSLCManager.h"
 #include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -434,6 +435,10 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
                                              selector:@selector(stopPollingTimer)
                                                  name:UIApplicationDidEnterBackgroundNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(refreshSLCCard)
+                                                 name:JPSLCManagerStateDidChangeNotification
+                                               object:nil];
 }
 
 - (void)handleDidBecomeActive {
@@ -589,6 +594,12 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     self.killedStatsCard = [JPKilledStatsCardView new];
     [self.contentStackView addArrangedSubview:self.killedStatsCard];
 
+    // 5. SLC 开机/异常自动拉起卡片（默认关闭，位于「关于」上方）
+    UILabel *slcHeader = [self createSectionHeader:@"自动恢复"];
+    [self.contentStackView addArrangedSubview:slcHeader];
+    UIView *slcCard = [self createSLCCard];
+    [self.contentStackView addArrangedSubview:slcCard];
+
     UILabel *aboutHeader = [self createSectionHeader:@"关于"];
     [self.contentStackView addArrangedSubview:aboutHeader];
     UIView *aboutCard = [self createAboutCard];
@@ -662,6 +673,94 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     return card;
 }
 
+
+- (UIView *)createSLCCard {
+    UIView *card = [UIView new];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    card.layer.cornerRadius = 14;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.clipsToBounds = YES;
+
+    UIStackView *stack = [UIStackView new];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 8;
+
+    UIStackView *topRow = [UIStackView new];
+    topRow.translatesAutoresizingMaskIntoConstraints = NO;
+    topRow.axis = UILayoutConstraintAxisHorizontal;
+    topRow.alignment = UIStackViewAlignmentCenter;
+    topRow.distribution = UIStackViewDistributionEqualSpacing;
+
+    UILabel *titleLabel = [UILabel new];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    titleLabel.textColor = UIColor.labelColor;
+    titleLabel.text = @"开机 / 异常自动拉起";
+
+    self.slcSwitch = [UISwitch new];
+    self.slcSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.slcSwitch addTarget:self action:@selector(slcSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+
+    [topRow addArrangedSubview:titleLabel];
+    [topRow addArrangedSubview:self.slcSwitch];
+
+    self.slcStatusLabel = [UILabel new];
+    self.slcStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.slcStatusLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    self.slcStatusLabel.numberOfLines = 0;
+
+    self.slcSettingsButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.slcSettingsButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.slcSettingsButton setTitle:@"前往系统设置开启「始终」定位 ›" forState:UIControlStateNormal];
+    self.slcSettingsButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    self.slcSettingsButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    [self.slcSettingsButton addTarget:self action:@selector(openSLCSettings) forControlEvents:UIControlEventTouchUpInside];
+
+    [stack addArrangedSubview:topRow];
+    [stack addArrangedSubview:self.slcStatusLabel];
+    [stack addArrangedSubview:self.slcSettingsButton];
+    [card addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12]
+    ]];
+
+    [self refreshSLCCard];
+    return card;
+}
+
+- (void)refreshSLCCard {
+    if (!self.slcSwitch) return;
+    JPSLCManager *mgr = [JPSLCManager sharedManager];
+    BOOL enabled = [mgr isEnabled];
+    if (self.slcSwitch.isOn != enabled) {
+        [self.slcSwitch setOn:enabled animated:NO];
+    }
+    self.slcStatusLabel.text = [mgr statusSummaryText];
+    self.slcStatusLabel.textColor = [mgr statusSummaryColor];
+    self.slcSettingsButton.hidden = ![mgr needsAlwaysPermissionPrompt];
+}
+
+- (void)slcSwitchChanged:(UISwitch *)sender {
+    __weak typeof(self) weakSelf = self;
+    [[JPSLCManager sharedManager] setEnabled:sender.isOn fromViewController:self completion:^(BOOL effectiveEnabled) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.slcSwitch.isOn != effectiveEnabled) {
+            [strongSelf.slcSwitch setOn:effectiveEnabled animated:YES];
+        }
+        [strongSelf refreshSLCCard];
+    }];
+}
+
+- (void)openSLCSettings {
+    [[JPSLCManager sharedManager] openSystemSettings];
+}
 
 - (UIView *)createAboutCard {
     UIView *card = [UIView new];
@@ -1499,6 +1598,7 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     BOOL versionMismatch = running && (JPCheckVersionOrCommitMismatch(st, appVersion, appCommit) || ([self hasBidRules] && !st.bidSupport));
     self.versionWarningBanner.hidden = !versionMismatch;
     [self.statusCard updateWithStatus:st isRunning:running];
+    [self refreshSLCCard];
     [self refreshKilledStatsIfNeeded:NO];
     for (UIView *v in self.rulesStackView.arrangedSubviews) {
         if ([v isKindOfClass:[JPRuleCardView class]]) {

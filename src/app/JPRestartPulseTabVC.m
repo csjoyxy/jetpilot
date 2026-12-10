@@ -1830,12 +1830,21 @@
     diagTip.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
     diagTip.textColor = UIColor.secondaryLabelColor;
     diagTip.numberOfLines = 0;
-    diagTip.text = @"正常使用即采集触发/未触发数据供事后分析；off 不额外记录，full 最详细。切换后约 5 秒生效。";
+    diagTip.text = @"正常使用即采集触发/未触发数据供事后分析；off 不额外记录，full 最详细。detailed/full 开启满 24 小时自动回落为 OFF。";
+
+    self.diagFallbackLabel = [UILabel new];
+    self.diagFallbackLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.diagFallbackLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    self.diagFallbackLabel.textColor = UIColor.systemOrangeColor;
+    self.diagFallbackLabel.numberOfLines = 0;
+    self.diagFallbackLabel.text = @"已满 24 小时自动回落为 OFF；重新选择即可再次开启 24 小时";
+    self.diagFallbackLabel.hidden = YES;
 
     [diagLevelRow addArrangedSubview:diagTitle];
     [diagLevelRow addArrangedSubview:self.diagLevelButton];
     [diagHeaderStack addArrangedSubview:diagLevelRow];
     [diagHeaderStack addArrangedSubview:diagTip];
+    [diagHeaderStack addArrangedSubview:self.diagFallbackLabel];
     [diagHeaderCard addSubview:diagHeaderStack];
     [NSLayoutConstraint activateConstraints:@[
         [diagHeaderStack.topAnchor constraintEqualToAnchor:diagHeaderCard.topAnchor constant:10],
@@ -2113,6 +2122,10 @@
                                   userInfo:@{NSLocalizedDescriptionKey:@"diag.txt 不是合法的普通文件（组/其他不可写）"}];
         }
     }
+    if (ok) {
+        self.lastDiagSelectTime = CFAbsoluteTimeGetCurrent();
+        self.diagFallbackLabel.hidden = YES;
+    }
     [self updateDiagLevelMenu];
     if (!ok) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"保存失败"
@@ -2362,6 +2375,10 @@
     NSString *curDiag = [self diagCurrentLevel];
     if (![curDiag isEqualToString:self.lastDiagLevel]) {
         [self updateDiagLevelMenu];
+    }
+    BOOL withinDiagGrace = (self.lastDiagSelectTime > 0 && (CFAbsoluteTimeGetCurrent() - self.lastDiagSelectTime) < 8.0);
+    if (!withinDiagGrace) {
+        self.diagFallbackLabel.hidden = !(running && st.diagFallback);
     }
 
     /* 复用本次加载的 st 与 self.config 刷新全部释放规则卡片（消除 N+1 读盘，同步熔断/冷却与当日次数） */

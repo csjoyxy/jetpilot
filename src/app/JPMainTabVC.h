@@ -59,5 +59,8 @@ extern BOOL JPWaitForDaemonExit(pid_t pid);
 @property (nonatomic, strong) JPStatusInfo *lastLoadedStatus;
 @property (nonatomic, assign) BOOL restartInProgress;
 @property (nonatomic, assign) BOOL configReadFailed;
+@property (nonatomic, strong) UISwitch *slcSwitch;
+@property (nonatomic, strong) UILabel *slcStatusLabel;
+@property (nonatomic, strong) UIButton *slcSettingsButton;
 @end
 

@@ -163,7 +163,9 @@
 
 /* DIAG2: 「测试模式」选择器（off/basic/detailed/full） */
 @property (nonatomic, strong) UIButton *diagLevelButton;
+@property (nonatomic, strong) UILabel *diagFallbackLabel;
 @property (nonatomic, copy) NSString *lastDiagLevel;
+@property (nonatomic, assign) CFAbsoluteTime lastDiagSelectTime;
 
 @property (nonatomic, strong) UIView *saveNoticeToast;
 @property (nonatomic, strong) NSTimer *saveNoticeTimer;

@@ -64,6 +64,11 @@ jobs:
             tests/test_v091_idle.c -o /tmp/jp_test_bin/v091_idle_tsan -lpthread
           setarch "$(uname -m)" -R /tmp/jp_test_bin/v091_idle_tsan
 
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+            -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_v093_t"' -Itests -Isrc \
+            tests/test_v093_fallback.c -o /tmp/jp_test_bin/v093_fallback_asan -lpthread
+          /tmp/jp_test_bin/v093_fallback_asan
+
           gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 \
             -Wall -Wextra -Werror tests/test_v087_appmon.c -o /tmp/jp_test_bin/v087_asan -lpthread
           /tmp/jp_test_bin/v087_asan
@@ -118,8 +123,8 @@ jobs:
             -miphoneos-version-min=15.0 \
             -DJP_COMMIT=\"${{ env.JP_COMMIT }}\" \
             -Iapp \
-            -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
-            app/JPModels.m app/JPDaemonManager.m app/JPSharedViews.m \
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework CoreLocation \
+            app/JPModels.m app/JPDaemonManager.m app/JPSLCManager.m app/JPSharedViews.m \
             app/JPMainTabVC.m app/JPRestartPulseTabVC.m app/JPBgKillTabVC.m \
             app/main.m -o JetPilot
           ldid -Sentitlements-app.plist JetPilot

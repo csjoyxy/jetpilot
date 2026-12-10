@@ -1920,13 +1920,23 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
     tipLabel.translatesAutoresizingMaskIntoConstraints = NO;
     tipLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
     tipLabel.textColor = UIColor.secondaryLabelColor;
-    tipLabel.text = @"排查问题时请选 Info 或 Debug";
+    tipLabel.numberOfLines = 0;
+    tipLabel.text = @"排查问题时请选 Info 或 Debug；Debug 开启满 24 小时后将自动回落为 Info";
+
+    self.fallbackLabel = [UILabel new];
+    self.fallbackLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.fallbackLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    self.fallbackLabel.textColor = UIColor.systemOrangeColor;
+    self.fallbackLabel.numberOfLines = 0;
+    self.fallbackLabel.text = @"Debug 已满 24 小时自动回落为 Info；重新选择 Debug 即可再次开启 24 小时";
+    self.fallbackLabel.hidden = YES;
 
     [levelRow addArrangedSubview:titleLabel];
     [levelRow addArrangedSubview:self.levelButton];
 
     [headerStack addArrangedSubview:levelRow];
     [headerStack addArrangedSubview:tipLabel];
+    [headerStack addArrangedSubview:self.fallbackLabel];
     [headerCard addSubview:headerStack];
 
     [NSLayoutConstraint activateConstraints:@[
@@ -1995,10 +2005,19 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
     self.levelButton.menu = [UIMenu menuWithTitle:@"" children:actions];
 }
 
+- (void)refreshFallbackBanner {
+    BOOL withinGrace = (self.lastLevelSelectTime > 0 && (CFAbsoluteTimeGetCurrent() - self.lastLevelSelectTime) < 8.0);
+    if (withinGrace) return;
+    JPStatusInfo *st = [JPStatusInfo loadCurrentStatus];
+    self.fallbackLabel.hidden = !st.loglevelFallback;
+}
+
 - (void)selectLogLevel:(NSString *)newLevel {
     NSString *oldLevel = self.logLevel;
     self.logLevel = newLevel;
     [self updateLevelMenu];
+    self.lastLevelSelectTime = CFAbsoluteTimeGetCurrent();
+    self.fallbackLabel.hidden = YES;
     if (self.onLogLevelChanged) {
         self.onLogLevelChanged(newLevel);
     } else {
@@ -2038,10 +2057,12 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self refreshFallbackBanner];
     [self loadLog];
 }
 
 - (void)loadLog {
+    [self refreshFallbackBanner];
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:kLogFile]) {
         self.textView.text = @"暂无日志";

@@ -7,14 +7,20 @@
 	<key>CFBundleName</key><string>JetPilot</string>
 	<key>CFBundleDisplayName</key><string>JetPilot</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.9.2</string>
-	<key>CFBundleVersion</key><string>37</string>
+	<key>CFBundleShortVersionString</key><string>0.9.3</string>
+	<key>CFBundleVersion</key><string>38</string>
 	<key>JPGitCommit</key><string></string>
 	<key>MinimumOSVersion</key><string>15.0</string>
 	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
 	<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
 	<key>UILaunchScreen</key><dict/>
 	<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>location</string>
+	</array>
+	<key>NSLocationWhenInUseUsageDescription</key><string>仅用于在手机重启或守护进程异常退出后于后台静默重新拉起守护进程，不采集、不记录、不上传位置信息。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key><string>仅用于通过系统「重大位置变更」在手机重启或异常断电后于后台静默拉起守护进程（不开 GPS），不采集、不记录、不上传位置信息。</string>
 	<key>CFBundleIcons</key>
 	<dict>
 		<key>CFBundlePrimaryIcon</key>

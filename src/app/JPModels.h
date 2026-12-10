@@ -162,6 +162,10 @@ typedef NS_ENUM(NSInteger, JPRuleType) {
 @property (nonatomic, assign) int lastErrorTarget;
 @property (nonatomic, copy) NSString *lastErrorTime;
 @property (nonatomic, assign) BOOL hasLastError;
+@property (nonatomic, copy) NSString *diagEffective;       /* 守护进程实际生效测试模式 (v0.9.3) */
+@property (nonatomic, assign) BOOL diagFallback;           /* 是否满 24h 自动回落为 off (v0.9.3) */
+@property (nonatomic, copy) NSString *loglevelEffective;   /* 守护进程实际生效日志等级 (v0.9.3) */
+@property (nonatomic, assign) BOOL loglevelFallback;       /* 是否满 24h 自动回落为 info (v0.9.3) */
 + (JPStatusInfo *)loadCurrentStatus;
 + (JPProtectedApp *)parseProtectedAppLine:(NSString *)line;
 + (JPProtectedApp *)parseProtectedAppLine:(NSString *)line prefix:(NSString *)prefix;
