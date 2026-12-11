@@ -9387,6 +9387,25 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
             }
             pthread_mutex_unlock(&s_pulse_mutex);
         }
+        /* 3. restart: 毫秒级清零后台计时与采样，避免短时回前台落在慢轮间隙导致误判长后台 (v0.9.3 Build 40) */
+        if (!g_restart_cfg_file_absent && g_nrestart_rules > 0) {
+            for (int i = 0; i < g_nrestart_rules; i++) {
+                if (strcmp(g_restart_rules[i].bid, ev->bid) == 0) {
+                    for (int j = 0; j < g_nrst_rule_states; j++) {
+                        rst_rule_state_t *rst = &g_rst_rule_states[j];
+                        if (strcmp(rst->bid, ev->bid) == 0 && rst->tracked_pid == ev->pid) {
+                            rst->in_bg = 0;
+                            rst->bg_start_mono = 0;
+                            rst->sample_1_mono = 0;
+                            rst->sample_1_fp_mb = 0;
+                            rst->sample_count = 0;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
     } else if ((ev->state == JP_BKS_STATE_BG_RUNNING ||
                 ev->state == JP_BKS_STATE_BG_SUSPENDED) && ev->pid > 0) {
         if (!from_seed && need_bg_scan_io) {

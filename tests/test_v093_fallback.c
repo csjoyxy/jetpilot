@@ -605,6 +605,110 @@ static void test_build39_p2_static_anchors(void) {
     printf("[10] Build 39 P2 static anchors OK\n");
 }
 
+static void test_appmon_fg_resets_restart_timer(void) {
+    reset_all_env();
+    g_pulse_cfg_file_absent = 1;
+    g_npulse_rules = 0;
+    g_npulse_queue = 0;
+    g_bgkill_cfg_file_absent = 1;
+    g_nbgkill_rules = 0;
+
+    g_restart_cfg_file_absent = 0;
+    g_nrestart_rules = 2;
+    memset(g_restart_rules, 0, sizeof(g_restart_rules));
+    rst_str_copy(g_restart_rules[0].bid, sizeof(g_restart_rules[0].bid), "com.tencent.xin");
+    g_restart_rules[0].thr_mb = 600;
+    g_restart_rules[0].bg_sec = 1200;
+    rst_str_copy(g_restart_rules[1].bid, sizeof(g_restart_rules[1].bid), "com.atebits.Tweetie2");
+    g_restart_rules[1].thr_mb = 260;
+    g_restart_rules[1].bg_sec = 1800;
+
+    g_nrst_rule_states = 2;
+    memset(g_rst_rule_states, 0, sizeof(g_rst_rule_states));
+    rst_str_copy(g_rst_rule_states[0].bid, sizeof(g_rst_rule_states[0].bid), "com.tencent.xin");
+    g_rst_rule_states[0].tracked_pid = 28802;
+    g_rst_rule_states[0].in_bg = 1;
+    g_rst_rule_states[0].bg_start_mono = 1000;
+    g_rst_rule_states[0].sample_1_mono = 2300;
+    g_rst_rule_states[0].sample_1_fp_mb = 720;
+    g_rst_rule_states[0].sample_count = 1;
+    g_rst_rule_states[0].last_skip_mono = 2300;
+    rst_str_copy(g_rst_rule_states[0].last_skip_reason, sizeof(g_rst_rule_states[0].last_skip_reason), "sample");
+
+    rst_str_copy(g_rst_rule_states[1].bid, sizeof(g_rst_rule_states[1].bid), "com.atebits.Tweetie2");
+    g_rst_rule_states[1].tracked_pid = 14538;
+    g_rst_rule_states[1].in_bg = 1;
+    g_rst_rule_states[1].bg_start_mono = 500;
+    g_rst_rule_states[1].sample_count = 1;
+
+    int need_bg = 0;
+    appmon_event_t ev;
+
+    /* Mismatched pid FG event must NOT clear active tracked pid timer */
+    memset(&ev, 0, sizeof(ev));
+    rst_str_copy(ev.bid, sizeof(ev.bid), "com.tencent.xin");
+    ev.pid = 99999;
+    ev.state = JP_BKS_STATE_FOREGROUND;
+    ev.mono = 4000;
+    appmon_apply_single_event(&ev, "2026-12-11", 0, &need_bg);
+    CHECK(g_rst_rule_states[0].in_bg == 1 && g_rst_rule_states[0].bg_start_mono == 1000 &&
+          g_rst_rule_states[0].sample_count == 1,
+          "FG event with mismatched pid preserves restart bg timer");
+
+    /* BG event keeps timer intact and still requests slow scan */
+    ev.pid = 28802;
+    ev.state = JP_BKS_STATE_BG_RUNNING;
+    ev.mono = 4005;
+    need_bg = 0;
+    appmon_apply_single_event(&ev, "2026-12-11", 0, &need_bg);
+    CHECK(need_bg == 1 && g_rst_rule_states[0].in_bg == 1 && g_rst_rule_states[0].bg_start_mono == 1000,
+          "BG event does not clear restart timer and still triggers slow scan");
+
+    /* Matching pid FG event clears bg timer & samples without disturbing skip dedup or sibling rules */
+    ev.pid = 28802;
+    ev.state = JP_BKS_STATE_FOREGROUND;
+    ev.mono = 4010;
+    appmon_apply_single_event(&ev, "2026-12-11", 0, &need_bg);
+    CHECK(g_rst_rule_states[0].tracked_pid == 28802 &&
+          g_rst_rule_states[0].in_bg == 0 &&
+          g_rst_rule_states[0].bg_start_mono == 0 &&
+          g_rst_rule_states[0].sample_1_mono == 0 &&
+          g_rst_rule_states[0].sample_1_fp_mb == 0 &&
+          g_rst_rule_states[0].sample_count == 0,
+          "matching pid FG event resets restart bg timer and sample fields");
+    CHECK(g_rst_rule_states[0].last_skip_mono == 2300 &&
+          strcmp(g_rst_rule_states[0].last_skip_reason, "sample") == 0,
+          "matching pid FG event preserves restart skip-log dedup fields");
+    CHECK(g_rst_rule_states[1].in_bg == 1 && g_rst_rule_states[1].bg_start_mono == 500 &&
+          g_rst_rule_states[1].sample_count == 1,
+          "matching pid FG event does not affect sibling restart rule");
+
+    /* Seed FG snapshot (from_seed=1) also resets matching pid */
+    g_rst_rule_states[0].in_bg = 1;
+    g_rst_rule_states[0].bg_start_mono = 4020;
+    g_rst_rule_states[0].sample_count = 1;
+    appmon_apply_single_event(&ev, "2026-12-11", 1, NULL);
+    CHECK(g_rst_rule_states[0].in_bg == 0 && g_rst_rule_states[0].bg_start_mono == 0 &&
+          g_rst_rule_states[0].sample_count == 0,
+          "from_seed FG snapshot also resets restart bg timer");
+
+    /* Absent restart config must skip without modifying state or allocating slots */
+    g_restart_cfg_file_absent = 1;
+    rst_str_copy(ev.bid, sizeof(ev.bid), "com.atebits.Tweetie2");
+    ev.pid = 14538;
+    appmon_apply_single_event(&ev, "2026-12-11", 0, &need_bg);
+    CHECK(g_rst_rule_states[1].in_bg == 1 && g_rst_rule_states[1].bg_start_mono == 500 &&
+          g_nrst_rule_states == 2,
+          "absent restart config skips state reset cleanly");
+
+    /* Reset globals */
+    g_restart_cfg_file_absent = 1;
+    g_nrestart_rules = 0;
+    g_nrst_rule_states = 0;
+
+    printf("[11] APPMON FG event resets restart bg timer OK\n");
+}
+
 int main(void) {
     test_diag_24h_fallback_and_basic_exempt();
     test_diag_stale_boot_fallback();
@@ -613,6 +717,7 @@ int main(void) {
     test_high_protect_90_gate();
     test_get_list_truncation_retry();
     test_build39_p2_static_anchors();
+    test_appmon_fg_resets_restart_timer();
 
     unlink(CONFIG_PATH);
     unlink(DIAG_CONFIG_PATH);
