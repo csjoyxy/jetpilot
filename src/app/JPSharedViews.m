@@ -2008,6 +2008,11 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
 - (void)refreshFallbackBanner {
     BOOL withinGrace = (self.lastLevelSelectTime > 0 && (CFAbsoluteTimeGetCurrent() - self.lastLevelSelectTime) < 8.0);
     if (withinGrace) return;
+    BOOL running = ([JPDaemonManager daemonStateWithLastSpawnTime:0] == JPDaemonStateRunning);
+    if (!running) {
+        self.fallbackLabel.hidden = YES;
+        return;
+    }
     JPStatusInfo *st = [JPStatusInfo loadCurrentStatus];
     self.fallbackLabel.hidden = !st.loglevelFallback;
 }

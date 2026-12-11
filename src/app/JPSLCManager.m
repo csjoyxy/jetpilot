@@ -109,14 +109,19 @@ static const CFAbsoluteTime kJPSLCSpawnThrottleSec = 30.0;
     if (![CLLocationManager significantLocationChangeMonitoringAvailable]) return;
     CLLocationManager *mgr = [self ensureLocationManager];
     CLAuthorizationStatus st = mgr.authorizationStatus;
-    if (st == kCLAuthorizationStatusAuthorizedAlways ||
-        st == kCLAuthorizationStatusAuthorizedWhenInUse) {
+    /* iOS 16 下 SLC 跨终止/重启冷启唤醒需要「始终」定位权限；
+     * 仅「使用期间」不提前挂后台监听，避免多余蓝色定位条且仍无法冷启。 */
+    if (st == kCLAuthorizationStatusAuthorizedAlways) {
         mgr.allowsBackgroundLocationUpdates = YES;
         mgr.pausesLocationUpdatesAutomatically = NO;
         if (!self.monitoringActive) {
             [mgr startMonitoringSignificantLocationChanges];
             self.monitoringActive = YES;
         }
+    } else if (self.monitoringActive) {
+        [mgr stopMonitoringSignificantLocationChanges];
+        mgr.allowsBackgroundLocationUpdates = NO;
+        self.monitoringActive = NO;
     }
 }
 
@@ -136,7 +141,6 @@ fromViewController:(UIViewController *)vc
         completion:(void (^)(BOOL effectiveEnabled))completion {
     if (!enabled) {
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kJPSLCAutostartEnabledKey];
-        [[NSUserDefaults standardUserDefaults] synchronize];
         [self stopMonitoringAndTearDown];
         [self postStateChangedNotification];
         if (completion) completion(NO);
@@ -145,7 +149,6 @@ fromViewController:(UIViewController *)vc
 
     if (![CLLocationManager significantLocationChangeMonitoringAvailable]) {
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kJPSLCAutostartEnabledKey];
-        [[NSUserDefaults standardUserDefaults] synchronize];
         [self stopMonitoringAndTearDown];
         [self postStateChangedNotification];
         if (vc && !vc.presentedViewController) {
@@ -160,7 +163,6 @@ fromViewController:(UIViewController *)vc
     }
 
     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kJPSLCAutostartEnabledKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
 
     CLLocationManager *mgr = [self ensureLocationManager];
     CLAuthorizationStatus st = mgr.authorizationStatus;
@@ -170,7 +172,6 @@ fromViewController:(UIViewController *)vc
     } else if (st == kCLAuthorizationStatusAuthorizedWhenInUse) {
         self.pendingUpgradeToAlways = NO;
         [mgr requestAlwaysAuthorization];
-        [self startMonitoringIfAuthorized];
     } else if (st == kCLAuthorizationStatusAuthorizedAlways) {
         self.pendingUpgradeToAlways = NO;
         [self startMonitoringIfAuthorized];
@@ -267,6 +268,7 @@ fromViewController:(UIViewController *)vc
         self.pendingUpgradeToAlways = NO;
         if (self.monitoringActive) {
             [manager stopMonitoringSignificantLocationChanges];
+            manager.allowsBackgroundLocationUpdates = NO;
             self.monitoringActive = NO;
         }
     }

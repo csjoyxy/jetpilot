@@ -90,9 +90,29 @@ int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer) {
     if (buffer) memset(buffer, 0, sizeof(struct rusage_info_v4));
     return 0;
 }
+static int g_mock_getlist_mode = 0;         /* 0: return -1, 1: full once then fit, 2: always full */
+static int g_mock_getlist_init_count = 0;
+static int g_mock_getlist_second_count = 0;
+static int g_mock_getlist_buf_calls = 0;
+
 int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
                          void *buffer, size_t buffersize) {
-    (void)command; (void)pid; (void)flags; (void)buffer; (void)buffersize;
+    (void)flags;
+    if (g_mock_getlist_mode != 0 && command == MEMORYSTATUS_CMD_GET_PRIORITY_LIST && pid == 0) {
+        int esz = (int)sizeof(memorystatus_priority_entry_t);
+        if (!buffer || buffersize == 0) {
+            return g_mock_getlist_init_count * esz;
+        }
+        g_mock_getlist_buf_calls++;
+        if (g_mock_getlist_mode == 1 && g_mock_getlist_buf_calls >= 2) {
+            int need = g_mock_getlist_second_count * esz;
+            if ((size_t)need > buffersize) need = (int)buffersize;
+            memset(buffer, 0, (size_t)need);
+            return need;
+        }
+        memset(buffer, 0, buffersize);
+        return (int)buffersize;
+    }
     return -1;
 }
 int mach_timebase_info(mach_timebase_info_data_t *info) {
@@ -424,11 +444,175 @@ static void test_write_status_exposes_effective_and_fallback(void) {
     printf("[7] write_status effective/fallback fields OK\n");
 }
 
+static char *read_repo_file(const char *rel) {
+    char alt[512];
+    snprintf(alt, sizeof(alt), "../%s", rel);
+    FILE *sf = fopen(rel, "r");
+    if (!sf) sf = fopen(alt, "r");
+    if (!sf) return NULL;
+    if (fseek(sf, 0, SEEK_END) != 0) { fclose(sf); return NULL; }
+    long sz = ftell(sf);
+    if (sz <= 0 || fseek(sf, 0, SEEK_SET) != 0) { fclose(sf); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(sf); return NULL; }
+    size_t n = fread(buf, 1, (size_t)sz, sf);
+    buf[n] = '\0';
+    fclose(sf);
+    return buf;
+}
+
+static void test_high_protect_90_gate(void) {
+    reset_all_env();
+    g_mock_getlist_mode = 0;
+    g_napplied = 0;
+    memset(g_applied, 0, sizeof(g_applied));
+
+    /* Trusted 90-band protected entry whose natural background band is 20 */
+    g_applied[0].pid = 4242;
+    g_applied[0].band = 90;
+    g_applied[0].orig = 20;
+    g_applied[0].orig_known = 1;
+    g_applied[0].claim_origin = 1;
+    g_applied[0].band_seen_mono = applied_mono_now();
+    g_napplied = 1;
+
+    int32_t nat_protected = jp_natural_band(4242, 90);
+    CHECK(nat_protected == 20, "trusted 90-band protected pid resolves natural band 20");
+    CHECK(jp_is_fg_or_sys_elevated(90, nat_protected) == 0,
+          "own 90-band protect with natural band 20 is NOT treated as foreground");
+    CHECK(jp_is_fg_or_sys_elevated(95, nat_protected) == 0,
+          "own 95-band protect with natural band 20 is NOT treated as foreground");
+    CHECK(jp_is_fg_or_sys_elevated(100, nat_protected) == 1,
+          "foreground 100 is always treated as foreground");
+    CHECK(jp_is_fg_or_sys_elevated(120, nat_protected) == 1,
+          "system elevated 120 is always treated as foreground");
+
+    /* Unmanaged pid at band 90 falls back to raw 90 -> treated as elevated */
+    int32_t nat_unmanaged = jp_natural_band(4343, 90);
+    CHECK(nat_unmanaged == 90, "unmanaged pid at band 90 keeps natural band 90");
+    CHECK(jp_is_fg_or_sys_elevated(90, nat_unmanaged) == 1,
+          "system-elevated 90 is treated as foreground/elevated");
+
+    /* Overlap zone 90..95 requires known Suspended bit with no Assertion/Active */
+    CHECK(jp_high_protect_kill_safe(90, JP_MEMSTAT_SUSPENDED, 1) == 1,
+          "band 90 suspended clean passes high-protect guard");
+    CHECK(jp_high_protect_kill_safe(95, JP_MEMSTAT_SUSPENDED | JP_MEMSTAT_FROZEN, 1) == 1,
+          "band 95 suspended+frozen clean passes high-protect guard");
+    CHECK(jp_high_protect_kill_safe(90, 0, 1) == 0,
+          "band 90 running (not suspended) blocked fail-closed");
+    CHECK(jp_high_protect_kill_safe(90, JP_MEMSTAT_SUSPENDED | JP_MEMSTAT_ASSERTION, 1) == 0,
+          "band 90 with Assertion blocked fail-closed");
+    CHECK(jp_high_protect_kill_safe(90, JP_MEMSTAT_SUSPENDED | JP_MEMSTAT_ACTIVE, 1) == 0,
+          "band 90 with Active blocked fail-closed");
+    CHECK(jp_high_protect_kill_safe(90, JP_MEMSTAT_SUSPENDED, 0) == 0,
+          "band 90 with unknown state blocked fail-closed");
+    CHECK(jp_high_protect_kill_safe(89, 0, 0) == 1 && jp_high_protect_kill_safe(39, 0, 0) == 1,
+          "bands below 90 bypass high-protect overlap guard");
+
+    printf("[8] 90..95 high-protect fg screen & suspended guard OK\n");
+}
+
+static void test_get_list_truncation_retry(void) {
+    /* Attempt 1 returns full buffer (18 entries); attempt 2 grows to 36 and reads 20 entries */
+    g_mock_getlist_mode = 1;
+    g_mock_getlist_init_count = 2;
+    g_mock_getlist_second_count = 20;
+    g_mock_getlist_buf_calls = 0;
+    int count = -1;
+    memorystatus_priority_entry_t *list = get_list(&count);
+    CHECK(list != NULL, "get_list succeeds after retry");
+    CHECK(g_mock_getlist_buf_calls == 2, "get_list retried once on full buffer");
+    CHECK(count == 20, "get_list returns expanded count 20");
+    free(list);
+
+    /* Always full stops cleanly at 3 attempts */
+    g_mock_getlist_mode = 2;
+    g_mock_getlist_init_count = 2;
+    g_mock_getlist_buf_calls = 0;
+    count = -1;
+    list = get_list(&count);
+    CHECK(list != NULL && g_mock_getlist_buf_calls == 3 && count > 0,
+          "get_list bounds retries to 3 attempts when buffer remains full");
+    free(list);
+    g_mock_getlist_mode = 0;
+
+    printf("[9] get_list full-buffer retry OK\n");
+}
+
+static void test_build39_p2_static_anchors(void) {
+    char *jsrc = read_repo_file("src/jetpilotd.c");
+    CHECK(jsrc != NULL, "read src/jetpilotd.c");
+    if (jsrc) {
+        CHECK(strstr(jsrc, "if (ovr_val != state.orig_inactive || ovr_attr != state.orig_inactive_attr)") != NULL,
+              "PULSE_REASSERT skips redundant pulse_save_state_file writes");
+        CHECK(strstr(jsrc, "int is_suspended = (!entry_ok || (live_state & JP_MEMSTAT_SUSPENDED) != 0);") != NULL,
+              "PULSE_REASSERT fails closed when entry_ok is 0");
+        CHECK(strstr(jsrc, "int esc_suspended = (!esc_entry_ok || (esc_state & JP_MEMSTAT_SUSPENDED) != 0);") != NULL,
+              "PULSE_ESCALATE fails closed when esc_entry_ok is 0");
+        CHECK(strstr(jsrc, "static _Atomic int g_locked = 0;") != NULL,
+              "g_locked is _Atomic int");
+        CHECK(strstr(jsrc, "atomic_store_explicit(&g_pulse_in_progress, 1, memory_order_release);") != NULL,
+              "g_pulse_in_progress uses release ordering on publish");
+        CHECK(strstr(jsrc, "atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_release);") != NULL,
+              "g_pulse_in_progress uses release ordering on clear");
+        free(jsrc);
+    }
+
+    char *slc = read_repo_file("src/app/JPSLCManager.m");
+    CHECK(slc != NULL, "read src/app/JPSLCManager.m");
+    if (slc) {
+        const char *fn = strstr(slc, "- (void)startMonitoringIfAuthorized");
+        const char *fn_end = fn ? strstr(fn, "- (void)stopMonitoringAndTearDown") : NULL;
+        CHECK(fn && fn_end && fn_end > fn, "locate startMonitoringIfAuthorized");
+        if (fn && fn_end && fn_end > fn) {
+            size_t len = (size_t)(fn_end - fn);
+            char *slice = (char *)malloc(len + 1);
+            if (slice) {
+                memcpy(slice, fn, len);
+                slice[len] = '\0';
+                CHECK(strstr(slice, "kCLAuthorizationStatusAuthorizedAlways") != NULL,
+                      "SLC monitoring enables on AuthorizedAlways");
+                CHECK(strstr(slice, "kCLAuthorizationStatusAuthorizedWhenInUse") == NULL,
+                      "SLC monitoring does NOT enable on AuthorizedWhenInUse");
+                free(slice);
+            }
+        }
+        CHECK(strstr(slc, "synchronize]") == NULL,
+              "JPSLCManager drops deprecated NSUserDefaults synchronize");
+        free(slc);
+    }
+
+    char *sv = read_repo_file("src/app/JPSharedViews.m");
+    CHECK(sv != NULL, "read src/app/JPSharedViews.m");
+    if (sv) {
+        const char *fn = strstr(sv, "- (void)refreshFallbackBanner");
+        const char *fn_end = fn ? strstr(fn, "- (void)selectLogLevel:") : NULL;
+        CHECK(fn && fn_end && fn_end > fn, "locate refreshFallbackBanner");
+        if (fn && fn_end && fn_end > fn) {
+            size_t len = (size_t)(fn_end - fn);
+            char *slice = (char *)malloc(len + 1);
+            if (slice) {
+                memcpy(slice, fn, len);
+                slice[len] = '\0';
+                CHECK(strstr(slice, "JPDaemonStateRunning") != NULL,
+                      "refreshFallbackBanner gates banner on JPDaemonStateRunning");
+                free(slice);
+            }
+        }
+        free(sv);
+    }
+
+    printf("[10] Build 39 P2 static anchors OK\n");
+}
+
 int main(void) {
     test_diag_24h_fallback_and_basic_exempt();
     test_diag_stale_boot_fallback();
     test_loglevel_debug_24h_fallback();
     test_write_status_exposes_effective_and_fallback();
+    test_high_protect_90_gate();
+    test_get_list_truncation_retry();
+    test_build39_p2_static_anchors();
 
     unlink(CONFIG_PATH);
     unlink(DIAG_CONFIG_PATH);

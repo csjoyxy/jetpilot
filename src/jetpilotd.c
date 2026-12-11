@@ -1435,6 +1435,21 @@ static int jp_kill_allowed_with_state(int32_t natural_band, uint32_t state, int 
     return jp_is_frozen_idle(natural_band, state, state_known, bid, pid);
 }
 
+/* v0.9.3: 后台快筛判定——区分真正前台 (>=100) / 系统抬升 (>=90) 与己方 90..95 保护档。
+ * 己方将后台 App 抬至 90..95 时 natural_band 仍 <90，不再被 restart/bgkill 误判为前台而清零计时。 */
+static int jp_is_fg_or_sys_elevated(int32_t raw_band, int32_t natural_band) {
+    return jp_is_foreground(raw_band) || natural_band >= BAND_PROTECT_DEFAULT;
+}
+
+/* v0.9.3: 原始档位落在 90..95（与 XNU JETSAM_PRIORITY_FOREGROUND_SUPPORT 数值重叠）时，
+ * 额外要求实时 state 确认为已挂起且无 Assertion/Active 活跃位（fail-closed），防撞档误杀。 */
+static int jp_high_protect_kill_safe(int32_t raw_band, uint32_t state, int state_known) {
+    if (raw_band < BAND_PROTECT_DEFAULT) return 1;
+    if (!state_known) return 0;
+    return ((state & JP_MEMSTAT_SUSPENDED) != 0) &&
+           ((state & (JP_MEMSTAT_ASSERTION | JP_MEMSTAT_ACTIVE)) == 0);
+}
+
 /* v0.8.8 O-1: 删除死代码 jp_kill_allowed()（三个调用点早已全部改用
  * _with_state 版本）；留着会给后来者一个静默绕过 fail-closed 的入口。 */
 
@@ -2057,19 +2072,33 @@ static int set_priority(pid_t pid, int32_t band) {
     return rc;
 }
 
-/* 取回全系统档位表，调用方负责 free */
+/* 取回全系统档位表，调用方负责 free；若返回字节数逼近缓冲上限（可能截断），最多扩容重试 3 次 */
 static memorystatus_priority_entry_t *get_list(int *count_out) {
     atomic_fetch_add_explicit(&g_self.n_get_list, 1, memory_order_relaxed);
+    const int entry_sz = (int)sizeof(memorystatus_priority_entry_t);
     int size = memorystatus_control(MEMORYSTATUS_CMD_GET_PRIORITY_LIST, 0, 0, NULL, 0);
     if (size <= 0) return NULL;
-    /* 多留一点，列表可能在两次调用之间变长 */
-    size += sizeof(memorystatus_priority_entry_t) * 16;
-    memorystatus_priority_entry_t *buf = malloc(size);
-    if (!buf) return NULL;
-    int ret = memorystatus_control(MEMORYSTATUS_CMD_GET_PRIORITY_LIST, 0, 0, buf, size);
-    if (ret <= 0) { free(buf); return NULL; }
-    *count_out = ret / sizeof(memorystatus_priority_entry_t);
-    return buf;
+    /* 多留 16 槽余量；若两次调用间新增进程导致缓冲填满，翻倍扩容重试 */
+    size_t cap = (size_t)size + (size_t)entry_sz * 16U;
+    const size_t max_cap = 16U * 1024U * 1024U;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (cap > max_cap) cap = max_cap;
+        memorystatus_priority_entry_t *buf = (memorystatus_priority_entry_t *)malloc(cap);
+        if (!buf) return NULL;
+        int ret = memorystatus_control(MEMORYSTATUS_CMD_GET_PRIORITY_LIST, 0, 0, buf, cap);
+        if (ret <= 0) {
+            free(buf);
+            return NULL;
+        }
+        if ((size_t)ret + (size_t)entry_sz > cap && attempt < 2 && cap < max_cap) {
+            free(buf);
+            cap *= 2U;
+            continue;
+        }
+        if (count_out) *count_out = ret / entry_sz;
+        return buf;
+    }
+    return NULL;
 }
 
 static int path_matches(const char *path, const char *app_bid,
@@ -2270,7 +2299,10 @@ static void write_status(int protected_now, int demoted_pids,
     g_last_body = body; g_last_body_len = blen;
 }
 
-static volatile sig_atomic_t g_locked = 0;
+static _Atomic int g_locked = 0;
+static inline int jp_locked_now(void) {
+    return atomic_load_explicit(&g_locked, memory_order_relaxed);
+}
 static int g_lock_token = -1;
 static int g_lock_fd = -1;
 
@@ -2317,7 +2349,7 @@ static void lock_refresh(void) {
     uint64_t st = 0;
     if (g_lock_token >= 0 &&
         notify_get_state(g_lock_token, &st) == NOTIFY_STATUS_OK)
-        g_locked = (st != 0);
+        atomic_store_explicit(&g_locked, (st != 0) ? 1 : 0, memory_order_relaxed);
 }
 
 static void lockmon_init(void) {
@@ -2372,9 +2404,9 @@ static void wait_events_ms(int timeout_ms, int *lock_changed_out, int *appmon_wo
                 struct timeval z = {0, 0};
                 if (select(lfd + 1, &r2, NULL, NULL, &z) <= 0) break;
             }
-            int was = g_locked;
+            int was = jp_locked_now();
             lock_refresh();
-            lc = (was != g_locked);
+            lc = (was != jp_locked_now());
             if (lock_changed_out) *lock_changed_out = lc;
         }
         if (afd >= 0 && FD_ISSET(afd, &rf)) {
@@ -4511,7 +4543,7 @@ static int pulse_check_candidate(const pulse_rule_t *rule, pulse_app_state_t *st
     if (elapsed_sec >= PULSE_DEADLINE_BG_SEC) {
         if (!st->pulse_late_this_bg) {
             st->pulse_late_this_bg = 1;
-            JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", rule->bid, (int)pid, (long)elapsed_sec, g_locked);
+            JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", rule->bid, (int)pid, (long)elapsed_sec, jp_locked_now());
         }
         diag_skip_too_late(dbid, dseq, drnd, elapsed_sec, (int)cur);
         return 0;
@@ -4604,7 +4636,7 @@ static int pulse_revalidate_conditions(pid_t pid, const char *bid, uint64_t *out
     if (elapsed_sec >= PULSE_DEADLINE_BG_SEC) {
         if (!st->pulse_late_this_bg) {
             st->pulse_late_this_bg = 1;
-            JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", bid, (int)pid, (long)elapsed_sec, g_locked);
+            JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", bid, (int)pid, (long)elapsed_sec, jp_locked_now());
         }
         diag_skip_too_late(dbid, dseq, drnd, elapsed_sec, -1);
         pthread_mutex_unlock(&s_pulse_mutex);
@@ -5433,7 +5465,7 @@ static int self_hourly_check(int cur_hour, time_t now_mono) {
         g_self.last_energy  = ri.ri_billed_energy;
     }
 
-    uint32_t locked_min = self_take_locked_min(g_locked, now_mono);
+    uint32_t locked_min = self_take_locked_min(jp_locked_now(), now_mono);
     uint32_t wk_fast = g_self.wk_timeout_fast;
     uint32_t wk_slow = g_self.wk_timeout_slow;
     uint32_t wk_g250 = g_self.wk_gate_250;
@@ -5634,7 +5666,7 @@ static void *pulse_worker_thread(void *arg) {
     if (elapsed_start >= PULSE_DEADLINE_BG_SEC) {
         if (!st_init->pulse_late_this_bg) {
             st_init->pulse_late_this_bg = 1;
-            JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", bid, (int)pid, (long)elapsed_start, g_locked);
+            JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", bid, (int)pid, (long)elapsed_start, jp_locked_now());
         }
         diag_skip_too_late(bid, diag_bg_seq, diag_round, elapsed_start, -1);
         pthread_mutex_unlock(&s_pulse_mutex);
@@ -5803,7 +5835,7 @@ static void *pulse_worker_thread(void *arg) {
 
     for (int sec = 1; sec <= 60; sec++) {
         usleep(1000 * 1000);
-        if (g_locked) was_locked = 1;
+        if (jp_locked_now()) was_locked = 1;
 
         if (g_pulse_stop_requested) {
             end_reason = "WINDOW_END";
@@ -5885,7 +5917,8 @@ static void *pulse_worker_thread(void *arg) {
 
             int32_t band = -1;
             uint32_t live_state = 0;
-            int band_ok = (jp_read_current_entry(pid, &band, &live_state) == 0);
+            int entry_ok = (jp_read_current_entry(pid, &band, &live_state) == 0);
+            int band_ok = entry_ok;
             if (!band_ok) {
                 band_ok = (pulse_get_cur_priority(pid, &band) == 0);
             }
@@ -5929,7 +5962,8 @@ static void *pulse_worker_thread(void *arg) {
             pulse_rule_t rule_snap;
             int have_rule = pulse_find_rule(bid, &rule_snap);
             uint64_t target_mb = have_rule ? (uint64_t)rule_snap.target_mb : 0;
-            int is_suspended = (band_ok && (live_state & JP_MEMSTAT_SUSPENDED) != 0);
+            /* v0.9.3: 仅当 entry_ok 成功取回实时 state 才确认未挂起；回退仅拿到档位时 fail-closed 不重设 */
+            int is_suspended = (!entry_ok || (live_state & JP_MEMSTAT_SUSPENDED) != 0);
 
             if (have_rule && rule_snap.enabled &&
                 reassert_count < PULSE_REASSERT_MAX_COUNT &&
@@ -5975,9 +6009,11 @@ static void *pulse_worker_thread(void *arg) {
                     reassert_val = 1;
                     L = r_L;
                     expected_inactive = (int32_t)r_L;
-                    state.orig_inactive = ovr_val;
-                    state.orig_inactive_attr = ovr_attr;
-                    pulse_save_state_file(&state);
+                    if (ovr_val != state.orig_inactive || ovr_attr != state.orig_inactive_attr) {
+                        state.orig_inactive = ovr_val;
+                        state.orig_inactive_attr = ovr_attr;
+                        pulse_save_state_file(&state);
+                    }
                     /* 继续这个窗口 */
                 } else {
                     reassert_val = 0;
@@ -6033,11 +6069,8 @@ static void *pulse_worker_thread(void *arg) {
                 int32_t esc_band = -1;
                 uint32_t esc_state = 0;
                 int esc_entry_ok = (jp_read_current_entry(pid, &esc_band, &esc_state) == 0);
-                int esc_suspended = (esc_entry_ok && (esc_state & JP_MEMSTAT_SUSPENDED) != 0);
-                int esc_band_ok = esc_entry_ok
-                                  ? jp_is_candidate(esc_band)
-                                  : (pulse_get_cur_priority(pid, &esc_band) == 0 &&
-                                     jp_is_candidate(esc_band));
+                int esc_suspended = (!esc_entry_ok || (esc_state & JP_MEMSTAT_SUSPENDED) != 0);
+                int esc_band_ok = (esc_entry_ok && jp_is_candidate(esc_band));
                 if (esc_cpu_ms > 0 && !esc_suspended && esc_band_ok) {
                     uint64_t L2 = calc_pulse_limit_stage2(cur_fp);
                     if (loop_props.memlimit_active > 0 && L2 > (uint64_t)loop_props.memlimit_active) {
@@ -6239,7 +6272,7 @@ static void *pulse_worker_thread(void *arg) {
     if (reassert_val >= 0) snprintf(reassert_str, sizeof(reassert_str), "%d", reassert_val);
     else snprintf(reassert_str, sizeof(reassert_str), "NA");
 
-    if (g_locked) was_locked = 1;
+    if (jp_locked_now()) was_locked = 1;
 
     /* DIAG2: off 保留 v=1 行逐字不变；basic 及以上改写 v=2（v=1 不再重复输出） */
     int cur_diag_lv = diag_level_now();
@@ -6381,8 +6414,8 @@ thread_done:
             atomic_fetch_add_explicit(&g_self.pulse_worker_ms, (uint64_t)ms_d, memory_order_relaxed);
         }
     }
-    atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_pulse_current_pid, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_release);
+    atomic_store_explicit(&g_pulse_current_pid, 0, memory_order_release);
     g_pulse_current_bid[0] = '\0';
     atomic_store_explicit(&g_pulse_thread_running, 0, memory_order_release);
     free(target);
@@ -6432,7 +6465,7 @@ static void *pulse_ctrl_worker_thread(void *arg) {
     if (elapsed_ctrl >= PULSE_DEADLINE_BG_SEC) {
         if (!st_ctrl_chk->pulse_late_this_bg) {
             st_ctrl_chk->pulse_late_this_bg = 1;
-            JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", bid, (int)pid, (long)elapsed_ctrl, g_locked);
+            JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", bid, (int)pid, (long)elapsed_ctrl, jp_locked_now());
         }
         diag_skip_too_late(bid, st_ctrl_chk->diag_bg_seq, st_ctrl_chk->diag_round, elapsed_ctrl, -1);
         pthread_mutex_unlock(&s_pulse_mutex);
@@ -6460,7 +6493,7 @@ static void *pulse_ctrl_worker_thread(void *arg) {
 
     for (int sec = 1; sec <= 60; sec++) {
         usleep(1000 * 1000);
-        if (g_locked) was_locked = 1;
+        if (jp_locked_now()) was_locked = 1;
         if (g_got_sigterm || g_pulse_stop_requested) break;
 
         struct proc_bsdinfo bi;
@@ -6515,7 +6548,7 @@ static void *pulse_ctrl_worker_thread(void *arg) {
     if (carg_bg_lag_max >= 0) snprintf(s_bg_lag_max, sizeof(s_bg_lag_max), "%ld", (long)carg_bg_lag_max);
     else snprintf(s_bg_lag_max, sizeof(s_bg_lag_max), "NA");
 
-    if (g_locked) was_locked = 1;
+    if (jp_locked_now()) was_locked = 1;
 
     JPLOG(JP_INFO, "PULSE_SKIP_CTRL app=%s pid=%d fp0=%llu fp15=%s fp30=%s fp60=%s cpu_ms=%s bg_lag=%s bg_lag_max=%s locked=%d",
           bid, (int)pid, (unsigned long long)fp0, s_fp15, s_fp30, s_fp60, s_ctrl_cpu_ms,
@@ -6531,8 +6564,8 @@ static void *pulse_ctrl_worker_thread(void *arg) {
 
 ctrl_done:
     /* H1: 同 pulse worker——先清逻辑态，最后 running=0(release) */
-    atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_pulse_current_pid, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_release);
+    atomic_store_explicit(&g_pulse_current_pid, 0, memory_order_release);
     g_pulse_current_bid[0] = '\0';
     atomic_store_explicit(&g_pulse_thread_running, 0, memory_order_release);
     return NULL;
@@ -6874,7 +6907,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
                 qe->enqueued_mono = now_mono;
                 qe->bg_lag = st->bg_lag;
                 qe->bg_lag_max = st->bg_lag_max;   /* v0.8.6 B0 */
-                qe->locked = g_locked;
+                qe->locked = jp_locked_now();
             } else {
                 /* DIAG2: 已在队列或队列满；只加日志，入队行为不变 */
                 diag_skip_note(rule->bid, st->diag_bg_seq, DSK_QUEUE_FULL,
@@ -6939,8 +6972,8 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
         }
         pthread_mutex_unlock(&s_pulse_mutex);
 
-        atomic_store_explicit(&g_pulse_in_progress, 1, memory_order_relaxed);
-        atomic_store_explicit(&g_pulse_current_pid, target.pid, memory_order_relaxed);
+        atomic_store_explicit(&g_pulse_current_pid, target.pid, memory_order_release);
+        atomic_store_explicit(&g_pulse_in_progress, 1, memory_order_release);
         rst_str_copy(g_pulse_current_bid, sizeof(g_pulse_current_bid), target.bid);
 
         /* H1: 先置 running(release) 再 create，作为新 worker 状态的权威置位 */
@@ -6948,10 +6981,10 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
         if (pthread_create(&g_pulse_thread, NULL, pulse_worker_thread, thread_arg) == 0) {
             g_pulse_thread_has_handle = 1;
         } else {
-            atomic_store_explicit(&g_pulse_thread_running, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_pulse_thread_running, 0, memory_order_release);
             free(thread_arg);
-            atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_relaxed);
-            atomic_store_explicit(&g_pulse_current_pid, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_release);
+            atomic_store_explicit(&g_pulse_current_pid, 0, memory_order_release);
             g_pulse_current_bid[0] = '\0';
             pthread_mutex_lock(&s_pulse_mutex);
             pulse_app_state_t *st_rb = pulse_get_app_state(target.bid, today_str);
@@ -6988,10 +7021,10 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             carg->pid = best_ctrl_pid;
             carg->bg_lag = best_ctrl_lag;
             carg->bg_lag_max = best_ctrl_lag_max;   /* v0.8.6 B0 */
-            carg->locked = g_locked;
+            carg->locked = jp_locked_now();
 
-            atomic_store_explicit(&g_pulse_in_progress, 1, memory_order_relaxed);
-            atomic_store_explicit(&g_pulse_current_pid, best_ctrl_pid, memory_order_relaxed);
+            atomic_store_explicit(&g_pulse_current_pid, best_ctrl_pid, memory_order_release);
+            atomic_store_explicit(&g_pulse_in_progress, 1, memory_order_release);
             rst_str_copy(g_pulse_current_bid, sizeof(g_pulse_current_bid), best_ctrl_bid);
 
             /* H1: 先置 running(release) 再 create，作为新 worker 状态的权威置位 */
@@ -7005,10 +7038,10 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
                 }
                 pthread_mutex_unlock(&s_pulse_mutex);
             } else {
-                atomic_store_explicit(&g_pulse_thread_running, 0, memory_order_relaxed);
+                atomic_store_explicit(&g_pulse_thread_running, 0, memory_order_release);
                 free(carg);
-                atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_relaxed);
-                atomic_store_explicit(&g_pulse_current_pid, 0, memory_order_relaxed);
+                atomic_store_explicit(&g_pulse_in_progress, 0, memory_order_release);
+                atomic_store_explicit(&g_pulse_current_pid, 0, memory_order_release);
                 g_pulse_current_bid[0] = '\0';
             }
         }
@@ -7901,18 +7934,21 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
             continue;
         }
 
+        int32_t sys_band = jp_natural_band(main_pid, main_cur);
+        int is_fg_screen = jp_is_fg_or_sys_elevated(main_cur, sys_band);
+
         if (main_pid != r_state->tracked_pid) {
             r_state->tracked_pid = main_pid;
-            r_state->in_bg = (main_cur < BAND_PROTECT_DEFAULT) ? 1 : 0;
-            r_state->bg_start_mono = (main_cur < BAND_PROTECT_DEFAULT) ? now_mono : 0;
+            r_state->in_bg = (!is_fg_screen) ? 1 : 0;
+            r_state->bg_start_mono = (!is_fg_screen) ? now_mono : 0;
             r_state->sample_count = 0;
         }
 
         int bg_sec_elapsed = 0;
         const char *skip_reason = NULL;
 
-        /* 判定 1: 后台计时 (任何一轮档位 >= BAND_PROTECT_DEFAULT，后台计时清零；连续低于该档满 bg 秒) */
-        if (main_cur >= BAND_PROTECT_DEFAULT) {
+        /* 判定 1: 后台计时 (真正前台 >=100 或自然档位 >= BAND_PROTECT_DEFAULT 时清零；己方 90..95 保护档不误判前台) */
+        if (is_fg_screen) {
             r_state->in_bg = 0;
             r_state->bg_start_mono = 0;
             r_state->sample_count = 0;
@@ -7928,13 +7964,13 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
             }
         }
 
-        /* 判定 2: 系统自然档位（<= BAND_BACKGROUND 或 BAND_FREEZER 挂起冷冻态允许杀） */
-        int32_t sys_band = jp_natural_band(main_pid, main_cur);
-
+        /* 判定 2: 系统自然档位（<= BAND_BACKGROUND 或 BAND_FREEZER 挂起冷冻态允许杀；
+         * 原始档位 90..95 与 FOREGROUND_SUPPORT 重叠时额外要求实时已挂起且无活跃断言） */
         if (!skip_reason &&
-            !jp_kill_allowed_with_state(sys_band, main_state, main_state_known,
-                                        rule->bid, main_pid) &&
-            !(rule->allow_assert && sys_band >= BAND_IDLE && sys_band < BAND_PROTECT_DEFAULT)) {
+            ((!jp_kill_allowed_with_state(sys_band, main_state, main_state_known,
+                                          rule->bid, main_pid) &&
+              !(rule->allow_assert && sys_band >= BAND_IDLE && sys_band < BAND_PROTECT_DEFAULT)) ||
+             !jp_high_protect_kill_safe(main_cur, main_state, main_state_known))) {
             skip_reason = "band";
             r_state->sample_count = 0;
         }
@@ -8010,16 +8046,17 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
         int32_t rechk_band = -1;
         uint32_t rechk_state = 0;
         if (jp_read_current_entry(main_pid, &rechk_band, &rechk_state) == 0) {
-            if (rechk_band >= BAND_PROTECT_DEFAULT) {
+            int32_t rechk_nat = jp_natural_band(main_pid, rechk_band);
+            if (jp_is_fg_or_sys_elevated(rechk_band, rechk_nat)) {
                 r_state->in_bg = 0;
                 r_state->bg_start_mono = 0;
                 r_state->sample_count = 0;
                 restart_log_skip(rule, r_state, "fg", rechk_band, now_mono);
                 continue;
             }
-            int32_t rechk_nat = jp_natural_band(main_pid, rechk_band);
-            if (!jp_kill_allowed_with_state(rechk_nat, rechk_state, 1, rule->bid, main_pid) &&
-                !(rule->allow_assert && rechk_nat >= BAND_IDLE && rechk_nat < BAND_PROTECT_DEFAULT)) {
+            if ((!jp_kill_allowed_with_state(rechk_nat, rechk_state, 1, rule->bid, main_pid) &&
+                 !(rule->allow_assert && rechk_nat >= BAND_IDLE && rechk_nat < BAND_PROTECT_DEFAULT)) ||
+                !jp_high_protect_kill_safe(rechk_band, rechk_state, 1)) {
                 r_state->sample_count = 0;
                 restart_log_skip(rule, r_state, "band", rechk_nat, now_mono);
                 continue;
@@ -8577,12 +8614,16 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
             continue;
         }
 
+        /* 仅对己方改过档位的 pid 查询自然档，避免为未保护 bgkill 规则增加额外 syscall */
+        int32_t main_nat = applied_find(main_pid) ? jp_natural_band(main_pid, main_cur) : main_cur;
+        int is_fg_screen = jp_is_fg_or_sys_elevated(main_cur, main_nat);
+
         /* pid 变了：清零，按新进程重新建账 */
         if (main_pid != st->tracked_pid) {
             st->tracked_pid = main_pid;
             st->ever_fg = jp_is_foreground(main_cur) ? 1 : 0;
             st->prewarm_logged = 0;
-            if (main_cur < BAND_PROTECT_DEFAULT) {
+            if (!is_fg_screen) {
                 st->in_bg = 1;
                 st->bg_start_mono = now_mono;
                 st->bg_rounds = 1;
@@ -8605,8 +8646,8 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
                 st->prewarm_hold = 0;
                 st->prewarm_logged = 0;
             }
-            /* 档位 >= BAND_PROTECT_DEFAULT 清零; 低于该档进入记 bg_start_mono, 之后每轮 bg_rounds++ */
-            if (main_cur >= BAND_PROTECT_DEFAULT) {
+            /* 真正前台 >=100 或自然档位 >= BAND_PROTECT_DEFAULT 清零；己方 90..95 保护档不误判前台 */
+            if (is_fg_screen) {
                 st->in_bg = 0;
                 st->bg_start_mono = 0;
                 st->bg_rounds = 0;
@@ -8634,8 +8675,8 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
             }
         }
 
-        /* 如果在前台快筛区，不触发也不打日志（真门槛在条件 6 的 jp_kill_allowed_with_state） */
-        if (main_cur >= BAND_PROTECT_DEFAULT || !st->in_bg) {
+        /* 如果在前台或系统抬升区，不触发也不打日志（真门槛在条件 7 的 jp_kill_allowed_with_state） */
+        if (is_fg_screen || !st->in_bg) {
             continue;
         }
 
@@ -8676,9 +8717,16 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         int32_t cur_band = -1;
         uint32_t cur_state = 0;
         int cur_state_known = 0;
-        if (bgkill_read_current_entry(main_pid, &cur_band, &cur_state, &cur_state_known) != 0 ||
-            cur_band >= BAND_PROTECT_DEFAULT) {
-            if (cur_band >= 0 && jp_is_foreground(cur_band)) {
+        if (bgkill_read_current_entry(main_pid, &cur_band, &cur_state, &cur_state_known) != 0) {
+            st->in_bg = 0;
+            st->bg_start_mono = 0;
+            st->bg_rounds = 0;
+            bgkill_log_skip(rule, st, "recheck", now_mono, -1, -1);
+            continue;
+        }
+        int32_t rechk_nat = jp_natural_band(main_pid, cur_band);
+        if (jp_is_fg_or_sys_elevated(cur_band, rechk_nat)) {
+            if (jp_is_foreground(cur_band)) {
                 st->ever_fg = 1;
                 st->prewarm_hold = 0;
                 st->prewarm_logged = 0;
@@ -8690,15 +8738,16 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
             continue;
         }
 
-        /* 触发条件 7 (T3-IMP 3.2 + v0.8.6): 系统自然档位安全门槛，与 restart 共用回退链。
+        /* 触发条件 7 (T3-IMP 3.2 + v0.8.6 + v0.9.3): 系统自然档位安全门槛，与 restart 共用回退链。
          * <= BAND_BACKGROUND(30) 或经实时 state 确认为 XNU 冷冻室闲置冻结态 (BAND_FREEZER=75,
-         * Suspended|Frozen 且无 Assertion/Active) 放行；真正后台活跃播放/通话/任务仍拦截。
+         * Suspended|Frozen 且无 Assertion/Active) 放行；原始档位 90..95 额外要求实时已挂起且无活跃断言。
          * bandgate=0 时整段短路，行为回到 v0.8.1（无需重编包）。 */
         int32_t sys_band = cur_band;
         if (g_bgkill_bandgate) {
-            sys_band = jp_natural_band(main_pid, cur_band);
+            sys_band = rechk_nat;
             if (!jp_kill_allowed_with_state(sys_band, cur_state, cur_state_known,
-                                            rule->bid, main_pid)) {
+                                            rule->bid, main_pid) ||
+                !jp_high_protect_kill_safe(cur_band, cur_state, cur_state_known)) {
                 st->in_bg = 0;
                 st->bg_start_mono = 0;
                 st->bg_rounds = 0;
@@ -9626,13 +9675,13 @@ int main(int argc, char *argv[]) {
     restart_state_load();  /* 启动时载入重启计数状态 (v0.7.7 C2) */
     pulse_startup_recovery();  /* 启动时脉冲状态恢复 (v0.7.8 C2-5) */
     JPLOG(JP_INFO, "%-6s v%s commit=%s pid=%d old_records=%d locked=%d appmon=%d",
-           "START", JP_VERSION, JP_COMMIT, (int)getpid(), g_nold_targets, g_locked, g_appmon_active);
+           "START", JP_VERSION, JP_COMMIT, (int)getpid(), g_nold_targets, jp_locked_now(), g_appmon_active);
     mempressure_init();  /* 前台 App 内存压力触发初始化 (v0.7.0) */
     {
         time_t init_t = time(NULL);
         struct tm init_tm;
         localtime_r(&init_t, &init_tm);
-        self_init(g_locked, mono_now(), init_tm.tm_hour);
+        self_init(jp_locked_now(), mono_now(), init_tm.tm_hour);
     }
 
     /* E4: 启动探测定向查询命令，决定快轮初始模式（三级兜底见 fast_scan_probe） */
@@ -10113,7 +10162,7 @@ int main(int argc, char *argv[]) {
         }
 
         /* v0.8.6 A3 + v0.8.7 + v0.9.1 F3: 锁屏逐级退避 10/10/60/120/180s（< TTL），并由门控优先 */
-        if (g_locked) {
+        if (jp_locked_now()) {
             if (jp_locked_backoff_should_reset(slow_actions > 0 || fast_round_actions > 0,
                                                appmon_events > 0 || prev_appmon_woke,
                                                lock_changed_prev, config_changed,
@@ -10123,7 +10172,7 @@ int main(int argc, char *argv[]) {
         } else {
             g_locked_passes = 0;
         }
-        int base_secs = g_locked ? jp_locked_backoff_secs(g_locked_passes) : g_interval;
+        int base_secs = jp_locked_now() ? jp_locked_backoff_secs(g_locked_passes) : g_interval;
         int wait_reason = JP_WAIT_REASON_NORMAL;
         int wait_ms = pulse_next_wait_ms(mono_now(), base_secs, &pulse_gate_active, &wait_reason);
 
@@ -10133,7 +10182,7 @@ int main(int argc, char *argv[]) {
         int appmon_woke = 0;
         int lock_woke = 0;
         wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke);
-        self_lock_sync(g_locked, mono_now());
+        self_lock_sync(jp_locked_now(), mono_now());
         have_pending_wake = 1;
         prev_lock_woke = lock_woke;
         prev_appmon_woke = appmon_woke;
