@@ -46,10 +46,12 @@ static unsigned long g_reassert_count = 0;
 
 #define BAND_IDLE            0
 #define BAND_BACKGROUND      30  /* 自然后台上界 / kill 允许上界 */
+#define BAND_FREEZER         75  /* XNU JETSAM_PRIORITY_FREEZER（冷冻室） */
 #define BAND_PROTECT_DEFAULT 90  /* 保护规则默认目标 (= BAND_FOREGROUND - 10) */
 #define BAND_MAX_PROTECT     95  /* 保护封顶，永不触及前台档与系统抬升档 */
 #define BAND_FOREGROUND      100 /* 前台：保护环绝不触碰 */
 #define BAND_SYSTEM_ELEVATED 120 /* 系统抬升档（原字面量 120） */
+#define JP_MEMSTAT_FROZEN    0x002U /* kMemorystatusFrozen */
 
 _Static_assert(BAND_MAX_PROTECT < BAND_FOREGROUND &&
                BAND_PROTECT_DEFAULT == BAND_FOREGROUND - 10,
@@ -73,7 +75,7 @@ typedef struct memorystatus_priority_properties {
 
 static int mock_cmd3_mode;            /* 0=查表 1=EINVAL 2=ESRCH 3=模拟旧cmd3空返回0且不写缓冲区 */
 static pid_t mock_cmd3_fail_pid;      /* 非 0：该 pid 的单 pid 查询返回 EINVAL（部分进度测试） */
-static pid_t mock_prio_pid[16]; static int32_t mock_prio_val[16]; static int mock_nprio;
+static pid_t mock_prio_pid[16]; static int32_t mock_prio_val[16]; static uint32_t mock_prio_state[16]; static int mock_nprio;
 static int mock_probe_rc;             /* 启动探测返回值：0 ok / -1 fail */
 
 int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t size) {
@@ -104,6 +106,7 @@ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *bu
                 memset(pe, 0, sizeof(*pe));
                 pe->pid = pid;
                 pe->priority = mock_prio_val[i];
+                pe->state = mock_prio_state[i];
                 return (int)sizeof(*pe);
             }
         }
@@ -190,7 +193,7 @@ static int jp_snapshot_fresh(time_t seen_mono, time_t now_mono) {
 /* 定向现读当前有效档位（XNU memorystatus_cmd_get_priority_list 单 pid 分支，O(1)）；
  * 严格校验返回字节数 == sizeof(entry) 且 entry.pid == pid，杜绝未写入缓冲区假阳性；
  * 失败返回 -1 并保留内核原始 errno（进程退出为 ESRCH，协议不符置 EPROTO）。 */
-static int jp_read_current_band(pid_t pid, int32_t *band_out) {
+static int jp_read_current_entry(pid_t pid, int32_t *band_out, uint32_t *state_out) {
     if (pid <= 0 || !band_out) {
         errno = EINVAL;
         return -1;
@@ -205,7 +208,16 @@ static int jp_read_current_band(pid_t pid, int32_t *band_out) {
         return -1;
     }
     *band_out = entry.priority;
+    if (state_out) *state_out = entry.state;
     return 0;
+}
+
+static int jp_read_current_band(pid_t pid, int32_t *band_out) {
+    return jp_read_current_entry(pid, band_out, NULL);
+}
+
+static inline int jp_is_frozen_band(int32_t band, uint32_t state) {
+    return (band == BAND_FREEZER) && ((state & JP_MEMSTAT_FROZEN) != 0);
 }
 
 static int jp_is_foreground(int32_t band) {
@@ -389,9 +401,13 @@ static void applied_fill_identity(applied_t *a, const char *path, const char *fr
     a->frag[sizeof(a->frag) - 1] = '\0';
 }
 
-static int fast_reassert_one(applied_t *a, int32_t cur) {
+static int fast_reassert_one(applied_t *a, int32_t cur, uint32_t state) {
     if (jp_is_foreground(cur)) {
         if (cur != a->band) applied_note_sys_band(a, cur);
+        return 0;
+    }
+    if (a->kind != 0 && jp_is_frozen_band(cur, state)) {
+        applied_observe_band(a, cur);
         return 0;
     }
     int do_reassert = (a->kind == 0) ? (cur < a->target) : (cur > a->target);
@@ -415,7 +431,8 @@ static int fast_round_pid1(void) {
     for (int i = 0; i < g_napplied; i++) {
         applied_t *a = &g_applied[i];
         int32_t cur = -1;
-        if (jp_read_current_band(a->pid, &cur) != 0) {
+        uint32_t state = 0;
+        if (jp_read_current_entry(a->pid, &cur, &state) != 0) {
             if (errno == ESRCH) continue;
             for (int k = 0; k < g_napplied; k++) g_applied[k].seen = 0;
             JPLOG(JP_WARN, "%-6s pid1_fail pid=%d errno=%d -> fast=list-scan fallback",
@@ -428,7 +445,7 @@ static int fast_round_pid1(void) {
             applied_observe_band(a, cur);
             continue;
         }
-        actions += fast_reassert_one(a, cur);
+        actions += fast_reassert_one(a, cur, state);
     }
     applied_prune();
     return actions;
@@ -446,8 +463,9 @@ static int fast_round_listscan(void) {
     for (int i = 0; i < g_napplied; i++) {
         applied_t *a = &g_applied[i];
         int32_t cur = -1;
+        uint32_t state = 0;
         for (int j = 0; j < count; j++) {
-            if (list[j].pid == a->pid) { cur = list[j].priority; break; }
+            if (list[j].pid == a->pid) { cur = list[j].priority; state = list[j].state; break; }
         }
         if (cur < 0) continue;
         a->seen = 1;
@@ -455,7 +473,7 @@ static int fast_round_listscan(void) {
             applied_observe_band(a, cur);
             continue;
         }
-        actions += fast_reassert_one(a, cur);
+        actions += fast_reassert_one(a, cur, state);
     }
     free(list);
     applied_prune();
@@ -487,6 +505,7 @@ static void reset_all(void) {
     g_fast_mode = FAST_MODE_PID1; g_fast_mode_env_forced = 0; g_reassert_count = 0;
     g_dedup_clears[0] = 0; g_ndedup_clears = 0;
     memset(mock_list, 0, sizeof(mock_list));
+    memset(mock_prio_state, 0, sizeof(mock_prio_state));
 }
 
 int main(void) {
@@ -701,6 +720,30 @@ int main(void) {
     assert(jp_natural_band(10003, 75) == 75);
     assert(!jp_kill_allowed(jp_natural_band(10003, 75)));
     printf("[I] XNU single-pid byte-count/pid guard & 75-band bandgate regression OK\n");
+
+    /* ===== J. v0.9.4 B2：demote 快轮（pid1 / listscan）跳过 75 档已冻结进程并刷新 sys_band ===== */
+    reset_all();
+    applied_set_ex(601, 30, 40); applied_fill_identity(applied_find(601), "/x/Amap.app/Amap", "com.amap", 30, 1, "b_amap");
+    applied_prune();
+    mock_nprio = 1;
+    mock_prio_pid[0] = 601; mock_prio_val[0] = BAND_FREEZER; mock_prio_state[0] = JP_MEMSTAT_FROZEN;
+    assert(fast_round() == 0 && mock_nset == 0);
+    assert(g_applied[0].sys_band == BAND_FREEZER && g_applied[0].sys_band_known == 1);
+
+    mock_prio_state[0] = 0; /* 未冻结的 75 档 demote 照常压回 */
+    assert(fast_round() == 1 && mock_nset == 1 && mock_set_pid[0] == 601 && mock_set_band[0] == 30);
+
+    reset_all();
+    g_fast_mode = FAST_MODE_LISTSCAN;
+    applied_set_ex(602, 30, 40); applied_fill_identity(applied_find(602), "/x/Amap.app/Amap", "com.amap", 30, 1, "b_amap");
+    applied_set_ex(603, 90, 40); applied_fill_identity(applied_find(603), "/x/Keep.app/Keep", "com.keep", 90, 0, "b_keep");
+    applied_prune();
+    mock_nlist = 2;
+    mock_list[0].pid = 602; mock_list[0].priority = BAND_FREEZER; mock_list[0].state = JP_MEMSTAT_FROZEN;
+    mock_list[1].pid = 603; mock_list[1].priority = BAND_FREEZER; mock_list[1].state = JP_MEMSTAT_FROZEN;
+    assert(fast_round() == 1 && mock_nset == 1 && mock_set_pid[0] == 603 && mock_set_band[0] == 90);
+    assert(applied_find(602)->sys_band == BAND_FREEZER && applied_find(602)->sys_band_known == 1);
+    printf("[J] v0.9.4 demote fast-round skips frozen band 75 OK\n");
 
     printf("ALL E1/E4 HARNESS TESTS OK\n");
     return 0;

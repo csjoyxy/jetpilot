@@ -595,7 +595,9 @@
     self.pathLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     self.pathLabel.textColor = UIColor.secondaryLabelColor;
     self.pathLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    self.pathLabel.text = self.rule.pathFragment;
+    self.pathLabel.text = (self.rule.type == JPRuleTypeProtect && self.rule.mainOnly)
+        ? [NSString stringWithFormat:@"%@ · 仅主进程", self.rule.pathFragment]
+        : self.rule.pathFragment;
     [self addSubview:self.pathLabel];
 
     self.statusLabel = [UILabel new];
@@ -677,7 +679,9 @@
     if (self.rule.type == JPRuleTypeProtect) {
         self.bandLabel.text = [NSString stringWithFormat:@"%ld", (long)self.rule.targetBand];
         self.bandLabel.textColor = UIColor.systemBlueColor;
-        self.pathLabel.text = self.rule.pathFragment;
+        self.pathLabel.text = self.rule.mainOnly
+            ? [NSString stringWithFormat:@"%@ · 仅主进程", self.rule.pathFragment]
+            : self.rule.pathFragment;
     } else {
         NSInteger band = self.rule.targetBand;
         if (band < 0) band = 0;

@@ -2,6 +2,7 @@
 #import "JPDaemonManager.h"
 #import "JPSLCManager.h"
 #include <signal.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <errno.h>
@@ -41,6 +42,7 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
     }
     self.currentFrag = self.rule.pathFragment ?: @"";
     self.currentDisplayName = self.rule.displayName ?: @"";
+    self.currentMainOnly = (self.rule.type == JPRuleTypeProtect) ? self.rule.mainOnly : NO;
 
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"取消"
                                                                              style:UIBarButtonItemStylePlain
@@ -81,6 +83,7 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
     self.rule.pathFragment = self.currentFrag;
     self.rule.displayName = self.currentDisplayName;
     self.rule.targetBand = self.currentBand;
+    self.rule.mainOnly = (self.rule.type == JPRuleTypeProtect) ? self.currentMainOnly : NO;
     self.rule.isConflict = NO;
     self.rule.conflictAppNames = nil;
     if ([self.delegate respondsToSelector:@selector(ruleEditViewControllerDidSave:)]) {
@@ -136,7 +139,7 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 4;
-    if (section == 1) return 1;
+    if (section == 1) return (self.rule.type == JPRuleTypeProtect) ? 2 : 1;
     return 1;
 }
 
@@ -151,6 +154,9 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         return @"档位会随状态变化（挂起 0、刚切后台 30–40、收推送时会被拉高），这里只是此刻的值。原档位未知 = 守护进程重启前就接管了。";
+    }
+    if (section == 1 && self.rule.type == JPRuleTypeProtect) {
+        return @"开启「仅保护主进程」后不抬升推送通知、小组件等扩展进程（PlugIns）。多进程浏览器慎开。";
     }
     return nil;
 }
@@ -242,6 +248,16 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
             return cell;
         }
     } else if (indexPath.section == 1) {
+        if (indexPath.row == 1) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"仅保护主进程";
+            UISwitch *sw = [UISwitch new];
+            sw.on = self.currentMainOnly;
+            [sw addTarget:self action:@selector(mainOnlySwitchToggled:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+            return cell;
+        }
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
 
@@ -326,6 +342,10 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
     if (stepped > maxBand) stepped = maxBand;
     self.currentBand = stepped;
     [self updateBandDisplay];
+}
+
+- (void)mainOnlySwitchToggled:(UISwitch *)sender {
+    self.currentMainOnly = sender.isOn;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -953,6 +973,23 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     }
 }
 
+/* 与 src/jetpilotd.c load_config() 对齐：纯十进制全匹配且拒绝 strtol ERANGE 溢出 */
+static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
+    if (tok.length == 0) return NO;
+    NSScanner *sc = [NSScanner scannerWithString:tok];
+    sc.charactersToBeSkipped = nil;
+    NSInteger v = 0;
+    if (![sc scanInteger:&v] || ![sc isAtEnd]) return NO;
+    const char *s = tok.UTF8String;
+    if (!s || s[0] == '\0') return NO;
+    errno = 0;
+    char *end = NULL;
+    long lv = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return NO;
+    if (outVal) *outVal = (NSInteger)lv;
+    return YES;
+}
+
 - (void)loadConfig {
     [self.rules removeAllObjects];
     self.configExtraLines = [NSMutableArray array];
@@ -993,11 +1030,28 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
         if ([verb isEqualToString:@"protect"]) {
             if (cleanTokens.count < 2) continue;
             NSString *frag = cleanTokens[1];
+            if ([frag hasPrefix:@"#"]) continue;
             NSInteger band = 90;
-            if (cleanTokens.count >= 3) {
-                band = [cleanTokens[2] integerValue];
+            BOOL hasBand = NO;
+            BOOL mainOnly = NO;
+            for (NSUInteger ti = 2; ti < cleanTokens.count; ti++) {
+                NSString *tok = cleanTokens[ti];
+                if ([tok hasPrefix:@"#"]) break;
+                if (!hasBand) {
+                    NSInteger v = 0;
+                    if (JPParseStrictDecimalBand(tok, &v)) {
+                        band = v;
+                        hasBand = YES;
+                        continue;
+                    }
+                }
+                if ([tok isEqualToString:@"mainonly=1"]) {
+                    mainOnly = YES;
+                } else if ([tok isEqualToString:@"mainonly=0"]) {
+                    mainOnly = NO;
+                }
             }
-            if (band <= 0) band = 90;
+            if (!hasBand || band <= 0) band = 90;
             if (band < 30) band = 30;
             if (band > 95) band = 95;
 
@@ -1005,15 +1059,20 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
             r.type = JPRuleTypeProtect;
             r.pathFragment = frag;
             r.targetBand = band;
+            r.mainOnly = mainOnly;
             r.displayName = [self resolveDisplayNameForFragment:frag];
             [self evaluateRuleConflict:r];
             [self.rules addObject:r];
         } else if ([verb isEqualToString:@"demote"]) {
             if (cleanTokens.count < 2) continue;
             NSString *frag = cleanTokens[1];
+            if ([frag hasPrefix:@"#"]) continue;
             NSInteger band = 30;
-            if (cleanTokens.count >= 3) {
-                band = [cleanTokens[2] integerValue];
+            if (cleanTokens.count >= 3 && ![cleanTokens[2] hasPrefix:@"#"]) {
+                NSInteger v = 30;
+                if (JPParseStrictDecimalBand(cleanTokens[2], &v)) {
+                    band = v;
+                }
             }
             if (band < 0) band = 0;
             if (band > 30) band = 30;
@@ -1072,7 +1131,11 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
             NSInteger band = r.targetBand;
             if (band < 30) band = 30;
             if (band > 95) band = 95;
-            [outStr appendFormat:@"protect %@ %ld\n", r.pathFragment, (long)band];
+            if (r.mainOnly) {
+                [outStr appendFormat:@"protect %@ %ld mainonly=1\n", r.pathFragment, (long)band];
+            } else {
+                [outStr appendFormat:@"protect %@ %ld\n", r.pathFragment, (long)band];
+            }
         } else if (r.type == JPRuleTypeDemote) {
             NSInteger band = r.targetBand;
             if (band < 0) band = 0;

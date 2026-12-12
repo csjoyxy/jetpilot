@@ -1017,13 +1017,20 @@ const NSInteger kBgKillMaxRules = 32;
 
 @implementation JPBgKillLine
 - (BOOL)isCommentOrEmpty {
-    if (self.isGlobalLine || self.isBandGateLine) return NO;
+    if (self.isGlobalLine || self.isBandGateLine || self.isKillFrozenLine) return NO;
     if (!self.isUnknownOrComment) return NO;
     NSString *trimmed = [self.rawText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
     return (trimmed.length == 0 || [trimmed hasPrefix:@"#"]);
 }
 @end
 
+static BOOL JPIsKillFrozenRawLine(NSString *rawText) {
+    if (!rawText) return NO;
+    NSString *trimmed = [rawText stringByTrimmingCharactersInSet:
+                         [NSCharacterSet characterSetWithCharactersInString:@" \t\r\n"]];
+    if (trimmed.length == 0 || [trimmed hasPrefix:@"#"]) return NO;
+    return [trimmed hasPrefix:@"kill_frozen="];
+}
 
 @implementation JPBgKillConfig
 
@@ -1033,6 +1040,7 @@ const NSInteger kBgKillMaxRules = 32;
         _lines = [NSMutableArray array];
         _rules = [NSMutableArray array];
         _isGlobalEnabled = YES;
+        _killFrozen = NO;
         _hasTrailingNewline = YES;
     }
     return self;
@@ -1045,6 +1053,7 @@ const NSInteger kBgKillMaxRules = 32;
     if (![fm fileExistsAtPath:path]) {
         JPBgKillConfig *cfg = [JPBgKillConfig new];
         cfg.isGlobalEnabled = YES;
+        cfg.killFrozen = NO;
         cfg.hasTrailingNewline = YES;
         return cfg;
     }
@@ -1054,6 +1063,7 @@ const NSInteger kBgKillMaxRules = 32;
 
     JPBgKillConfig *cfg = [JPBgKillConfig new];
     cfg.isGlobalEnabled = YES;
+    cfg.killFrozen = NO;
     cfg.hasTrailingNewline = YES;
     if (raw.length == 0) return cfg;
 
@@ -1067,6 +1077,7 @@ const NSInteger kBgKillMaxRules = 32;
 
     BOOL seenGlobal = NO;
     BOOL seenBandGate = NO;
+    BOOL seenKillFrozen = NO;
 
     for (NSString *rawLine in rawLines) {
         NSString *trimmed = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -1121,6 +1132,29 @@ const NSInteger kBgKillMaxRules = 32;
                 [cfg.lines addObject:l];
                 continue;
             } else {
+                JPBgKillLine *l = [JPBgKillLine new];
+                l.isUnknownOrComment = YES;
+                l.rawText = rawLine;
+                [cfg.lines addObject:l];
+                continue;
+            }
+        }
+
+        /* v0.9.4: 守护进程支持单行控制字 kill_frozen=0|1（默认 0 跳过 75 档闲置冻结态）；
+         * 与守护进程 kill_frozen_count++ 对齐：一旦出现过 kill_frozen= 行即占位，重复或非法值按坏行处理并回落 NO */
+        if (tokens.count > 0 && [tokens[0] hasPrefix:@"kill_frozen="]) {
+            BOOL firstKillFrozen = !seenKillFrozen;
+            seenKillFrozen = YES;
+            if (firstKillFrozen && tokens.count == 1 &&
+                ([tokens[0] isEqualToString:@"kill_frozen=0"] || [tokens[0] isEqualToString:@"kill_frozen=1"])) {
+                cfg.killFrozen = [tokens[0] isEqualToString:@"kill_frozen=1"];
+                JPBgKillLine *l = [JPBgKillLine new];
+                l.isKillFrozenLine = YES;
+                l.rawText = rawLine;
+                [cfg.lines addObject:l];
+                continue;
+            } else {
+                cfg.killFrozen = NO;
                 JPBgKillLine *l = [JPBgKillLine new];
                 l.isUnknownOrComment = YES;
                 l.rawText = rawLine;
@@ -1222,41 +1256,55 @@ const NSInteger kBgKillMaxRules = 32;
 - (BOOL)saveToPath:(NSString *)path error:(NSError **)error {
     if (!path || path.length == 0) return NO;
 
-    BOOL hasGlobalLine = NO;
-    for (JPBgKillLine *l in self.lines) {
-        if (l.isGlobalLine) {
-            hasGlobalLine = YES;
-            break;
-        }
-    }
-    if (!hasGlobalLine) {
-        JPBgKillLine *gl = [JPBgKillLine new];
-        gl.isGlobalLine = YES;
-        [self.lines insertObject:gl atIndex:0];
-        for (NSUInteger i = 0; i < self.lines.count; i++) {
-            JPBgKillLine *l = self.lines[i];
-            if (!l.isUnknownOrComment && l.rule) {
-                l.rule.lineIndex = (NSInteger)i;
-            }
-        }
-    }
-
+    NSMutableArray<JPBgKillLine *> *newLines = [NSMutableArray array];
     NSMutableArray<NSString *> *outputLines = [NSMutableArray array];
+    NSUInteger globalOutputIdx = NSNotFound;
+    BOOL wroteKillFrozen = NO;
+
     for (JPBgKillLine *l in self.lines) {
         if (l.isGlobalLine) {
             NSString *gLine = [NSString stringWithFormat:@"global %@", self.isGlobalEnabled ? @"on" : @"off"];
+            if (globalOutputIdx == NSNotFound) {
+                globalOutputIdx = newLines.count;
+            }
+            [newLines addObject:l];
             [outputLines addObject:gLine];
-            l.rawText = gLine;
+        } else if (l.isKillFrozenLine) {
+            if (self.killFrozen && !wroteKillFrozen) {
+                wroteKillFrozen = YES;
+                [newLines addObject:l];
+                [outputLines addObject:@"kill_frozen=1"];
+            }
+        } else if ((l.isUnknownOrComment || !l.rule) && !l.isBandGateLine && JPIsKillFrozenRawLine(l.rawText)) {
+            /* v0.9.4 P1-2: 保存时接管删除所有重复/非法 kill_frozen= 原始行，防次行晋升或双行并存 */
+            continue;
         } else if (l.isBandGateLine || l.isUnknownOrComment || !l.rule) {
+            [newLines addObject:l];
             [outputLines addObject:l.rawText ?: @""];
         } else {
             JPBgKillRule *r = l.rule;
             NSString *rLine = [NSString stringWithFormat:@"bid:%@ %@ min=%ld max=%ld",
                                r.bid, r.enabled ? @"on" : @"off",
                                (long)r.min, (long)r.max];
+            [newLines addObject:l];
             [outputLines addObject:rLine];
-            l.rawText = rLine;
         }
+    }
+
+    if (globalOutputIdx == NSNotFound) {
+        JPBgKillLine *gl = [JPBgKillLine new];
+        gl.isGlobalLine = YES;
+        NSString *gLine = [NSString stringWithFormat:@"global %@", self.isGlobalEnabled ? @"on" : @"off"];
+        [newLines insertObject:gl atIndex:0];
+        [outputLines insertObject:gLine atIndex:0];
+        globalOutputIdx = 0;
+    }
+
+    if (self.killFrozen && !wroteKillFrozen) {
+        JPBgKillLine *kfl = [JPBgKillLine new];
+        kfl.isKillFrozenLine = YES;
+        [newLines insertObject:kfl atIndex:globalOutputIdx + 1];
+        [outputLines insertObject:@"kill_frozen=1" atIndex:globalOutputIdx + 1];
     }
 
     NSMutableString *outStr = [NSMutableString string];
@@ -1278,6 +1326,15 @@ const NSInteger kBgKillMaxRules = 32;
         unlink(tmpPath.fileSystemRepresentation);
         return NO;
     }
+
+    for (NSUInteger i = 0; i < newLines.count; i++) {
+        JPBgKillLine *l = newLines[i];
+        l.rawText = outputLines[i];
+        if (!l.isUnknownOrComment && l.rule) {
+            l.rule.lineIndex = (NSInteger)i;
+        }
+    }
+    self.lines = newLines;
 
     return YES;
 }

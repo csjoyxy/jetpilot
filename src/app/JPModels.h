@@ -98,6 +98,7 @@ typedef NS_ENUM(NSInteger, JPRuleType) {
 @property (nonatomic, assign) JPRuleType type;
 @property (nonatomic, copy) NSString *pathFragment;
 @property (nonatomic, assign) NSInteger targetBand;
+@property (nonatomic, assign) BOOL mainOnly;
 @property (nonatomic, copy) NSString *displayName;
 @property (nonatomic, assign) BOOL isConflict;
 @property (nonatomic, copy) NSArray<NSString *> *conflictAppNames;
@@ -238,12 +239,14 @@ extern uint64_t JPGetDeviceMemcapMB(void);
 @property (nonatomic, strong) JPBgKillRule *rule;
 @property (nonatomic, assign) BOOL isGlobalLine;
 @property (nonatomic, assign) BOOL isBandGateLine;
+@property (nonatomic, assign) BOOL isKillFrozenLine;
 @property (nonatomic, assign) BOOL isUnknownOrComment;
 - (BOOL)isCommentOrEmpty;
 @end
 
 @interface JPBgKillConfig : NSObject
 @property (nonatomic, assign) BOOL isGlobalEnabled;
+@property (nonatomic, assign) BOOL killFrozen;
 @property (nonatomic, assign) BOOL hasTrailingNewline;
 @property (nonatomic, strong) NSMutableArray<JPBgKillLine *> *lines;
 @property (nonatomic, strong) NSMutableArray<JPBgKillRule *> *rules;

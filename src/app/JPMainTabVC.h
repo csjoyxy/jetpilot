@@ -25,6 +25,7 @@ extern BOOL JPWaitForDaemonExit(pid_t pid);
 @property (nonatomic, assign) NSInteger currentBand;
 @property (nonatomic, copy) NSString *currentFrag;
 @property (nonatomic, copy) NSString *currentDisplayName;
+@property (nonatomic, assign) BOOL currentMainOnly;
 @property (nonatomic, strong) UILabel *sliderValLabel;
 @property (nonatomic, strong) UISlider *slider;
 @property (nonatomic, strong) UILabel *auxTipLabel;

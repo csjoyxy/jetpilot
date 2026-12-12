@@ -242,7 +242,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.9.3"
+#define JP_VERSION   "0.9.4"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -1141,8 +1141,9 @@ static void act_log_success(int kind, pid_t pid, const char *path, const char *f
 #define MAX_RULES 32
 typedef struct {
     char    frag[256];
-    int32_t target;   /* 目标档位：protect 为 BAND_BACKGROUND..BAND_MAX_PROTECT，demote 为 BAND_IDLE..BAND_BACKGROUND */
-    int     is_bid;   /* 1 = 按 Bundle ID 匹配；0 = 按路径片段匹配 */
+    int32_t target;    /* 目标档位：protect 为 BAND_BACKGROUND..BAND_MAX_PROTECT，demote 为 BAND_IDLE..BAND_BACKGROUND */
+    int     is_bid;    /* 1 = 按 Bundle ID 匹配；0 = 按路径片段匹配 */
+    int     main_only; /* v0.9.4: protect 可选 mainonly=1，仅匹配主 App 二进制 */
 } rule_t;
 
 static rule_t g_protect[MAX_RULES];  static int g_nprotect = 0;
@@ -1426,6 +1427,18 @@ static int jp_is_frozen_idle(int32_t natural_band, uint32_t state, int state_kno
      * 不改 ok、不放行 kill、不动任何门槛。 */
     jp_frozen_obs_note(natural_band, state, state_known, bid, pid);
     return ok;
+}
+
+/* v0.9.4: XNU 对 P_MEMSTAT_FROZEN 进程将 <=75 的降级请求钳回 75 且返回 0；
+ * demote 慢/快轮仅依据该位跳过无效拉扯，不复用带断言/活跃掩码的 jp_is_frozen_idle()。 */
+static inline int jp_is_frozen_band(int32_t band, uint32_t state) {
+    return (band == BAND_FREEZER) && ((state & JP_MEMSTAT_FROZEN) != 0);
+}
+
+/* v0.9.4: bgkill 外层 kill_frozen=0 判定——覆盖被己方 protect 76..95 抬高于 75 档
+ * 但仍携带 JP_MEMSTAT_FROZEN 位的进程（不扩及 <75 档，避免低档位残留位误判）。 */
+static inline int jp_is_frozen_at_or_above_freezer(int32_t band, uint32_t state) {
+    return (band >= BAND_FREEZER) && ((state & JP_MEMSTAT_FROZEN) != 0);
 }
 
 static int jp_kill_allowed_with_state(int32_t natural_band, uint32_t state, int state_known,
@@ -1856,29 +1869,82 @@ static int load_config(int *changed_out) {
         line_no++;
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || *p == '\n' || *p == '\0') continue;
-        char verb[32], frag[256]; int band = 0;
-        int n = sscanf(p, "%31s %255s %d", verb, frag, &band);
-        if (n < 2) continue;
+        if (*p == '#' || *p == '\r' || *p == '\n' || *p == '\0') continue;
+        char line_copy[sizeof(line)];
+        size_t plen = strlen(p);
+        if (plen >= sizeof(line_copy)) plen = sizeof(line_copy) - 1;
+        memcpy(line_copy, p, plen);
+        line_copy[plen] = '\0';
+        char *tokens[16];
+        int ntokens = 0;
+        char *saveptr = NULL;
+        for (char *tok = strtok_r(line_copy, " \t\r\n", &saveptr);
+             tok && ntokens < 16;
+             tok = strtok_r(NULL, " \t\r\n", &saveptr)) {
+            if (tok[0] == '#') break;
+            tokens[ntokens++] = tok;
+        }
+        if (ntokens < 2) continue;
+        const char *verb = tokens[0];
+        const char *frag = tokens[1];
         int is_bid = (strncmp(frag, "bid:", 4) == 0);
         if (strcmp(verb, "protect") == 0 && new_nprotect < MAX_RULES) {
-            if (n < 3 || band <= 0) band = BAND_PROTECT_DEFAULT; /* 默认保护档 */
-            if (band < BAND_BACKGROUND) band = BAND_BACKGROUND;   /* 与 App 滑杆最小值一致 */
+            int band = 0;
+            int has_band = 0;
+            int main_only = 0;
+            for (int ti = 2; ti < ntokens; ti++) {
+                const char *t = tokens[ti];
+                if (!has_band) {
+                    errno = 0;
+                    char *end = NULL;
+                    long v = strtol(t, &end, 10);
+                    if (errno == 0 && end != t && *end == '\0') {
+                        if (v > BAND_MAX_PROTECT) v = BAND_MAX_PROTECT;
+                        else if (v < 0) v = 0;
+                        band = (int)v;
+                        has_band = 1;
+                        continue;
+                    }
+                }
+                if (strcmp(t, "mainonly=1") == 0) {
+                    main_only = 1;
+                } else if (strcmp(t, "mainonly=0") == 0) {
+                    main_only = 0;
+                }
+            }
+            if (!has_band || band <= 0) band = BAND_PROTECT_DEFAULT; /* 默认保护档 */
+            if (band < BAND_BACKGROUND) band = BAND_BACKGROUND;      /* 与 App 滑杆最小值一致 */
             if (band > BAND_MAX_PROTECT) band = BAND_MAX_PROTECT;
-            strncpy(new_protect[new_nprotect].frag, frag, 255);
-            new_protect[new_nprotect].frag[255] = '\0';
+            size_t flen = strlen(frag);
+            if (flen >= sizeof(new_protect[new_nprotect].frag)) flen = sizeof(new_protect[new_nprotect].frag) - 1;
+            memcpy(new_protect[new_nprotect].frag, frag, flen);
+            new_protect[new_nprotect].frag[flen] = '\0';
             new_protect[new_nprotect].target = band;
             new_protect[new_nprotect].is_bid = is_bid;
+            new_protect[new_nprotect].main_only = main_only;
             if (is_bid) new_has_bid = 1;
             new_nprotect++;
         } else if (strcmp(verb, "demote") == 0 && new_ndemote < MAX_RULES) {
-            if (n < 3) band = BAND_BACKGROUND;                    /* 默认后台档 */
-            if (band < BAND_IDLE) band = BAND_IDLE;               /* 夹到自然后台区间 */
+            int band = BAND_BACKGROUND;                              /* 默认后台档 */
+            if (ntokens >= 3) {
+                errno = 0;
+                char *end = NULL;
+                long v = strtol(tokens[2], &end, 10);
+                if (errno == 0 && end != tokens[2] && *end == '\0') {
+                    if (v > BAND_BACKGROUND) v = BAND_BACKGROUND;
+                    else if (v < BAND_IDLE) v = BAND_IDLE;
+                    band = (int)v;
+                }
+            }
+            if (band < BAND_IDLE) band = BAND_IDLE;                  /* 夹到自然后台区间 */
             if (band > BAND_BACKGROUND) band = BAND_BACKGROUND;
-            strncpy(new_demote[new_ndemote].frag, frag, 255);
-            new_demote[new_ndemote].frag[255] = '\0';
+            size_t flen = strlen(frag);
+            if (flen >= sizeof(new_demote[new_ndemote].frag)) flen = sizeof(new_demote[new_ndemote].frag) - 1;
+            memcpy(new_demote[new_ndemote].frag, frag, flen);
+            new_demote[new_ndemote].frag[flen] = '\0';
             new_demote[new_ndemote].target = band;
             new_demote[new_ndemote].is_bid = is_bid;
+            new_demote[new_ndemote].main_only = 0;
             if (is_bid) new_has_bid = 1;
             new_ndemote++;
         } else if (strcmp(verb, "loglevel") == 0) {
@@ -1905,6 +1971,7 @@ static int load_config(int *changed_out) {
             for (int i = 0; i < new_nprotect; i++) {
                 if (new_protect[i].target != g_protect[i].target ||
                     new_protect[i].is_bid != g_protect[i].is_bid ||
+                    new_protect[i].main_only != g_protect[i].main_only ||
                     strcmp(new_protect[i].frag, g_protect[i].frag) != 0) {
                     rules_changed = 1;
                     break;
@@ -2101,10 +2168,13 @@ static memorystatus_priority_entry_t *get_list(int *count_out) {
     return NULL;
 }
 
+static int memp_is_main_app_binary(const char *path);
+
 static int path_matches(const char *path, const char *app_bid,
                         rule_t *rules, int n,
                         int32_t *target_out, const char **frag_out) {
     for (int i = 0; i < n; i++) {
+        if (rules[i].main_only && !memp_is_main_app_binary(path)) continue;
         if (rules[i].is_bid) {
             if (app_bid && strcmp(app_bid, rules[i].frag + 4) == 0) {
                 if (target_out) *target_out = rules[i].target;
@@ -2665,7 +2735,8 @@ typedef struct {
     int    bg_rounds;
     int    ever_fg;        /* 1: 当前 tracked_pid 曾观测到处于前台 (band>=100) */
     int    prewarm_hold;   /* 1: 诞生于后台且初始 fp<40MB，按系统预热空壳暂缓清理 */
-    int    prewarm_logged; /* 1: 当前 tracked_pid 已输出过单次 prewarm_skip 日志 */
+    int    prewarm_logged;     /* 1: 当前 tracked_pid 已输出过单次 prewarm_skip 日志 */
+    int    frozen_skip_logged; /* v0.9.4: 1 = 当前冻结驻留已输出过单次 BGK skip=frozen 日志 */
     int    today_count;
     int    today_y;
     int    today_m;
@@ -2682,6 +2753,9 @@ static int g_bgkill_master = 1;
 /* T3-IMP 3.2: bgkill 自然档安全门槛开关（bgkill.txt 的 bandgate=0 可关闭，
  * 无需重编包即回滚新门禁；默认 1 = 开启，与 restart 的 <= BAND_BACKGROUND 契约一致） */
 static int g_bgkill_bandgate = 1;
+/* v0.9.4: bgkill 全局冻结区清理开关（bgkill.txt 单行 kill_frozen=0|1；
+ * 默认 0 = 跳过 BAND_FREEZER(75) 闲置冻结态，避免作废系统冻结成本） */
+static int g_bgkill_kill_frozen = 0;
 static int g_bgkill_first_load = 1;
 static int g_bgkill_cfg_file_absent = 1;
 static int g_bgkill_cfg_bad_count = 0;
@@ -3079,9 +3153,13 @@ static void applied_fill_identity(applied_t *a, const char *path, const char *fr
  *   demote:  仅非前台且 cur > target 时压回（DEMOTE）；系统压到 target 之下不反向抬高
  *   前台档位（BAND_FOREGROUND 及以上）一律不碰，交慢轮。
  * 返回 1 表示发生了一次重断言（E2 空转判定用）。 */
-static int fast_reassert_one(applied_t *a, int32_t cur) {
+static int fast_reassert_one(applied_t *a, int32_t cur, uint32_t state) {
     if (jp_is_foreground(cur)) {
         if (cur != a->band) applied_note_sys_band(a, cur);
+        return 0;
+    }
+    if (a->kind != 0 && jp_is_frozen_band(cur, state)) {
+        applied_observe_band(a, cur);
         return 0;
     }
     int do_reassert = (a->kind == 0) ? (cur < a->target) : (cur > a->target);
@@ -3108,7 +3186,8 @@ static int fast_round_pid1(void) {
     for (int i = 0; i < g_napplied; i++) {
         applied_t *a = &g_applied[i];
         int32_t cur = -1;
-        if (jp_read_current_band(a->pid, &cur) != 0) {
+        uint32_t state = 0;
+        if (jp_read_current_entry(a->pid, &cur, &state) != 0) {
             if (errno == ESRCH) continue;   /* 进程退出：不置 seen，applied_prune 剪除 */
             /* E4 运行中异常失败（非 ESRCH）：整体降级到列表扫描模式。
              * P2（代码审核）：return 前清掉本轮已置的 seen 残留——本轮部分条目已
@@ -3128,7 +3207,7 @@ static int fast_round_pid1(void) {
             applied_observe_band(a, cur);
             continue;
         }
-        actions += fast_reassert_one(a, cur);
+        actions += fast_reassert_one(a, cur, state);
     }
     applied_prune();
     return actions;
@@ -3148,8 +3227,9 @@ static int fast_round_listscan(void) {
     for (int i = 0; i < g_napplied; i++) {
         applied_t *a = &g_applied[i];
         int32_t cur = -1;
+        uint32_t state = 0;
         for (int j = 0; j < count; j++) {   /* 只找已知 pid，其余条目跳过 */
-            if (list[j].pid == a->pid) { cur = list[j].priority; break; }
+            if (list[j].pid == a->pid) { cur = list[j].priority; state = list[j].state; break; }
         }
         if (cur < 0) continue;              /* 不在全表：已退出，不置 seen → prune 剪除 */
         a->seen = 1;
@@ -3157,7 +3237,7 @@ static int fast_round_listscan(void) {
             applied_observe_band(a, cur);
             continue;
         }
-        actions += fast_reassert_one(a, cur);
+        actions += fast_reassert_one(a, cur, state);
     }
     free(list);
     applied_prune();
@@ -8180,6 +8260,7 @@ static void bgkill_write_status(FILE *m) {
     fprintf(m, "bgkill_support=1\n");
     fprintf(m, "bgkill_master=%s\n", g_bgkill_master ? "on" : "off");
     fprintf(m, "bgkill_bandgate=%s\n", g_bgkill_bandgate ? "on" : "off");
+    fprintf(m, "bgkill_kill_frozen=%s\n", g_bgkill_kill_frozen ? "on" : "off");
     fprintf(m, "bgkill_cfg_bad=%d\n", g_bgkill_cfg_bad_count);
     for (int i = 0; i < g_nbgkill_rules; i++) {
         bgkill_rule_t *rule = &g_bgkill_rules[i];
@@ -8209,6 +8290,7 @@ static int bgkill_load_config(void) {
         pthread_rwlock_unlock(&s_rule_lock);
         g_bgkill_cfg_bad_count = 0;
         g_bgkill_bandgate = 1;   /* 配置消失时回到安全的默认门禁 */
+        g_bgkill_kill_frozen = 0; /* 配置消失时回到默认：跳过 75 档冻结态 */
         return -1;
     }
 
@@ -8217,8 +8299,10 @@ static int bgkill_load_config(void) {
     int bad_line_count = 0;
     int parsed_master = 1; /* default on */
     int parsed_bandgate = 1;
+    int parsed_kill_frozen = 0;
     int global_count = 0;
     int bandgate_count = 0;
+    int kill_frozen_count = 0;
 
     char line[512];
     int line_no = 0;
@@ -8291,6 +8375,21 @@ static int bgkill_load_config(void) {
                 continue;
             }
             parsed_bandgate = (strcmp(bv, "0") == 0) ? 0 : 1;
+            continue;
+        }
+
+        /* v0.9.4: 全局开关 kill_frozen=0|1（单行控制字，默认 0 跳过 75 档闲置冻结态） */
+        if (ntokens >= 1 && strncmp(tokens[0], "kill_frozen=", 12) == 0) {
+            kill_frozen_count++;
+            const char *kv = tokens[0] + 12;
+            if (kill_frozen_count > 1 || ntokens != 1 ||
+                (strcmp(kv, "0") != 0 && strcmp(kv, "1") != 0)) {
+                bad_line_count++;
+                JPLOG(JP_ERR, "%-6s cfg_bad line=%d text=%s", "BGK", line_no, raw_text);
+                parsed_kill_frozen = 0;   /* 非法/重复值按安全默认处理 */
+                continue;
+            }
+            parsed_kill_frozen = (strcmp(kv, "1") == 0) ? 1 : 0;
             continue;
         }
 
@@ -8409,6 +8508,14 @@ static int bgkill_load_config(void) {
         JPLOG(JP_INFO, "%-6s bandgate=%s", "BGK",
               g_bgkill_bandgate ? "on" : "off");
     }
+    if (parsed_kill_frozen != g_bgkill_kill_frozen) {
+        g_bgkill_kill_frozen = parsed_kill_frozen;
+        JPLOG(JP_INFO, "%-6s kill_frozen=%s", "BGK",
+              g_bgkill_kill_frozen ? "on" : "off");
+        for (int i = 0; i < g_nbgkill_rule_states; i++) {
+            g_bgkill_rule_states[i].frozen_skip_logged = 0;
+        }
+    }
     g_bgkill_first_load = 0;
 
     int changed = 0;
@@ -8499,6 +8606,7 @@ static void bgkill_clear_pid_tracking(bgkill_rule_state_t *st) {
     st->ever_fg = 0;
     st->prewarm_hold = 0;
     st->prewarm_logged = 0;
+    st->frozen_skip_logged = 0;
 }
 
 /* 同步观察 s_app_procs 中的前台出现记录（供门控快轮 pulse_round 顺带复用）：
@@ -8522,6 +8630,7 @@ static void bgkill_observe_foreground_apps(void) {
                     st->ever_fg = 1;
                     st->prewarm_hold = 0;
                     st->prewarm_logged = 0;
+                    st->frozen_skip_logged = 0;
                 }
                 break;
             }
@@ -8599,11 +8708,13 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         /* 查找该 bid 的用户 App 主进程 */
         pid_t main_pid = 0;
         int32_t main_cur = 0;
+        uint32_t main_state = 0;
         const char *main_path = NULL;   /* v0.8.9 R1 P3-1: 循环外声明，活到 kill 前置 */
         for (int j = 0; j < s_napp_procs; j++) {
             if (strcmp(s_app_procs[j].bid, rule->bid) == 0) {
                 main_pid = s_app_procs[j].pid;
                 main_cur = s_app_procs[j].priority;
+                main_state = s_app_procs[j].state;
                 main_path = s_app_procs[j].path;   /* v0.8.9: 与 pid 同源同轮 */
                 break;
             }
@@ -8623,6 +8734,7 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
             st->tracked_pid = main_pid;
             st->ever_fg = jp_is_foreground(main_cur) ? 1 : 0;
             st->prewarm_logged = 0;
+            st->frozen_skip_logged = 0;
             if (!is_fg_screen) {
                 st->in_bg = 1;
                 st->bg_start_mono = now_mono;
@@ -8645,12 +8757,17 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
                 st->ever_fg = 1;
                 st->prewarm_hold = 0;
                 st->prewarm_logged = 0;
+                st->frozen_skip_logged = 0;
+            }
+            if (main_nat != BAND_FREEZER && !jp_is_frozen_at_or_above_freezer(main_cur, main_state)) {
+                st->frozen_skip_logged = 0;
             }
             /* 真正前台 >=100 或自然档位 >= BAND_PROTECT_DEFAULT 清零；己方 90..95 保护档不误判前台 */
             if (is_fg_screen) {
                 st->in_bg = 0;
                 st->bg_start_mono = 0;
                 st->bg_rounds = 0;
+                st->frozen_skip_logged = 0;
             } else {
                 if (!st->in_bg) {
                     st->in_bg = 1;
@@ -8721,6 +8838,7 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
             st->in_bg = 0;
             st->bg_start_mono = 0;
             st->bg_rounds = 0;
+            st->frozen_skip_logged = 0;
             bgkill_log_skip(rule, st, "recheck", now_mono, -1, -1);
             continue;
         }
@@ -8734,6 +8852,7 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
             st->in_bg = 0;
             st->bg_start_mono = 0;
             st->bg_rounds = 0;
+            st->frozen_skip_logged = 0;
             bgkill_log_skip(rule, st, "recheck", now_mono, -1, -1);
             continue;
         }
@@ -8741,7 +8860,7 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         /* 触发条件 7 (T3-IMP 3.2 + v0.8.6 + v0.9.3): 系统自然档位安全门槛，与 restart 共用回退链。
          * <= BAND_BACKGROUND(30) 或经实时 state 确认为 XNU 冷冻室闲置冻结态 (BAND_FREEZER=75,
          * Suspended|Frozen 且无 Assertion/Active) 放行；原始档位 90..95 额外要求实时已挂起且无活跃断言。
-         * bandgate=0 时整段短路，行为回到 v0.8.1（无需重编包）。 */
+         * bandgate=0 时仅短路条件 7 档位门禁；下方 kill_frozen=0 外层冻结门控仍独立生效。 */
         int32_t sys_band = cur_band;
         if (g_bgkill_bandgate) {
             sys_band = rechk_nat;
@@ -8751,11 +8870,29 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
                 st->in_bg = 0;
                 st->bg_start_mono = 0;
                 st->bg_rounds = 0;
+                st->frozen_skip_logged = 0;
                 /* v0.8.6 C1: 与 bgkill_log_skip 合并为一行，保留 60s/原因变更限流 */
                 bgkill_log_skip(rule, st, "band", now_mono, sys_band, cur_band);
                 continue;
             }
         }
+        /* v0.9.4: 外层冻结门控同时核对实际冻结态（防 protect 75..95 / orig 30 回退链绕过），
+         * 且置于 g_bgkill_bandgate 块外，确保 bandgate=0 时 kill_frozen=0 仍生效。 */
+        int is_frozen_target = (g_bgkill_bandgate && sys_band == BAND_FREEZER) ||
+                               (cur_state_known && jp_is_frozen_at_or_above_freezer(cur_band, cur_state));
+        if (!g_bgkill_kill_frozen && is_frozen_target) {
+            st->in_bg = 0;
+            st->bg_start_mono = 0;
+            st->bg_rounds = 0;
+            if (!st->frozen_skip_logged) {
+                st->frozen_skip_logged = 1;
+                JPLOG(JP_INFO, "%-6s skip=frozen pid=%d bid=%s bg_s=%d band=%d sys_band=%d",
+                      "BGK", (int)main_pid, rule->bid, bg_sec_elapsed,
+                      (int)cur_band, (int)sys_band);
+            }
+            continue;
+        }
+        st->frozen_skip_logged = 0;
 
         char fp_str[32] = "NA";
         uint64_t fp_bytes = 0;
@@ -9344,6 +9481,7 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
                         bst->ever_fg = 1;
                         bst->prewarm_hold = 0;
                         bst->prewarm_logged = 0;
+                        bst->frozen_skip_logged = 0;
                     }
                     break;
                 }
@@ -9613,6 +9751,189 @@ static void appmon_sync_rules(void) {
     JPLOG(JP_INFO, "%-6s sync bids=%d", "APPMON", n_next);
 }
 
+/* v0.9.4: 慢轮单进程 protect/demote/RETURN/失配回收收口（供 main() 与白盒单测共用） */
+static void jp_slow_apply_cfg_rules(int run_cfg_rules, pid_t pid, int32_t *cur_io,
+                                    uint32_t state, const char *path,
+                                    const char **app_bid_io, applied_t *prev,
+                                    int *protected_now_io,
+                                    protected_entry_t *plist, int *nplist_io,
+                                    protected_entry_t *dlist, int *ndlist_io,
+                                    int *slow_actions_io, int *skip_this_round_io) {
+    int32_t cur = *cur_io;
+    const char *app_bid = *app_bid_io;
+    int32_t target = 0;
+    const char *frag = NULL;
+    const char *demote_frag = NULL;
+    int32_t demote_target = BAND_BACKGROUND;
+
+    if (run_cfg_rules && path_matches(path, app_bid, g_protect, g_nprotect, &target, &frag)) {
+        if (protected_now_io) (*protected_now_io)++;
+        if (!app_bid) {
+            app_bid = app_bid_for_path(path);
+        }
+        if (plist && nplist_io && *nplist_io < MAX_PROTECTED_LIST) {
+            protected_entry_t *e = &plist[(*nplist_io)++];
+            e->frag = frag; e->pid = pid; e->cur = cur; e->target = target;
+            proc_label(path, e->label, sizeof(e->label));
+            if (app_bid) {
+                strncpy(e->bid, app_bid, sizeof(e->bid) - 1);
+                e->bid[sizeof(e->bid) - 1] = '\0';
+            } else {
+                e->bid[0] = '\0';
+            }
+        }
+        if (cur < target) {
+            /* 低于目标：抬高 */
+            int rc = set_priority(pid, target);
+            if (rc == 0) {
+                if (slow_actions_io) (*slow_actions_io)++;   /* E2: 空转判定 */
+                g_reassert_count++;
+                applied_set_ex(pid, target, cur);
+                /* E1: 慢轮填充/刷新身份缓存（新建或已有条目） */
+                applied_fill_identity(applied_find(pid), path, frag, target, 0, app_bid);
+                act_log_success(ACT_KIND_RAISE, pid, path, frag, cur, target);
+                cur = target;
+                rst_update_cached_priority(pid, cur);
+            } else {
+                /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
+                JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
+                      "RAISE", (int)pid, proc_label_log(path), frag, (int)cur, (int)target,
+                      g_last_err_no, strerror(g_last_err_no));
+            }
+        } else if (cur > target && !jp_is_foreground(cur)) {
+            /* T3-IMP 3.3: 需可信来源 + 新鲜观察，禁止纯数值相等误归属 */
+            if (jp_attribution_trusted(prev, applied_mono_now()) && prev->band == cur) {
+                /* 高于目标且是我们（或旧实例）设的：跟着降 */
+                int rc = set_priority(pid, target);
+                if (rc == 0) {
+                    if (slow_actions_io) (*slow_actions_io)++;   /* E2: 空转判定 */
+                    g_reassert_count++;
+                    applied_set_ex(pid, target, cur);
+                    /* E1: 慢轮填充/刷新身份缓存（protect 规则命中，kind=0） */
+                    applied_fill_identity(applied_find(pid), path, frag, target, 0, app_bid);
+                    JPLOG(JP_INFO, "%-6s pid=%d %s %s %d->%d ok",
+                          "LOWER", (int)pid, proc_label_log(path), frag, (int)cur, (int)target);
+                    cur = target;
+                    rst_update_cached_priority(pid, cur);
+                } else {
+                    /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
+                    JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
+                          "LOWER", (int)pid, proc_label_log(path), frag, (int)cur, (int)target,
+                          g_last_err_no, strerror(g_last_err_no));
+                }
+            } else {
+                /* 本轮走了 SKIP：置位，去重表留待连续 SKIP 判断 */
+                if (skip_this_round_io) *skip_this_round_io = 1;
+                if (!skip_dedup_seen(pid, cur)) {
+                    char ours_str[32];
+                    if (prev) snprintf(ours_str, sizeof(ours_str), "%d", (int)prev->band);
+                    else snprintf(ours_str, sizeof(ours_str), "none");
+                    JPLOG(JP_DEBUG, "%-6s pid=%d %s %s cur=%d target=%d ours=%s",
+                          "SKIP", (int)pid, proc_label_log(path), frag, (int)cur, (int)target, ours_str);
+                }
+            }
+        }
+    } else if (run_cfg_rules && path_matches(path, app_bid, g_demote, g_ndemote, &demote_target, &demote_frag)) {
+        int demote_applied = 0;
+        if (!app_bid) {
+            app_bid = app_bid_for_path(path);
+        }
+        protected_entry_t *de = NULL;
+        if (dlist && ndlist_io && *ndlist_io < MAX_PROTECTED_LIST) {
+            de = &dlist[(*ndlist_io)++];
+            de->frag = demote_frag; de->pid = pid; de->cur = cur; de->target = demote_target;
+            proc_label(path, de->label, sizeof(de->label));
+            if (app_bid) {
+                strncpy(de->bid, app_bid, sizeof(de->bid) - 1);
+                de->bid[sizeof(de->bid) - 1] = '\0';
+            } else {
+                de->bid[0] = '\0';
+            }
+        }
+        /* 只在非前台、未冻结且当前档位高于目标档位时降 */
+        if (!jp_is_foreground(cur) && cur > demote_target && !jp_is_frozen_band(cur, state)) {
+            int rc = set_priority(pid, demote_target);
+            if (rc == 0) {
+                demote_applied = 1;
+                if (slow_actions_io) (*slow_actions_io)++;   /* E2: 空转判定 */
+                if (de) de->cur = demote_target;
+                applied_set_ex(pid, demote_target, cur);
+                /* E1: 慢轮填充/刷新身份缓存（demote 规则命中，kind=1） */
+                applied_fill_identity(applied_find(pid), path, demote_frag, demote_target, 1, app_bid);
+                act_log_success(ACT_KIND_DEMOTE, pid, path, demote_frag, cur, demote_target);
+                cur = demote_target;
+                rst_update_cached_priority(pid, cur);
+            } else {
+                /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
+                JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
+                      "DEMOTE", (int)pid, proc_label_log(path), demote_frag, (int)cur, (int)demote_target,
+                      g_last_err_no, strerror(g_last_err_no));
+            }
+        }
+        if (!demote_applied && prev && prev->has_identity && prev->kind == 0) {
+            applied_remove(pid);
+        }
+    } else if (run_cfg_rules && prev && prev->band == cur && !jp_is_foreground(cur) &&
+               jp_attribution_trusted(prev, applied_mono_now())) {
+        /* T3-IMP 3.3: 同上，数值相等不足以推断归属 */
+        if (cur > BAND_BACKGROUND) {
+            /* 原逻辑：protect 抬过的档位还回普通后台 (BAND_BACKGROUND) */
+            int rc = set_priority(pid, BAND_BACKGROUND);
+            if (rc == 0) {
+                if (slow_actions_io) (*slow_actions_io)++;   /* E2: 空转判定（RETURN 也是动作） */
+                applied_remove(pid);   /* 还回后不再是我们的档位，内含 act_dedup_clear */
+                int32_t old_cur = cur;
+                cur = BAND_BACKGROUND;
+                rst_update_cached_priority(pid, cur);
+                JPLOG(JP_INFO, "%-6s pid=%d %s %d->%d ok",
+                      "RETURN", (int)pid, proc_label_log(path), (int)old_cur, BAND_BACKGROUND);
+            } else {
+                /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
+                JPLOG(JP_ERR, "%-6s pid=%d %s %d->%d FAIL errno=%d %s",
+                      "RETURN", (int)pid, proc_label_log(path), (int)cur, BAND_BACKGROUND,
+                      g_last_err_no, strerror(g_last_err_no));
+            }
+        } else {
+            /* cur <= BAND_BACKGROUND：demote 压过的，或已是后台档；不动档位，只把记录忘掉，交还系统 */
+            applied_remove(pid);
+        }
+    } else if (run_cfg_rules && prev) {
+        /* P2-5: 存在 bid 规则且本轮 bid 解析瞬时失败时，暂留 bid/CLAIM 条目以免误丢 orig */
+        if (!(g_has_bid_rules && !app_bid &&
+              (!prev->has_identity || strncmp(prev->frag, "bid:", 4) == 0))) {
+            applied_remove(pid);
+        }
+    }
+
+    *cur_io = cur;
+    *app_bid_io = app_bid;
+}
+
+/* v0.9.4: 重启窗口内旧守护进程刚 unlink(PID_PATH) 尚未退净释放 flock 时短退避重试 */
+static int jp_flock_ex_nb_retry(int lock_fd, int max_retries, useconds_t interval_us, int *err_out) {
+    int eintr_retries = 0;
+    for (int attempt = 0; attempt <= max_retries; attempt++) {
+        if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
+            if (err_out) *err_out = 0;
+            return 0;
+        }
+        int err = errno;
+        if (err == EINTR && eintr_retries < 10) {
+            eintr_retries++;
+            attempt--;
+            continue;
+        }
+        if ((err == EWOULDBLOCK || err == EAGAIN) && attempt < max_retries) {
+            usleep(interval_us);
+            continue;
+        }
+        if (err_out) *err_out = err;
+        return -1;
+    }
+    if (err_out) *err_out = EWOULDBLOCK;
+    return -1;
+}
+
 int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         if (argv[i] && strcmp(argv[i], "--probe") == 0) {
@@ -9641,17 +9962,20 @@ int main(int argc, char *argv[]) {
         JPLOG(JP_WARN, "LOCK_FAIL reason=stat");
         return 1;
     }
-    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
-        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+    int lock_errno = 0;
+    if (jp_flock_ex_nb_retry(lock_fd, 6, 50 * 1000, &lock_errno) != 0) {
+        if (lock_errno == EWOULDBLOCK || lock_errno == EAGAIN) {
             int file_pid = -1;   /* 读不到就是 -1 */
             FILE *rpf = fopen(PID_PATH, "r");
             if (rpf) { if (fscanf(rpf, "%d", &file_pid) != 1 || file_pid <= 0) file_pid = -1; fclose(rpf); }
             JPLOG(JP_INFO, "DUP_INSTANCE pid=%d running=%d", (int)getpid(), file_pid);
             if (file_pid > 0) fprintf(stderr, "[JetPilot] 已在运行 (pid %d)\n", file_pid);
             else              fprintf(stderr, "[JetPilot] 已在运行\n");
+            close(lock_fd);
             return 0;
         }
-        JPLOG(JP_WARN, "LOCK_FAIL errno=%d", errno);
+        JPLOG(JP_WARN, "LOCK_FAIL errno=%d", lock_errno);
+        close(lock_fd);
         return 1;
     }
     (void)lock_fd; /* 锁在进程退出（含 SIGKILL）时由内核自动释放，生命周期内保持打开，不删除 lock 文件 */
@@ -9887,10 +10211,6 @@ int main(int argc, char *argv[]) {
                 /* v0.8.6 C3: 同一次 proc_pidpath 结果填缓存（含 state） */
                 rst_cache_app_proc_from_scan(pid, cur, list[i].state, path);
 
-                int32_t target = 0;
-                const char *frag = NULL;
-                const char *demote_frag = NULL;
-                int32_t demote_target = BAND_BACKGROUND;
                 int skip_this_round = 0;   /* 本轮是否走了 SKIP：非 SKIP 路径要清去重项 */
                 applied_t *prev = run_cfg_rules ? applied_find(pid) : NULL;
                 if (prev) {
@@ -9941,135 +10261,9 @@ int main(int argc, char *argv[]) {
                  * once/bid/day 去重，纯观测不改任何判定/门槛/动作。 */
                 jp_frozen_obs_note(cur, list[i].state, 1,
                                    app_bid ? app_bid : app_bid_for_path(path), pid);
-                if (run_cfg_rules && path_matches(path, app_bid, g_protect, g_nprotect, &target, &frag)) {
-                    protected_now++;
-                    if (!app_bid) {
-                        app_bid = app_bid_for_path(path);
-                    }
-                    if (nplist < MAX_PROTECTED_LIST) {
-                        protected_entry_t *e = &plist[nplist++];
-                        e->frag = frag; e->pid = pid; e->cur = cur; e->target = target;
-                        proc_label(path, e->label, sizeof(e->label));
-                        if (app_bid) {
-                            strncpy(e->bid, app_bid, sizeof(e->bid) - 1);
-                            e->bid[sizeof(e->bid) - 1] = '\0';
-                        } else {
-                            e->bid[0] = '\0';
-                        }
-                    }
-                    if (cur < target) {
-                        /* 低于目标：抬高 */
-                        int rc = set_priority(pid, target);
-                        if (rc == 0) {
-                            slow_actions++;   /* E2: 空转判定 */
-                            g_reassert_count++;
-                            applied_set_ex(pid, target, cur);
-                            /* E1: 慢轮填充/刷新身份缓存（新建或已有条目） */
-                            applied_fill_identity(applied_find(pid), path, frag, target, 0, app_bid);
-                            act_log_success(ACT_KIND_RAISE, pid, path, frag, cur, target);
-                            cur = target;
-                            rst_update_cached_priority(pid, cur);
-                        } else {
-                            /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
-                            JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
-                                   "RAISE", (int)pid, proc_label_log(path), frag, (int)cur, (int)target,
-                                   g_last_err_no, strerror(g_last_err_no));
-                        }
-                    } else if (cur > target && !jp_is_foreground(cur)) {
-                        /* T3-IMP 3.3: 需可信来源 + 新鲜观察，禁止纯数值相等误归属 */
-                        if (jp_attribution_trusted(prev, applied_mono_now()) && prev->band == cur) {
-                            /* 高于目标且是我们（或旧实例）设的：跟着降 */
-                            int rc = set_priority(pid, target);
-                            if (rc == 0) {
-                                slow_actions++;   /* E2: 空转判定 */
-                                g_reassert_count++;
-                                applied_set_ex(pid, target, cur);
-                                /* E1: 慢轮填充/刷新身份缓存（protect 规则命中，kind=0） */
-                                applied_fill_identity(applied_find(pid), path, frag, target, 0, app_bid);
-                                JPLOG(JP_INFO, "%-6s pid=%d %s %s %d->%d ok",
-                                       "LOWER", (int)pid, proc_label_log(path), frag, (int)cur, (int)target);
-                                cur = target;
-                                rst_update_cached_priority(pid, cur);
-                            } else {
-                                /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
-                                JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
-                                       "LOWER", (int)pid, proc_label_log(path), frag, (int)cur, (int)target,
-                                       g_last_err_no, strerror(g_last_err_no));
-                            }
-                        } else {
-                            /* 本轮走了 SKIP：置位，去重表留待连续 SKIP 判断 */
-                            skip_this_round = 1;
-                            if (!skip_dedup_seen(pid, cur)) {
-                                char ours_str[32];
-                                if (prev) snprintf(ours_str, sizeof(ours_str), "%d", (int)prev->band);
-                                else snprintf(ours_str, sizeof(ours_str), "none");
-                                JPLOG(JP_DEBUG, "%-6s pid=%d %s %s cur=%d target=%d ours=%s",
-                                       "SKIP", (int)pid, proc_label_log(path), frag, (int)cur, (int)target, ours_str);
-                            }
-                        }
-                    }
-                } else if (run_cfg_rules && path_matches(path, app_bid, g_demote, g_ndemote, &demote_target, &demote_frag)) {
-                    if (!app_bid) {
-                        app_bid = app_bid_for_path(path);
-                    }
-                    protected_entry_t *de = NULL;
-                    if (ndlist < MAX_PROTECTED_LIST) {
-                        de = &dlist[ndlist++];
-                        de->frag = demote_frag; de->pid = pid; de->cur = cur; de->target = demote_target;
-                        proc_label(path, de->label, sizeof(de->label));
-                        if (app_bid) {
-                            strncpy(de->bid, app_bid, sizeof(de->bid) - 1);
-                            de->bid[sizeof(de->bid) - 1] = '\0';
-                        } else {
-                            de->bid[0] = '\0';
-                        }
-                    }
-                    /* 只在非前台且当前档位高于目标档位时降 */
-                    if (!jp_is_foreground(cur) && cur > demote_target) {
-                        int rc = set_priority(pid, demote_target);
-                        if (rc == 0) {
-                            slow_actions++;   /* E2: 空转判定 */
-                            if (de) de->cur = demote_target;
-                            applied_set_ex(pid, demote_target, cur);
-                            /* E1: 慢轮填充/刷新身份缓存（demote 规则命中，kind=1） */
-                            applied_fill_identity(applied_find(pid), path, demote_frag, demote_target, 1, app_bid);
-                            act_log_success(ACT_KIND_DEMOTE, pid, path, demote_frag, cur, demote_target);
-                            cur = demote_target;
-                            rst_update_cached_priority(pid, cur);
-                        } else {
-                            /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
-                            JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
-                                   "DEMOTE", (int)pid, proc_label_log(path), demote_frag, (int)cur, (int)demote_target,
-                                   g_last_err_no, strerror(g_last_err_no));
-                        }
-                    }
-                } else if (run_cfg_rules && prev && prev->band == cur && !jp_is_foreground(cur) &&
-                           jp_attribution_trusted(prev, applied_mono_now())) {
-                    /* T3-IMP 3.3: 同上，数值相等不足以推断归属 */
-                    if (cur > BAND_BACKGROUND) {
-                        /* 原逻辑：protect 抬过的档位还回普通后台 (BAND_BACKGROUND) */
-                        int rc = set_priority(pid, BAND_BACKGROUND);
-                        if (rc == 0) {
-                            slow_actions++;   /* E2: 空转判定（RETURN 也是动作） */
-                            applied_remove(pid);   /* 还回后不再是我们的档位，内含 act_dedup_clear */
-                            prev = NULL;           /* 指针已失效 */
-                            int32_t old_cur = cur;
-                            cur = BAND_BACKGROUND;
-                            rst_update_cached_priority(pid, cur);
-                            JPLOG(JP_INFO, "%-6s pid=%d %s %d->%d ok",
-                                   "RETURN", (int)pid, proc_label_log(path), (int)old_cur, BAND_BACKGROUND);
-                        } else {
-                            /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
-                            JPLOG(JP_ERR, "%-6s pid=%d %s %d->%d FAIL errno=%d %s",
-                                   "RETURN", (int)pid, proc_label_log(path), (int)cur, BAND_BACKGROUND,
-                                   g_last_err_no, strerror(g_last_err_no));
-                        }
-                    } else {
-                        /* cur <= BAND_BACKGROUND：demote 压过的，或已是后台档；不动档位，只把记录忘掉，交还系统 */
-                        applied_remove(pid);
-                        prev = NULL;
-                    }
-                }
+                jp_slow_apply_cfg_rules(run_cfg_rules, pid, &cur, list[i].state, path, &app_bid,
+                                        prev, &protected_now, plist, &nplist, dlist, &ndlist,
+                                        &slow_actions, &skip_this_round);
                 if (bf) {
                     prev = applied_find(pid);
                     const char *b_bid = app_bid ? app_bid : app_bid_for_path(path);

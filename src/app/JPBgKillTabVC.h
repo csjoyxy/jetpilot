@@ -82,6 +82,8 @@
 @property (nonatomic, strong) UIButton *versionWarningBanner;
 @property (nonatomic, strong) UIView *masterSwitchCard;
 @property (nonatomic, strong) UISwitch *masterSwitch;
+@property (nonatomic, strong) UIView *killFrozenCard;
+@property (nonatomic, strong) UISwitch *killFrozenSwitch;
 @property (nonatomic, strong) UILabel *rulesSectionHeaderLabel;
 @property (nonatomic, strong) UIStackView *rulesStackView;
 @property (nonatomic, strong) UIView *addRuleCard;

@@ -755,6 +755,9 @@
     self.masterSwitchCard = [self createMasterSwitchCard];
     [self.contentStackView addArrangedSubview:self.masterSwitchCard];
 
+    self.killFrozenCard = [self createKillFrozenCard];
+    [self.contentStackView addArrangedSubview:self.killFrozenCard];
+
     // Note
     UILabel *note = [UILabel new];
     note.translatesAutoresizingMaskIntoConstraints = NO;
@@ -849,6 +852,64 @@
 
         [self.masterSwitch.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
         [self.masterSwitch.centerYAnchor constraintEqualToAnchor:card.centerYAnchor]
+    ]];
+
+    return card;
+}
+
+- (UIView *)createKillFrozenCard {
+    UIView *card = [UIView new];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    card.layer.cornerRadius = 14;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.clipsToBounds = YES;
+
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"snowflake"]];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.tintColor = UIColor.systemTealColor;
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+
+    UILabel *title = [UILabel new];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    title.textColor = UIColor.labelColor;
+    title.text = @"清理已冻结进程";
+
+    UILabel *sub = [UILabel new];
+    sub.translatesAutoresizingMaskIntoConstraints = NO;
+    sub.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    sub.textColor = UIColor.secondaryLabelColor;
+    sub.numberOfLines = 0;
+    sub.text = @"关闭（默认）时跳过 75 档冷冻室闲置进程，避免浪费系统冻结开销";
+
+    self.killFrozenSwitch = [UISwitch new];
+    self.killFrozenSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    self.killFrozenSwitch.on = self.config ? self.config.killFrozen : NO;
+    [self.killFrozenSwitch addTarget:self action:@selector(killFrozenSwitchToggled:) forControlEvents:UIControlEventValueChanged];
+
+    [card addSubview:icon];
+    [card addSubview:title];
+    [card addSubview:sub];
+    [card addSubview:self.killFrozenSwitch];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+        [icon.widthAnchor constraintEqualToConstant:28],
+        [icon.heightAnchor constraintEqualToConstant:28],
+
+        [title.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
+        [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12],
+        [title.trailingAnchor constraintLessThanOrEqualToAnchor:self.killFrozenSwitch.leadingAnchor constant:-12],
+
+        [sub.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:2],
+        [sub.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12],
+        [sub.trailingAnchor constraintLessThanOrEqualToAnchor:self.killFrozenSwitch.leadingAnchor constant:-12],
+        [sub.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
+
+        [self.killFrozenSwitch.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [self.killFrozenSwitch.centerYAnchor constraintEqualToAnchor:card.centerYAnchor]
     ]];
 
     return card;
@@ -973,6 +1034,7 @@
 - (void)loadConfig {
     self.config = [JPBgKillConfig loadFromPath:kBgKillConfig];
     self.masterSwitch.on = self.config ? self.config.isGlobalEnabled : NO;
+    self.killFrozenSwitch.on = self.config ? self.config.killFrozen : NO;
     if (self.installedApps.count == 0) {
         self.installedApps = [JPInstalledApp scanInstalledApps];
     }
@@ -983,6 +1045,9 @@
     BOOL hasConfig = (self.config != nil);
     void (^updates)(void) = ^{
         CGFloat alpha = (on && hasConfig) ? 1.0 : 0.5;
+        self.killFrozenCard.alpha = alpha;
+        self.killFrozenCard.userInteractionEnabled = (on && hasConfig);
+        self.killFrozenSwitch.enabled = (on && hasConfig);
         self.rulesStackView.alpha = hasConfig ? alpha : 1.0;
         self.rulesStackView.userInteractionEnabled = (on && hasConfig);
         self.addRuleCard.alpha = (on && hasConfig) ? 1.0 : 0.5;
@@ -1059,7 +1124,7 @@
 
     NSUInteger visibleCardsCount = 0;
     for (JPBgKillLine *line in self.config.lines) {
-        if (!line.isCommentOrEmpty && !line.isGlobalLine && !line.isBandGateLine) {
+        if (!line.isCommentOrEmpty && !line.isGlobalLine && !line.isBandGateLine && !line.isKillFrozenLine) {
             visibleCardsCount++;
         }
     }
@@ -1135,11 +1200,20 @@
     }
 }
 
+- (NSUInteger)configUnknownLineCount {
+    NSUInteger count = 0;
+    for (JPBgKillLine *l in self.config.lines) {
+        if (l.isUnknownOrComment && !l.isCommentOrEmpty) count++;
+    }
+    return count;
+}
+
 - (void)masterSwitchToggled:(UISwitch *)sender {
     if (!self.config) {
         sender.on = NO;
         return;
     }
+    NSUInteger unknownBefore = [self configUnknownLineCount];
     self.config.isGlobalEnabled = sender.isOn;
     NSError *error = nil;
     if (![self.config saveToPath:kBgKillConfig error:&error]) {
@@ -1152,8 +1226,35 @@
         [self presentViewController:err animated:YES completion:nil];
         return;
     }
+    if ([self configUnknownLineCount] != unknownBefore) {
+        [self rebuildRulesCards];
+    }
     [self showSaveNoticeToast];
     [self updateMasterSwitchUIAnimated:YES];
+}
+
+- (void)killFrozenSwitchToggled:(UISwitch *)sender {
+    if (!self.config) {
+        sender.on = NO;
+        return;
+    }
+    NSUInteger unknownBefore = [self configUnknownLineCount];
+    self.config.killFrozen = sender.isOn;
+    NSError *error = nil;
+    if (![self.config saveToPath:kBgKillConfig error:&error]) {
+        sender.on = !sender.isOn;
+        self.config.killFrozen = sender.isOn;
+        UIAlertController *err = [UIAlertController alertControllerWithTitle:@"保存失败"
+                                                                     message:[NSString stringWithFormat:@"无法写入配置文件：%@", error ? error.localizedDescription : @"配置无效或不可写"]
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+        [err addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:err animated:YES completion:nil];
+        return;
+    }
+    if ([self configUnknownLineCount] != unknownBefore) {
+        [self rebuildRulesCards];
+    }
+    [self showSaveNoticeToast];
 }
 
 - (void)showAddRuleSheet {
@@ -1267,6 +1368,7 @@
         [card updateStatus];
         return;
     }
+    NSUInteger unknownBefore = [self configUnknownLineCount];
     NSError *error = nil;
     if (![self.config saveToPath:kBgKillConfig error:&error]) {
         card.rule.enabled = !enabled;
@@ -1277,6 +1379,9 @@
         [err addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:err animated:YES completion:nil];
         return;
+    }
+    if ([self configUnknownLineCount] != unknownBefore) {
+        [self rebuildRulesCards];
     }
     [self showSaveNoticeToast];
 }

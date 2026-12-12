@@ -69,6 +69,15 @@ jobs:
             tests/test_v093_fallback.c -o /tmp/jp_test_bin/v093_fallback_asan -lpthread
           /tmp/jp_test_bin/v093_fallback_asan
 
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+            -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_v094_t"' -Itests -Isrc \
+            tests/test_v094_changes.c -o /tmp/jp_test_bin/v094_changes_asan -lpthread
+          /tmp/jp_test_bin/v094_changes_asan
+
+          gcc -O2 -std=gnu11 -Wall -Wextra -Wno-unused-variable -Wno-unused-function \
+            tests/test_e1e4.c -o /tmp/jp_test_bin/e1e4
+          /tmp/jp_test_bin/e1e4
+
           gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 \
             -Wall -Wextra -Werror tests/test_v087_appmon.c -o /tmp/jp_test_bin/v087_asan -lpthread
           /tmp/jp_test_bin/v087_asan
