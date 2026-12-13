@@ -420,8 +420,6 @@ static pthread_mutex_t s_diag_mutex     = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int     g_diag_level     = DIAG_OFF;   /* 全局单值 0..3 */
 static time_t          g_diag_elevated_since = 0;     /* detailed/full 挂钟计时起点，0 = 未计时 */
 static int             g_diag_auto_fallback  = 0;     /* 1 = 当前由 detailed/full 满 24h 自动回落为 off */
-static int             g_diag_events    = 0;          /* 当日事件计数 (s_diag_mutex) */
-static unsigned long   g_diag_bytes     = 0;          /* 当日字节计数 (s_diag_mutex) */
 static int             g_diag_jetsam_events = 0;      /* v0.8.8 BL-015: JETSAM_STATE 独立日计数 (s_diag_mutex) */
 /* v0.8.6 C2: 单一 dropped 拆两路——闩锁/去重抑制 vs 预算丢弃；
  * diag_dropped_now() 仍返回两者之和，兼容所有现有日志字段。
@@ -533,8 +531,6 @@ static unsigned s_jetsam_state_head = 0;
  * 等级本身不清零（用户设置持续有效）。调用方可持 s_pulse_mutex，锁序安全。 */
 static void diag_reset_day(void) {
     pthread_mutex_lock(&s_diag_mutex);
-    g_diag_events = 0;
-    g_diag_bytes = 0;
     g_diag_jetsam_events = 0;   /* v0.8.8 BL-015: 独立预算同步跨日清零 */
 
     /* Req #1/#4: 类别独立预算跨日同步清零并按当前等级重设上限。
@@ -2389,7 +2385,6 @@ static appmon_event_t  s_appmon_ring[APPMON_RING_CAP];
 static unsigned        s_appmon_head = 0;
 static unsigned        s_appmon_count = 0;
 static int             s_appmon_pipe_pending = 0;
-static unsigned long   s_appmon_dropped = 0;
 static int             g_appmon_pipe[2] = { -1, -1 };
 
 /* APPMON 状态变更去重：同一 (bid,pid,state) 连续/重复事件不重打日志。 */
@@ -2500,7 +2495,6 @@ static void wait_events_ms(int timeout_ms, int *lock_changed_out, int *appmon_wo
 static void mempressure_write_state(void);
 
 static uint64_t g_memp_memcap = 2048;
-static int g_memp_memcap_fallback = 0;
 
 /* =========================================================================
  * 超内存自动重启规则模块 (v0.7.7 C1)
@@ -2756,7 +2750,6 @@ static int g_bgkill_bandgate = 1;
 /* v0.9.4: bgkill 全局冻结区清理开关（bgkill.txt 单行 kill_frozen=0|1；
  * 默认 0 = 跳过 BAND_FREEZER(75) 闲置冻结态，避免作废系统冻结成本） */
 static int g_bgkill_kill_frozen = 0;
-static int g_bgkill_first_load = 1;
 static int g_bgkill_cfg_file_absent = 1;
 static int g_bgkill_cfg_bad_count = 0;
 static jp_file_stamp_t s_bgkill_cfg_stamp = {0};
@@ -2862,7 +2855,6 @@ static void mempressure_init_memcap(void) {
     int err = errno;
     if (rc != 0 || len != sizeof(memsize)) {
         g_memp_memcap = 2048;
-        g_memp_memcap_fallback = 1;
         char eb[128];
         memp_fmt_errno(err, eb, sizeof(eb));
         JPLOG(JP_ERR, "MEMP memsize_fail errno=%s", eb);
@@ -2872,12 +2864,10 @@ static void mempressure_init_memcap(void) {
     uint64_t half = mb / 2;
     if (half < 200) {
         g_memp_memcap = 2048;
-        g_memp_memcap_fallback = 1;
         JPLOG(JP_WARN, "MEMP memsize_small bytes=%llu", (unsigned long long)memsize);
         return;
     }
     g_memp_memcap = half;
-    g_memp_memcap_fallback = 0;
 }
 
 static void mempressure_write_state(void) {
@@ -8516,7 +8506,6 @@ static int bgkill_load_config(void) {
             g_bgkill_rule_states[i].frozen_skip_logged = 0;
         }
     }
-    g_bgkill_first_load = 0;
 
     int changed = 0;
     if (file_absent != g_bgkill_cfg_file_absent) {
@@ -9204,7 +9193,6 @@ static void appmon_on_bks_info(jp_objc_id info) {
         /* 环满时覆盖最老条目，确保最新前后台状态绝不丢失 */
         idx = s_appmon_head;
         s_appmon_head = (s_appmon_head + 1U) % APPMON_RING_CAP;
-        s_appmon_dropped++;
     }
     rst_str_copy(s_appmon_ring[idx].bid, sizeof(s_appmon_ring[idx].bid), bid);
     s_appmon_ring[idx].pid = pid;

@@ -61,6 +61,10 @@
     self.ruleSwitch = [JPBgKillSwitch new];
     self.ruleSwitch.translatesAutoresizingMaskIntoConstraints = NO;
     self.ruleSwitch.on = self.rule.isEnabled;
+    [self.ruleSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                     forAxis:UILayoutConstraintAxisHorizontal];
+    [self.ruleSwitch setContentHuggingPriority:UILayoutPriorityRequired
+                                       forAxis:UILayoutConstraintAxisHorizontal];
     [self.ruleSwitch addTarget:self action:@selector(switchToggled:) forControlEvents:UIControlEventValueChanged];
     [self addSubview:self.ruleSwitch];
 
@@ -68,6 +72,8 @@
     self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
     self.titleLabel.textColor = UIColor.labelColor;
+    [self.titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                     forAxis:UILayoutConstraintAxisHorizontal];
     NSString *dName = ResolveDisplayNameHelper([NSString stringWithFormat:@"bid:%@", self.rule.bid], self.installedApps);
     if (dName.length == 0) dName = self.rule.displayName.length > 0 ? self.rule.displayName : self.rule.bid;
     self.titleLabel.text = dName;
@@ -77,6 +83,8 @@
     self.subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.subtitleLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     self.subtitleLabel.textColor = UIColor.secondaryLabelColor;
+    [self.subtitleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                        forAxis:UILayoutConstraintAxisHorizontal];
     self.subtitleLabel.text = self.rule.bid;
     [self addSubview:self.subtitleLabel];
 
@@ -84,6 +92,8 @@
     self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.statusLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
     self.statusLabel.textColor = UIColor.secondaryLabelColor;
+    [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                      forAxis:UILayoutConstraintAxisHorizontal];
     [self addSubview:self.statusLabel];
 
     [NSLayoutConstraint activateConstraints:@[
@@ -817,16 +827,24 @@
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     title.textColor = UIColor.labelColor;
+    [title setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                           forAxis:UILayoutConstraintAxisHorizontal];
     title.text = @"启用后台定时清理";
 
     UILabel *sub = [UILabel new];
     sub.translatesAutoresizingMaskIntoConstraints = NO;
     sub.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
     sub.textColor = UIColor.secondaryLabelColor;
+    [sub setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                         forAxis:UILayoutConstraintAxisHorizontal];
     sub.text = @"关闭后功能停止，规则保留";
 
     self.masterSwitch = [UISwitch new];
     self.masterSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.masterSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                       forAxis:UILayoutConstraintAxisHorizontal];
+    [self.masterSwitch setContentHuggingPriority:UILayoutPriorityRequired
+                                         forAxis:UILayoutConstraintAxisHorizontal];
     self.masterSwitch.on = self.config ? self.config.isGlobalEnabled : YES;
     [self.masterSwitch addTarget:self action:@selector(masterSwitchToggled:) forControlEvents:UIControlEventValueChanged];
 
@@ -874,6 +892,8 @@
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     title.textColor = UIColor.labelColor;
+    [title setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                           forAxis:UILayoutConstraintAxisHorizontal];
     title.text = @"清理已冻结进程";
 
     UILabel *sub = [UILabel new];
@@ -881,10 +901,18 @@
     sub.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
     sub.textColor = UIColor.secondaryLabelColor;
     sub.numberOfLines = 0;
+    [sub setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                         forAxis:UILayoutConstraintAxisHorizontal];
+    [sub setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                         forAxis:UILayoutConstraintAxisVertical];
     sub.text = @"关闭（默认）时跳过 75 档冷冻室闲置进程，避免浪费系统冻结开销";
 
     self.killFrozenSwitch = [UISwitch new];
     self.killFrozenSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.killFrozenSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                           forAxis:UILayoutConstraintAxisHorizontal];
+    [self.killFrozenSwitch setContentHuggingPriority:UILayoutPriorityRequired
+                                             forAxis:UILayoutConstraintAxisHorizontal];
     self.killFrozenSwitch.on = self.config ? self.config.killFrozen : NO;
     [self.killFrozenSwitch addTarget:self action:@selector(killFrozenSwitchToggled:) forControlEvents:UIControlEventValueChanged];
 
@@ -905,7 +933,7 @@
 
         [sub.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:2],
         [sub.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12],
-        [sub.trailingAnchor constraintLessThanOrEqualToAnchor:self.killFrozenSwitch.leadingAnchor constant:-12],
+        [sub.trailingAnchor constraintEqualToAnchor:self.killFrozenSwitch.leadingAnchor constant:-12],
         [sub.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
 
         [self.killFrozenSwitch.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],

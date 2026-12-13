@@ -304,7 +304,6 @@ static void reset_env(void) {
     g_bgkill_master = 1;
     g_bgkill_bandgate = 1;
     g_bgkill_kill_frozen = 0;
-    g_bgkill_first_load = 1;
     g_bgkill_cfg_file_absent = 1;
     g_bgkill_cfg_bad_count = 0;
 
@@ -1105,6 +1104,14 @@ static void test_app_source_anchors(void) {
               strstr(bm, "清理已冻结进程") != NULL &&
               strstr(bm, "!line.isKillFrozenLine") != NULL,
               "JPBgKillTabVC.m wires killFrozen switch UI and excludes line from empty-state count");
+        CHECK(strstr(bm, "[self.killFrozenSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired") != NULL &&
+              strstr(bm, "[self.killFrozenSwitch setContentHuggingPriority:UILayoutPriorityRequired") != NULL &&
+              strstr(bm, "[sub.trailingAnchor constraintEqualToAnchor:self.killFrozenSwitch.leadingAnchor constant:-12]") != NULL &&
+              strstr(bm, "[self.masterSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired") != NULL &&
+              strstr(bm, "[self.masterSwitch setContentHuggingPriority:UILayoutPriorityRequired") != NULL &&
+              strstr(bm, "[self.ruleSwitch setContentCompressionResistancePriority:UILayoutPriorityRequired") != NULL &&
+              strstr(bm, "[self.ruleSwitch setContentHuggingPriority:UILayoutPriorityRequired") != NULL,
+              "JPBgKillTabVC.m locks horizontal compression/hugging priorities on all card switches");
         CHECK(strstr(th, "BOOL currentMainOnly;") != NULL, "JPMainTabVC.h declares currentMainOnly");
         CHECK(strstr(tm, "mainonly=1") != NULL &&
               strstr(tm, "mainOnlySwitchToggled:") != NULL &&
