@@ -5442,6 +5442,27 @@ static uint64_t pulse_calc_cpu_ms(uint64_t cpu_start, uint64_t cpu_end) {
     return ms;
 }
 
+static int64_t jp_timespec_diff_ms(const struct timespec *start, const struct timespec *now) {
+    if (!start || !now) return 0;
+    int64_t diff_ms = (int64_t)(now->tv_sec - start->tv_sec) * 1000LL +
+                      (int64_t)(now->tv_nsec - start->tv_nsec) / 1000000LL;
+    return (diff_ms > 0) ? diff_ms : 0;
+}
+
+static int pulse_elapsed_sec_from_ms(int64_t elapsed_ms, int fallback_sec) {
+    if (elapsed_ms <= 0) {
+        return (fallback_sec > 0) ? fallback_sec : 1;
+    }
+    int64_t sec = (elapsed_ms + 500LL) / 1000LL;
+    if (sec < 1) sec = 1;
+    if (sec > 86400) sec = 86400;
+    return (int)sec;
+}
+
+static int pulse_sample_slot_match(int real_sec, int target_sec) {
+    return (real_sec >= target_sec && real_sec <= target_sec + 2);
+}
+
 static void self_lock_sync(int locked_now, time_t now_mono) {
     if (locked_now) {
         if (!g_self.locked_active) {
@@ -5903,8 +5924,14 @@ static void *pulse_worker_thread(void *arg) {
     uint64_t last_fp = fp0;
     int last_sec = 0;
 
+    struct timespec ts_arm;
+    clock_gettime(CLOCK_MONOTONIC, &ts_arm);
+
     for (int sec = 1; sec <= 60; sec++) {
         usleep(1000 * 1000);
+        struct timespec ts_loop;
+        clock_gettime(CLOCK_MONOTONIC, &ts_loop);
+        int real_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&ts_arm, &ts_loop), sec);
         if (jp_locked_now()) was_locked = 1;
 
         if (g_pulse_stop_requested) {
@@ -5923,7 +5950,7 @@ static void *pulse_worker_thread(void *arg) {
                 break;
             }
             /* 进程还活着但身份读取失败：按「不确定」处理，照常 restore，打 Warn PULSE_ID_UNKNOWN (A3 / Q1) */
-            JPLOG(JP_WARN, "PULSE_ID_UNKNOWN pid=%d t=%d", (int)pid, sec);
+            JPLOG(JP_WARN, "PULSE_ID_UNKNOWN pid=%d t=%d", (int)pid, real_sec);
             end_reason = "ABORT";
             should_restore = 1;
             break;
@@ -5952,23 +5979,23 @@ static void *pulse_worker_thread(void *arg) {
                 should_restore = 0;
                 break;
             }
-            JPLOG(JP_WARN, "PULSE_FP_FAIL pid=%d t=%d", (int)pid, sec);
+            JPLOG(JP_WARN, "PULSE_FP_FAIL pid=%d t=%d", (int)pid, real_sec);
             end_reason = "ABORT";
-            t_reach = sec;
+            t_reach = real_sec;
             should_restore = 1;
             break;
         }
 
         last_fp = cur_fp;
-        last_sec = sec;
+        last_sec = real_sec;
 
-        if (sec == 1) { fp1 = cur_fp; has_fp1 = 1; }  /* DIAG2: full 级采样用，无 DIAGLOG */
-        if (sec == 15) { fp15 = cur_fp; has_fp15 = 1; }
-        else if (sec == 30) { fp30 = cur_fp; has_fp30 = 1; }
-        else if (sec == 60) { fp60 = cur_fp; has_fp60 = 1; }
+        if (!has_fp1 && pulse_sample_slot_match(real_sec, 1)) { fp1 = cur_fp; has_fp1 = 1; }  /* DIAG2: full 级采样用，无 DIAGLOG */
+        if (!has_fp15 && pulse_sample_slot_match(real_sec, 15)) { fp15 = cur_fp; has_fp15 = 1; }
+        else if (!has_fp30 && pulse_sample_slot_match(real_sec, 30)) { fp30 = cur_fp; has_fp30 = 1; }
+        else if (!has_fp60 && pulse_sample_slot_match(real_sec, 60)) { fp60 = cur_fp; has_fp60 = 1; }
 
         JPLOG(JP_DEBUG, "t=%ds fp=%llu L=%llu (%.1f%%)",
-              sec, (unsigned long long)cur_fp, (unsigned long long)L,
+              real_sec, (unsigned long long)cur_fp, (unsigned long long)L,
               (double)cur_fp * 100.0 / (double)L);
 
         /* 卡 P-1 / 卡 P-2: 每秒在读 fp 之后调用一次 pulse_get_memlimit_props(pid) */
@@ -5980,7 +6007,7 @@ static void *pulse_worker_thread(void *arg) {
             ovr_read_fail++;
         } else if (loop_props.memlimit_inactive != expected_inactive) {
             /* v0.8.9 Build 34: 每次系统改写均刷新 ovr_t / fp_ovr（修复二次 OVERRIDDEN 遗留 t=1s 旧值误判） */
-            ovr_t = sec;
+            ovr_t = real_sec;
             ovr_val = loop_props.memlimit_inactive;
             ovr_attr = loop_props.memlimit_inactive_attr;
             fp_ovr = cur_fp;
@@ -6022,7 +6049,7 @@ static void *pulse_worker_thread(void *arg) {
                 JPLOG(JP_INFO, "TARGET_REACHED fp=%llu <= target=%llu",
                       (unsigned long long)cur_fp, (unsigned long long)pulse_target_mb);
                 end_reason = "TARGET_REACHED";
-                t_reach = sec;
+                t_reach = real_sec;
                 should_restore = 0;
                 break;
             }
@@ -6072,7 +6099,7 @@ static void *pulse_worker_thread(void *arg) {
                         }
                     }
                 }
-                JPLOG(JP_INFO, "PULSE_REASSERT ok=%d t=%d n=%d", reassert_ok, sec, reassert_count);
+                JPLOG(JP_INFO, "PULSE_REASSERT ok=%d t=%d n=%d", reassert_ok, real_sec, reassert_count);
                 diag_reassert_ok = reassert_ok;  /* DIAG2: 收尾统一输出 */
                 if (reassert_ok) {
                     reasserted_this_sec = 1;
@@ -6104,7 +6131,7 @@ static void *pulse_worker_thread(void *arg) {
          * UIKit 警告带）。一旦后台异常暴涨达到 95%×L，立即在触碰 100%×L 之前恢复原限额，
          * 从数学上杜绝越界触发 memorystatus_kill_hiwat_proc (highwater) 误杀保活 App。 */
         if (cur_fp * 100 >= (uint64_t)PULSE_GUARD_PCT * L) {
-            if (sec <= 1) {
+            if (real_sec <= 1) {
                 JPLOG(JP_WARN, "PULSE_ASSERT early_abort app=%s pid=%d fp=%llu fp0=%llu L=%llu",
                       bid, (int)pid, (unsigned long long)cur_fp,
                       (unsigned long long)fp0, (unsigned long long)L);
@@ -6112,7 +6139,7 @@ static void *pulse_worker_thread(void *arg) {
             JPLOG(JP_INFO, "ABORT guard95 fp=%llu L=%llu",
                   (unsigned long long)cur_fp, (unsigned long long)L);
             end_reason = "ABORT";
-            t_reach = sec;
+            t_reach = real_sec;
             should_restore = 1;
             break;
         }
@@ -6122,7 +6149,7 @@ static void *pulse_worker_thread(void *arg) {
             JPLOG(JP_INFO, "TARGET_REACHED fp=%llu <= target=%llu",
                   (unsigned long long)cur_fp, (unsigned long long)pulse_target_mb);
             end_reason = "TARGET_REACHED";
-            t_reach = sec;
+            t_reach = real_sec;
             should_restore = 1;
             break;
         }
@@ -6130,7 +6157,7 @@ static void *pulse_worker_thread(void *arg) {
         /* v0.8.9 Build 34/35 Stage-2 升级：t>=5s 仍活跃 (cpu_ms>0, 非 SUSPENDED) 且降幅 <=5MB，
          * 试探收紧至 90% CRITICAL (calc_pulse_limit_stage2)，仅写入并回读确认成功后置位 escalated=1（失败最多重试 3 次），严守 <95% 高水位护栏 */
         if (!escalated && escalate_attempts < 3 && loop_props_ok && !reasserted_this_sec &&
-            sec >= PULSE_ESCALATE_SEC && sec < 60 && cur_fp > pulse_target_mb) {
+            real_sec >= PULSE_ESCALATE_SEC && real_sec < 60 && cur_fp > pulse_target_mb) {
             int64_t cur_drop = (int64_t)fp0 - (int64_t)cur_fp;
             if (cur_drop <= 5) {
                 uint64_t esc_cpu = 0;
@@ -6168,7 +6195,7 @@ static void *pulse_worker_thread(void *arg) {
                                         L = L2;
                                         expected_inactive = (int32_t)L2;
                                         JPLOG(JP_INFO, "PULSE_ESCALATE app=%s pid=%d t=%d fp=%llu L=%llu",
-                                              bid, (int)pid, sec,
+                                              bid, (int)pid, real_sec,
                                               (unsigned long long)cur_fp, (unsigned long long)L2);
                                     }
                                 }
@@ -6179,7 +6206,7 @@ static void *pulse_worker_thread(void *arg) {
             }
         }
 
-        if (sec == 60) {
+        if (sec == 60 || real_sec >= 60) {
             end_reason = "WINDOW_END";
             should_restore = 1;
             break;
@@ -6254,13 +6281,20 @@ static void *pulse_worker_thread(void *arg) {
 
     int gone_post_restore = 0;
     int elapsed_post_restore = 0;
+    struct timespec ts_post_start;
+    clock_gettime(CLOCK_MONOTONIC, &ts_post_start);
 
     /* 提前结束 (TARGET_REACHED 或 ABORT) 时，restore 完成后继续只读采样到 60 秒 (C2-4 / Q4) */
     if ((strcmp(end_reason, "TARGET_REACHED") == 0 || strcmp(end_reason, "ABORT") == 0) &&
         t_reach > 0 && t_reach < 60 && !g_pulse_stop_requested) {
         for (int sec = t_reach + 1; sec <= 60; sec++) {
             usleep(1000 * 1000);
-            elapsed_post_restore++;
+            struct timespec ts_post_now;
+            clock_gettime(CLOCK_MONOTONIC, &ts_post_now);
+            int real_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&ts_arm, &ts_post_now), sec);
+            int post_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&ts_post_start, &ts_post_now),
+                                                     elapsed_post_restore + 1);
+            elapsed_post_restore = post_sec;
             if (g_pulse_stop_requested) break;
 
             proc_identity_t post_ident;
@@ -6285,9 +6319,11 @@ static void *pulse_worker_thread(void *arg) {
                 break;
             }
 
-            if (sec == 15) { fp15 = post_fp; has_fp15 = 1; }
-            else if (sec == 30) { fp30 = post_fp; has_fp30 = 1; }
-            else if (sec == 60) { fp60 = post_fp; has_fp60 = 1; }
+            if (!has_fp15 && pulse_sample_slot_match(real_sec, 15)) { fp15 = post_fp; has_fp15 = 1; }
+            else if (!has_fp30 && pulse_sample_slot_match(real_sec, 30)) { fp30 = post_fp; has_fp30 = 1; }
+            else if (!has_fp60 && pulse_sample_slot_match(real_sec, 60)) { fp60 = post_fp; has_fp60 = 1; }
+
+            if (real_sec >= 60) break;
         }
     }
 
@@ -6296,6 +6332,9 @@ static void *pulse_worker_thread(void *arg) {
         for (int psec = elapsed_post_restore; psec < 10; psec++) {
             if (g_pulse_stop_requested) break;
             usleep(1000 * 1000);
+            struct timespec ts_chk_now;
+            clock_gettime(CLOCK_MONOTONIC, &ts_chk_now);
+            int post_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&ts_post_start, &ts_chk_now), psec + 1);
             proc_identity_t post_chk;
             if (pulse_get_proc_identity(pid, &post_chk) != 0 ||
                 !pulse_compare_proc_identity(&ident, &post_chk)) {
@@ -6305,6 +6344,7 @@ static void *pulse_worker_thread(void *arg) {
                     break;
                 }
             }
+            if (post_sec >= 10) break;
         }
     }
 
@@ -6579,15 +6619,16 @@ static void *pulse_ctrl_worker_thread(void *arg) {
 
         struct timespec t_now;
         clock_gettime(CLOCK_MONOTONIC, &t_now);
-        int dt = (int)(t_now.tv_sec - t_start.tv_sec);
+        int real_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&t_start, &t_now), sec);
 
         uint64_t cur_fp = 0;
         int rerr = pulse_get_footprint_mb(pid, &cur_fp);
         if (rerr == 0) {
-            if (sec == 15 && abs(dt - 15) <= 2) { fp15 = cur_fp; has_fp15 = 1; }
-            else if (sec == 30 && abs(dt - 30) <= 2) { fp30 = cur_fp; has_fp30 = 1; }
-            else if (sec == 60 && abs(dt - 60) <= 2) { fp60 = cur_fp; has_fp60 = 1; }
+            if (!has_fp15 && pulse_sample_slot_match(real_sec, 15)) { fp15 = cur_fp; has_fp15 = 1; }
+            else if (!has_fp30 && pulse_sample_slot_match(real_sec, 30)) { fp30 = cur_fp; has_fp30 = 1; }
+            else if (!has_fp60 && pulse_sample_slot_match(real_sec, 60)) { fp60 = cur_fp; has_fp60 = 1; }
         }
+        if (real_sec >= 60) break;
     }
 
     /* 挂起检测：对照组采样结束时计算 CPU 差值 (C2-T / M1) */
@@ -9759,8 +9800,9 @@ static void jp_slow_apply_cfg_rules(int run_cfg_rules, pid_t pid, int32_t *cur_i
         if (!app_bid) {
             app_bid = app_bid_for_path(path);
         }
+        protected_entry_t *e = NULL;
         if (plist && nplist_io && *nplist_io < MAX_PROTECTED_LIST) {
-            protected_entry_t *e = &plist[(*nplist_io)++];
+            e = &plist[(*nplist_io)++];
             e->frag = frag; e->pid = pid; e->cur = cur; e->target = target;
             proc_label(path, e->label, sizeof(e->label));
             if (app_bid) {
@@ -9780,6 +9822,7 @@ static void jp_slow_apply_cfg_rules(int run_cfg_rules, pid_t pid, int32_t *cur_i
                 /* E1: 慢轮填充/刷新身份缓存（新建或已有条目） */
                 applied_fill_identity(applied_find(pid), path, frag, target, 0, app_bid);
                 act_log_success(ACT_KIND_RAISE, pid, path, frag, cur, target);
+                if (e) e->cur = target;
                 cur = target;
                 rst_update_cached_priority(pid, cur);
             } else {
@@ -9801,6 +9844,7 @@ static void jp_slow_apply_cfg_rules(int run_cfg_rules, pid_t pid, int32_t *cur_i
                     applied_fill_identity(applied_find(pid), path, frag, target, 0, app_bid);
                     JPLOG(JP_INFO, "%-6s pid=%d %s %s %d->%d ok",
                           "LOWER", (int)pid, proc_label_log(path), frag, (int)cur, (int)target);
+                    if (e) e->cur = target;
                     cur = target;
                     rst_update_cached_priority(pid, cur);
                 } else {
