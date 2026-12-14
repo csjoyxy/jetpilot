@@ -3093,6 +3093,12 @@ static time_t mono_now(void) {
     return ts.tv_sec;
 }
 
+static int64_t mono_ms_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
 /* E4: 启动探测单 pid 定向档位查询可用性（GET_PRIORITY_LIST, pid>0），决定快轮初始模式。
  * 运行时注入开关（真机验证/降级演练用）：
  *   JP_E4_PROBE_FAIL=1  模拟单 pid 查询不可用 → 快轮降级 LISTSCAN（验证 0→1）
@@ -4126,6 +4132,7 @@ typedef struct {
     int     appmon_in_fg;           /* 1: BKSApplicationStateMonitor 最新回报在前台 */
     time_t  appmon_bg_pending_mono; /* 已收到切后台推送、待 XNU 档位跌落 <100 的起点；0=无 */
     int     suspended_this_bg;      /* 1: 本后台段已确认内核挂起 (0x1)，跳过 pulse 并关快轮门控 */
+    int     below_target_this_bg;   /* 1: 本后台段已确认 fp<=target，关闭 5s 门控防空转（不阻断慢轮） */
 } pulse_app_state_t;
 
 #define PULSE_CTRL_APP_DAYMAX    10
@@ -4587,9 +4594,11 @@ static int pulse_check_candidate(const pulse_rule_t *rule, pulse_app_state_t *st
     }
     if (out_fp) *out_fp = fp_mb;
     if (fp_mb <= (uint64_t)rule->target_mb) {
+        st->below_target_this_bg = 1;
         diag_skip_note(dbid, dseq, DSK_FP_BELOW_TARGET, drnd, delp, (int)cur);
         return 0;
     }
+    st->below_target_this_bg = 0;
 
     /* 条件 6 (v0.8.8 BL-016): 超过重启阈值不再跳过 pulse —— 重启规则仍独立兜底。
      * 修法二选一已定：采用「逐点普通 JPLOG(bid/pid/band/fp/thr)」，
@@ -6827,6 +6836,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             st->ctrl_this_bg = 0;
             st->pulse_late_this_bg = 0;
             st->suspended_this_bg = 0;
+            st->below_target_this_bg = 0;
             st->diag_round = 0;
             st->diag_first_observe_s = -1;
             st->diag_gate_t_s = -1;
@@ -6860,6 +6870,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             st->ctrl_this_bg = 0;
             st->pulse_late_this_bg = 0;
             st->suspended_this_bg = 0;
+            st->below_target_this_bg = 0;
             st->diag_round = 0;             /* DIAG2: 内存观测字段清零 */
             st->diag_first_observe_s = -1;
             st->diag_gate_t_s = -1;
@@ -6900,6 +6911,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             st->ctrl_this_bg = 0;
             st->pulse_late_this_bg = 0;
             st->suspended_this_bg = 0;
+            st->below_target_this_bg = 0;
             st->diag_round = 0;             /* DIAG2 */
             st->diag_first_observe_s = -1;
             st->diag_gate_t_s = -1;
@@ -6915,6 +6927,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             st->ctrl_this_bg = 0;
             st->pulse_late_this_bg = 0;
             st->suspended_this_bg = 0;
+            st->below_target_this_bg = 0;
             st->diag_round = 0;             /* DIAG2 */
             st->diag_first_observe_s = -1;
             st->diag_gate_t_s = -1;
@@ -6930,6 +6943,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
                 st->ctrl_this_bg = 0;
                 st->pulse_late_this_bg = 0;
                 st->suspended_this_bg = 0;
+                st->below_target_this_bg = 0;
                 st->appmon_in_fg = 0;
                 st->appmon_bg_pending_mono = 0;
                 /* DIAG2: 新后台段：段序号+1，round 归零，band_in 快照，首观测=0 */
@@ -6943,6 +6957,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
                 st->in_bg = 1;
                 st->pulse_late_this_bg = 0;
                 st->suspended_this_bg = 0;
+                st->below_target_this_bg = 0;
                 st->appmon_in_fg = 0;
                 st->appmon_bg_pending_mono = 0;
                 /* v0.8.6 B0: bg_lag 由 first_bg_seen-last_fg_seen 得出，不再受 15s
@@ -6983,6 +6998,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
             st->bg_lag_max = -1;         /* v0.8.6 B0 */
             st->pulse_late_this_bg = 0;
             st->suspended_this_bg = 0;
+            st->below_target_this_bg = 0;
             st->diag_round = 0;             /* DIAG2 */
             st->diag_first_observe_s = -1;
             st->diag_gate_t_s = -1;
@@ -7186,7 +7202,7 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
         int app_same_day = (st->day_date[0] != '\0' && strcmp(st->day_date, today_str) == 0);
         int eff_restore_tripped = app_same_day ? st->restore_tripped_today : 0;
         if (st->pulsed_this_bg || st->ctrl_this_bg || st->pulse_late_this_bg ||
-            st->suspended_this_bg || eff_restore_tripped) {
+            st->suspended_this_bg || st->below_target_this_bg || eff_restore_tripped) {
             st->appmon_bg_pending_mono = 0;
             continue;
         }
@@ -7282,6 +7298,127 @@ static int pulse_fast_gate_open(time_t now_mono) {
     int open = 0;
     (void)pulse_next_wait_ms(now_mono, 60, &open, NULL);
     return open;
+}
+
+/* 门控快轮 O(1) 单 PID 直查：
+ * 仅在 FAST_MODE_PID1 + APPMON 启用下尝试，对已跟踪的主进程 PID 直接查询 band/state/path；
+ * 任一失败、ESRCH、bid 失配（PID 复用）或存在未知 PID 的新退后台候选时 fail-closed 返回 -1 回退全表。 */
+static int pulse_fast_gate_try_direct(void) {
+    if (g_fast_mode != FAST_MODE_PID1 || !g_appmon_active ||
+        g_pulse_cfg_file_absent || g_npulse_rules <= 0) {
+        return -1;
+    }
+
+    typedef struct {
+        pid_t pid;
+        char  bid[128];
+    } jp_pulse_gate_probe_t;
+    jp_pulse_gate_probe_t probes[PULSE_MAX_RULES + PULSE_MAX_QUEUE];
+    int nprobes = 0;
+    int need_fallback = 0;
+
+    pthread_mutex_lock(&s_pulse_mutex);
+    for (int i = 0; i < g_npulse_rules; i++) {
+        if (!g_pulse_rules[i].enabled) continue;
+        const char *bid = g_pulse_rules[i].bid;
+        pulse_app_state_t *st = NULL;
+        for (int s = 0; s < g_npulse_app_states; s++) {
+            if (strcmp(g_pulse_app_states[s].bid, bid) == 0) {
+                st = &g_pulse_app_states[s];
+                break;
+            }
+        }
+        if (!st || st->tracked_pid <= 0) {
+            if (st && (st->appmon_bg_pending_mono > 0 || st->in_bg)) {
+                need_fallback = 1;
+                break;
+            }
+            continue;
+        }
+        int dup = 0;
+        for (int k = 0; k < nprobes; k++) {
+            if (probes[k].pid == st->tracked_pid) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup && nprobes < (int)(sizeof(probes) / sizeof(probes[0]))) {
+            probes[nprobes].pid = st->tracked_pid;
+            rst_str_copy(probes[nprobes].bid, sizeof(probes[nprobes].bid), bid);
+            nprobes++;
+        }
+    }
+    if (!need_fallback) {
+        for (int q = 0; q < g_npulse_queue; q++) {
+            pid_t qpid = g_pulse_queue[q].pid;
+            if (qpid <= 0) {
+                need_fallback = 1;
+                break;
+            }
+            int dup = 0;
+            for (int k = 0; k < nprobes; k++) {
+                if (probes[k].pid == qpid) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup && nprobes < (int)(sizeof(probes) / sizeof(probes[0]))) {
+                probes[nprobes].pid = qpid;
+                rst_str_copy(probes[nprobes].bid, sizeof(probes[nprobes].bid), g_pulse_queue[q].bid);
+                nprobes++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&s_pulse_mutex);
+
+    if (need_fallback || nprobes <= 0) {
+        return -1;
+    }
+
+    memorystatus_priority_entry_t mini_list[PULSE_MAX_RULES + PULSE_MAX_QUEUE];
+    rst_app_proc_t mini_procs[PULSE_MAX_RULES + PULSE_MAX_QUEUE];
+    int n_valid = 0;
+
+    for (int i = 0; i < nprobes; i++) {
+        pid_t p = probes[i].pid;
+        int32_t prio = -1;
+        uint32_t state = 0;
+        if (jp_read_current_entry(p, &prio, &state) != 0) {
+            return -1;
+        }
+        char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        g_self.n_pidpath++;
+        if (proc_pidpath(p, path, sizeof(path)) <= 0 || !memp_is_main_app_binary(path)) {
+            return -1;
+        }
+        const char *actual_bid = app_bid_for_path(path);
+        if (!actual_bid || strcmp(actual_bid, probes[i].bid) != 0) {
+            return -1;
+        }
+        memset(&mini_list[n_valid], 0, sizeof(mini_list[n_valid]));
+        mini_list[n_valid].pid = p;
+        mini_list[n_valid].priority = prio;
+        mini_list[n_valid].state = state;
+
+        memset(&mini_procs[n_valid], 0, sizeof(mini_procs[n_valid]));
+        mini_procs[n_valid].pid = p;
+        mini_procs[n_valid].priority = prio;
+        mini_procs[n_valid].state = state;
+        rst_str_copy(mini_procs[n_valid].path, sizeof(mini_procs[n_valid].path), path);
+        rst_str_copy(mini_procs[n_valid].bid, sizeof(mini_procs[n_valid].bid), actual_bid);
+        n_valid++;
+    }
+    if (n_valid <= 0) return -1;
+
+    rst_app_procs_invalidate();
+    s_napp_procs = 0;
+    s_app_proc_epoch = s_round_epoch;
+    for (int i = 0; i < n_valid && s_napp_procs < RST_MAX_TRACKED_APPS; i++) {
+        s_app_procs[s_napp_procs++] = mini_procs[i];
+    }
+    pulse_round(mini_list, n_valid);
+    rst_app_procs_invalidate();
+    return 0;
 }
 
 /* P1-1: 是否存在启用的 pulse 规则；仅主线程调用（与 pulse 规则数组访问约定一致） */
@@ -7922,6 +8059,7 @@ static void rst_ensure_app_procs(memorystatus_priority_entry_t *list, int count)
             pid_t pid = list[i].pid;
             if (pid <= 0) continue;
             char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+            g_self.n_pidpath++;
             if (proc_pidpath(pid, path, sizeof(path)) <= 0) continue;
             if (!memp_is_main_app_binary(path)) continue;
             const char *bid = app_bid_for_path(path);
@@ -9263,8 +9401,11 @@ static void appmon_close_pipe(void) {
     if (g_appmon_pipe[1] >= 0) { close(g_appmon_pipe[1]); g_appmon_pipe[1] = -1; }
 }
 
+static void appmon_reset_prev_states(void);
+
 static void appmon_init(void) {
     g_appmon_active = 0;
+    appmon_reset_prev_states();
 #ifndef __BLOCKS__
     (void)appmon_on_bks_info;
     return;
@@ -9480,6 +9621,81 @@ static int appmon_is_slow_bgkill_only(const char *bid) {
     return 1;
 }
 
+typedef struct {
+    char     bid[128];
+    pid_t    pid;
+    uint32_t state;
+} appmon_prev_state_t;
+
+static appmon_prev_state_t s_appmon_prev_states[APPMON_LOG_SLOTS];
+static int                 s_nappmon_prev_states = 0;
+static int                 s_appmon_last_need_fast = 0;
+
+static void appmon_reset_prev_states(void) {
+    memset(s_appmon_prev_states, 0, sizeof(s_appmon_prev_states));
+    s_nappmon_prev_states = 0;
+    s_appmon_last_need_fast = 0;
+}
+
+static uint32_t appmon_prev_state_swap(const char *bid, pid_t pid, uint32_t new_state) {
+    if (!bid || bid[0] == '\0' || pid <= 0) return 0;
+    int idx = -1;
+    for (int i = 0; i < s_nappmon_prev_states; i++) {
+        if (s_appmon_prev_states[i].pid == pid &&
+            strcmp(s_appmon_prev_states[i].bid, bid) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    uint32_t prev = (idx >= 0) ? s_appmon_prev_states[idx].state : 0;
+    if (new_state == 0) {
+        if (idx >= 0) {
+            for (int j = idx; j + 1 < s_nappmon_prev_states; j++) {
+                s_appmon_prev_states[j] = s_appmon_prev_states[j + 1];
+            }
+            s_nappmon_prev_states--;
+        }
+        return prev;
+    }
+    if (idx >= 0) {
+        s_appmon_prev_states[idx].state = new_state;
+        if (idx + 1 < s_nappmon_prev_states) {
+            appmon_prev_state_t tmp = s_appmon_prev_states[idx];
+            memmove(&s_appmon_prev_states[idx], &s_appmon_prev_states[idx + 1],
+                    (size_t)(s_nappmon_prev_states - 1 - idx) * sizeof(tmp));
+            s_appmon_prev_states[s_nappmon_prev_states - 1] = tmp;
+        }
+    } else {
+        if (s_nappmon_prev_states >= APPMON_LOG_SLOTS) {
+            memmove(&s_appmon_prev_states[0], &s_appmon_prev_states[1],
+                    (size_t)(APPMON_LOG_SLOTS - 1) * sizeof(s_appmon_prev_states[0]));
+            s_nappmon_prev_states = APPMON_LOG_SLOTS - 1;
+        }
+        appmon_prev_state_t *slot = &s_appmon_prev_states[s_nappmon_prev_states++];
+        rst_str_copy(slot->bid, sizeof(slot->bid), bid);
+        slot->pid = pid;
+        slot->state = new_state;
+    }
+    return prev;
+}
+
+static int appmon_bid_has_cfg_rule(const char *bid) {
+    if (!bid || bid[0] == '\0') return 0;
+    for (int i = 0; i < g_nprotect; i++) {
+        if (g_protect[i].is_bid && strncmp(g_protect[i].frag, "bid:", 4) == 0 &&
+            strcmp(g_protect[i].frag + 4, bid) == 0) {
+            return 1;
+        }
+    }
+    for (int i = 0; i < g_ndemote; i++) {
+        if (g_demote[i].is_bid && strncmp(g_demote[i].frag, "bid:", 4) == 0 &&
+            strcmp(g_demote[i].frag + 4, bid) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void appmon_apply_single_event(const appmon_event_t *ev, const char *today_str,
                                       int from_seed, int *need_bg_scan_io) {
     if (!ev || ev->bid[0] == '\0') return;
@@ -9497,6 +9713,7 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
     }
 
     if (ev->state == JP_BKS_STATE_FOREGROUND && ev->pid > 0) {
+        (void)appmon_prev_state_swap(ev->bid, ev->pid, ev->state);
         /* 1. bgkill: 毫秒级闩锁 ever_fg=1，即使点开 0.3 秒划走也不漏记 */
         if (!g_bgkill_cfg_file_absent && g_bgkill_master) {
             for (int i = 0; i < g_nbgkill_rules; i++) {
@@ -9543,6 +9760,7 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
                         pst->ctrl_this_bg = 0;
                         pst->pulse_late_this_bg = 0;
                         pst->suspended_this_bg = 0;
+                        pst->below_target_this_bg = 0;
                         pst->diag_round = 0;
                         pst->diag_first_observe_s = -1;
                         pst->diag_gate_t_s = -1;
@@ -9575,6 +9793,7 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
         }
     } else if ((ev->state == JP_BKS_STATE_BG_RUNNING ||
                 ev->state == JP_BKS_STATE_BG_SUSPENDED) && ev->pid > 0) {
+        uint32_t prev_st = appmon_prev_state_swap(ev->bid, ev->pid, ev->state);
         if (!from_seed && need_bg_scan_io) {
             if (appmon_is_slow_bgkill_only(ev->bid)) {
                 bgkill_rule_state_t *bst = bgkill_get_rule_state(ev->bid);
@@ -9584,7 +9803,16 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
                     bst->bg_rounds = 1;
                 }
             } else {
-                *need_bg_scan_io = 1;
+                int already_bg = (prev_st == JP_BKS_STATE_BG_RUNNING ||
+                                  prev_st == JP_BKS_STATE_BG_SUSPENDED);
+                applied_t *ap = applied_find(ev->pid);
+                int tracked_cfg = (ap != NULL && ap->has_identity);
+                int needs_cfg_discover = (!tracked_cfg && appmon_bid_has_cfg_rule(ev->bid));
+                if (!already_bg || needs_cfg_discover) {
+                    *need_bg_scan_io = 1;
+                } else {
+                    s_appmon_last_need_fast = 1;
+                }
             }
         }
         if (!g_pulse_cfg_file_absent && g_npulse_rules > 0 && !from_seed) {
@@ -9599,11 +9827,13 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
                             pst->first_bg_seen_mono = ev->mono;
                             pst->appmon_bg_pending_mono = ev->mono;
                             pst->suspended_this_bg = 0;
+                            pst->below_target_this_bg = 0;
                         } else if (!pst->in_bg) {
                             if (pst->tracked_pid == ev->pid && pst->first_bg_seen_mono <= 0) {
                                 pst->first_bg_seen_mono = ev->mono;
                             }
                             pst->appmon_bg_pending_mono = ev->mono;
+                            pst->below_target_this_bg = 0;
                         }
                         pst->appmon_in_fg = 0;
                     }
@@ -9613,12 +9843,25 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
             pthread_mutex_unlock(&s_pulse_mutex);
         }
     } else if (ev->state == JP_BKS_STATE_TERMINATED) {
+        if (ev->pid > 0) {
+            (void)appmon_prev_state_swap(ev->bid, ev->pid, 0);
+        } else {
+            for (int k = s_nappmon_prev_states - 1; k >= 0; k--) {
+                if (strcmp(s_appmon_prev_states[k].bid, ev->bid) == 0) {
+                    for (int j = k; j + 1 < s_nappmon_prev_states; j++) {
+                        s_appmon_prev_states[j] = s_appmon_prev_states[j + 1];
+                    }
+                    s_nappmon_prev_states--;
+                }
+            }
+        }
         if (!g_pulse_cfg_file_absent && g_npulse_rules > 0) {
             pthread_mutex_lock(&s_pulse_mutex);
             for (int i = 0; i < g_npulse_app_states; i++) {
                 if (strcmp(g_pulse_app_states[i].bid, ev->bid) == 0) {
                     g_pulse_app_states[i].appmon_in_fg = 0;
                     g_pulse_app_states[i].appmon_bg_pending_mono = 0;
+                    g_pulse_app_states[i].below_target_this_bg = 0;
                     break;
                 }
             }
@@ -9627,8 +9870,10 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
     }
 }
 
-static int appmon_drain_events(int *need_bg_scan_out) {
+static int appmon_drain_events_ex(int *need_bg_scan_out, int *need_fast_reassert_out) {
     if (need_bg_scan_out) *need_bg_scan_out = 0;
+    if (need_fast_reassert_out) *need_fast_reassert_out = 0;
+    s_appmon_last_need_fast = 0;
     if (!g_appmon_active) return 0;
 
     appmon_event_t batch[APPMON_RING_CAP];
@@ -9655,7 +9900,12 @@ static int appmon_drain_events(int *need_bg_scan_out) {
         appmon_apply_single_event(&batch[i], today_str, 0, &need_bg);
     }
     if (need_bg_scan_out) *need_bg_scan_out = need_bg;
+    if (need_fast_reassert_out) *need_fast_reassert_out = s_appmon_last_need_fast;
     return (int)n;
+}
+
+static inline int appmon_drain_events(int *need_bg_scan_out) {
+    return appmon_drain_events_ex(need_bg_scan_out, NULL);
 }
 
 static void appmon_add_unique_bid(char list[][128], int *cnt_io, const char *bid) {
@@ -9966,6 +10216,30 @@ static int jp_flock_ex_nb_retry(int lock_fd, int max_retries, useconds_t interva
     return -1;
 }
 
+static int jp_appmon_lightweight_eligible(int slow_round_now, int prev_appmon_woke,
+                                          int prev_lock_woke, int appmon_need_fast,
+                                          int config_changed, int diag_changed,
+                                          int handle_bands_req,
+                                          int64_t next_timer_due_ms, int64_t now_ms) {
+    return (!slow_round_now && prev_appmon_woke && !prev_lock_woke &&
+            !appmon_need_fast && !config_changed && !diag_changed &&
+            !handle_bands_req && next_timer_due_ms > 0 && now_ms < next_timer_due_ms);
+}
+
+static int jp_calc_resume_wait_ms(int64_t next_timer_due_ms, int64_t now_ms,
+                                  int pulse_wait_ms, int prev_wait_reason,
+                                  int cur_wait_reason) {
+    if (prev_wait_reason != JP_WAIT_REASON_NORMAL &&
+        cur_wait_reason == JP_WAIT_REASON_NORMAL) {
+        return (pulse_wait_ms > 0) ? pulse_wait_ms : 1;
+    }
+    int64_t rem = next_timer_due_ms - now_ms;
+    if (rem < 1) rem = 1;
+    if (rem > (int64_t)pulse_wait_ms && pulse_wait_ms > 0) rem = pulse_wait_ms;
+    if (rem > 600000) rem = 600000;
+    return (int)rem;
+}
+
 int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         if (argv[i] && strcmp(argv[i], "--probe") == 0) {
@@ -10069,6 +10343,7 @@ int main(int argc, char *argv[]) {
     int prev_appmon_woke = 0;
     int prev_wait_reason = JP_WAIT_REASON_NORMAL;
     int prev_cfg_missing = 0;
+    int64_t next_timer_due_ms = 0;
 
     while (!should_stop()) {
         /* v0.8.6 C3: 每轮推进 epoch；上轮缓存自动失效，rst_ensure_app_procs
@@ -10081,7 +10356,8 @@ int main(int argc, char *argv[]) {
         bgkill_load_config();
 
         int appmon_need_bg_scan = 0;
-        int appmon_events = appmon_drain_events(&appmon_need_bg_scan);
+        int appmon_need_fast_reassert = 0;
+        int appmon_events = appmon_drain_events_ex(&appmon_need_bg_scan, &appmon_need_fast_reassert);
 
         char bands_token[128] = {0};
         int handle_bands_req = 0;
@@ -10154,6 +10430,37 @@ int main(int argc, char *argv[]) {
             have_pending_wake = 0;
         }
 
+        int pulse_gate_active = 0;   /* D-003: 本轮门控是否打开（用于约束下一次唤醒间隔） */
+        int lightweight_appmon = jp_appmon_lightweight_eligible(
+            slow_round_now, prev_appmon_woke, prev_lock_woke,
+            appmon_need_fast_reassert || appmon_need_bg_scan,
+            config_changed, diag_changed, handle_bands_req,
+            next_timer_due_ms, mono_ms_now());
+        if (lightweight_appmon) {
+            appmon_sync_rules();
+            int base_secs = jp_locked_now() ? jp_locked_backoff_secs(g_locked_passes) : g_interval;
+            int wait_reason = JP_WAIT_REASON_NORMAL;
+            int pulse_wait_ms = pulse_next_wait_ms(mono_now(), base_secs, &pulse_gate_active, &wait_reason);
+            int64_t now_ms_lw = mono_ms_now();
+            int wait_ms = jp_calc_resume_wait_ms(next_timer_due_ms, now_ms_lw, pulse_wait_ms,
+                                                 prev_wait_reason, wait_reason);
+            if (prev_wait_reason != JP_WAIT_REASON_NORMAL &&
+                wait_reason == JP_WAIT_REASON_NORMAL) {
+                next_timer_due_ms = now_ms_lw + (int64_t)wait_ms;
+            }
+            if (should_stop() || g_got_sigterm) break;
+            int appmon_woke = 0;
+            int lock_woke = 0;
+            wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke);
+            self_lock_sync(jp_locked_now(), mono_now());
+            have_pending_wake = 1;
+            prev_lock_woke = lock_woke;
+            prev_appmon_woke = appmon_woke;
+            prev_wait_reason = wait_reason;
+            prev_cfg_missing = cfg_missing_now;
+            continue;
+        }
+
         int slow_actions = 0;              /* E2: 本轮 RAISE/LOWER/DEMOTE/RETURN 成功次数 */
         unsigned long creates_before = g_applied_creates;
 
@@ -10163,7 +10470,6 @@ int main(int argc, char *argv[]) {
         protected_entry_t dlist[MAX_PROTECTED_LIST];
         int ndlist = 0;
         int fast_round_actions = 0;
-        int pulse_gate_active = 0;   /* D-003: 本轮门控是否打开（用于约束下一次唤醒间隔） */
 
         int run_cfg_rules = (!cfg_missing_now || g_config_ever_loaded);
 
@@ -10174,28 +10480,32 @@ int main(int argc, char *argv[]) {
                 fast_round_actions = fast_round();
             }
             appmon_sync_rules();
-            /* D-003 (F1): 门控打开才临时恢复全表，仅跑 pulse 状态推进/候选评估。
+            /* D-003 (F1): 门控打开才推进 pulse 状态/候选评估：优先 O(1) 单 PID 直查，失败再回退全表 get_list()。
              * 拿不到全表时按 S12 用 NULL 调用（pulse_round 安全跳过且不清状态）；
              * 连续 3 次失败回退 LEGACY（每轮慢轮），与 E4 慢轮兜底一致。 */
             pulse_gate_active = pulse_fast_gate_open(now_mono_start);
             if (pulse_gate_active) {
-                int pulse_count = 0;
-                memorystatus_priority_entry_t *pulse_list = get_list(&pulse_count);
-                if (pulse_list) {
-                    /* P0 修复（保留）+ v0.8.6 C3: 门控快轮不经过 restart_round，
-                     * 必须显式 bump epoch 使上轮缓存失效，否则会把已回前台 App
-                     * 误判后台并触发 pulse。 */
-                    rst_app_procs_invalidate();
-                    pulse_round(pulse_list, pulse_count);
-                    rst_app_procs_invalidate();
-                    free(pulse_list);
+                if (pulse_fast_gate_try_direct() == 0) {
                     g_fast_pulse_list_fail_streak = 0;
                 } else {
-                    pulse_round(NULL, 0);
-                    if (++g_fast_pulse_list_fail_streak >= 3 && !g_fast_mode_env_forced &&
-                        g_fast_mode != FAST_MODE_LEGACY) {
-                        g_fast_mode = FAST_MODE_LEGACY;
-                        JPLOG(JP_WARN, "%-6s fast_pulse_list_fail x3 -> legacy full-scan", "E4");
+                    int pulse_count = 0;
+                    memorystatus_priority_entry_t *pulse_list = get_list(&pulse_count);
+                    if (pulse_list) {
+                        /* P0 修复（保留）+ v0.8.6 C3: 门控快轮不经过 restart_round，
+                         * 必须显式 bump epoch 使上轮缓存失效，否则会把已回前台 App
+                         * 误判后台并触发 pulse。 */
+                        rst_app_procs_invalidate();
+                        pulse_round(pulse_list, pulse_count);
+                        rst_app_procs_invalidate();
+                        free(pulse_list);
+                        g_fast_pulse_list_fail_streak = 0;
+                    } else {
+                        pulse_round(NULL, 0);
+                        if (++g_fast_pulse_list_fail_streak >= 3 && !g_fast_mode_env_forced &&
+                            g_fast_mode != FAST_MODE_LEGACY) {
+                            g_fast_mode = FAST_MODE_LEGACY;
+                            JPLOG(JP_WARN, "%-6s fast_pulse_list_fail x3 -> legacy full-scan", "E4");
+                        }
                     }
                 }
             }
@@ -10426,6 +10736,7 @@ int main(int argc, char *argv[]) {
         g_locked_passes = jp_locked_backoff_next_passes(g_locked_passes, g_locked, wait_reason);
         int appmon_woke = 0;
         int lock_woke = 0;
+        next_timer_due_ms = mono_ms_now() + (int64_t)wait_ms;
         wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke);
         self_lock_sync(jp_locked_now(), mono_now());
         have_pending_wake = 1;
