@@ -624,13 +624,16 @@ static void test_appmon_3tier_and_resume(void) {
     CHECK(appmon_drain_events_ex(&need_bg, &need_fast) == 1 && need_bg == 1 && need_fast == 0,
           "untracked protect app 4->2 keeps Tier 2 slow scan until tracked");
 
-    /* Pulse-only app: 8->4 Tier 2, then 4->2 Tier 1 (not in g_protect/g_demote) */
+    /* Pulse-only app: untracked 8->4 is Tier 2; tracked 8->4 & 4->2 route to Tier 1 in FAST_MODE_PID1 */
+    push_appmon_event("com.pulse.app", 2099, JP_BKS_STATE_BG_RUNNING, mono + 6);
+    CHECK(appmon_drain_events_ex(&need_bg, &need_fast) == 1 && need_bg == 1 && need_fast == 0,
+          "untracked pulse app ->4 is Tier 2");
     push_appmon_event("com.pulse.app", 2003, JP_BKS_STATE_FOREGROUND, mono + 6);
     CHECK(appmon_drain_events_ex(&need_bg, &need_fast) == 1 && need_bg == 0 && need_fast == 0,
           "pulse app FG is Tier 0");
     push_appmon_event("com.pulse.app", 2003, JP_BKS_STATE_BG_RUNNING, mono + 7);
-    CHECK(appmon_drain_events_ex(&need_bg, &need_fast) == 1 && need_bg == 1 && need_fast == 0,
-          "pulse app 8->4 is Tier 2");
+    CHECK(appmon_drain_events_ex(&need_bg, &need_fast) == 1 && need_bg == 0 && need_fast == 1,
+          "tracked pulse app 8->4 routes to Tier 1 in FAST_MODE_PID1");
     push_appmon_event("com.pulse.app", 2003, JP_BKS_STATE_BG_SUSPENDED, mono + 8);
     CHECK(appmon_drain_events_ex(&need_bg, &need_fast) == 1 && need_bg == 0 && need_fast == 1,
           "pulse app 4->2 is Tier 1");

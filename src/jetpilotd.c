@@ -4795,6 +4795,23 @@ typedef struct {
 #define PULSE_MAX_QUEUE 32
 static pulse_queue_entry_t g_pulse_queue[PULSE_MAX_QUEUE];
 static int g_npulse_queue = 0;
+/* v0.9.5: 供 pulse_worker_thread 无锁原子读取队列是否非空，避免直接读 g_npulse_queue 触发数据竞争 */
+static _Atomic int g_pulse_queue_nonempty = 0;
+
+static inline void pulse_queue_sync_nonempty(void) {
+    atomic_store_explicit(&g_pulse_queue_nonempty, (g_npulse_queue > 0) ? 1 : 0,
+                          memory_order_release);
+}
+
+/* v0.9.5: TARGET_REACHED / ABORT 后强制保底 10s 存活监控 (elapsed_post_restore < 10)；
+ * 满 10s 后，若队列有其他 App 等候执行 pulse 或处于日常 DIAG_OFF 模式，提前交出 worker，
+ * 避免阻塞后续排队 App（如拼多多堵微信 15s）及白烧 1Hz 只读采样 CPU。 */
+static inline int jp_pulse_post_restore_should_yield(int elapsed_post_restore,
+                                                     int queue_nonempty,
+                                                     int diag_lv) {
+    if (elapsed_post_restore < 10) return 0;
+    return (queue_nonempty || diag_lv == DIAG_OFF) ? 1 : 0;
+}
 
 /* H1 并发原子性：in_progress/pid/running 全部原子化。
  * running 是 worker 完成的唯一权威信号：worker 先清逻辑态，最后
@@ -4813,6 +4830,7 @@ static void pulse_queue_remove_at(int idx) {
         g_pulse_queue[i] = g_pulse_queue[i + 1];
     }
     g_npulse_queue--;
+    pulse_queue_sync_nonempty();
 }
 
 static void pulse_sort_queue(void) {
@@ -6333,6 +6351,12 @@ static void *pulse_worker_thread(void *arg) {
             else if (!has_fp60 && pulse_sample_slot_match(real_sec, 60)) { fp60 = post_fp; has_fp60 = 1; }
 
             if (real_sec >= 60) break;
+            if (jp_pulse_post_restore_should_yield(
+                    elapsed_post_restore,
+                    atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire),
+                    diag_level_now())) {
+                break;
+            }
         }
     }
 
@@ -7035,6 +7059,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
                 qe->bg_lag = st->bg_lag;
                 qe->bg_lag_max = st->bg_lag_max;   /* v0.8.6 B0 */
                 qe->locked = jp_locked_now();
+                pulse_queue_sync_nonempty();
             } else {
                 /* DIAG2: 已在队列或队列满；只加日志，入队行为不变 */
                 diag_skip_note(rule->bid, st->diag_bg_seq, DSK_QUEUE_FULL,
@@ -7269,19 +7294,30 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
                 st->diag_gate_t_s = elapsed;
             }
             open = 1;
-            int gate_cap_ms = PULSE_FAST_GATE_POLL_SEC * 1000;
-            if (wait_ms > gate_cap_ms) wait_ms = gate_cap_ms;
-
             time_t delay_elapsed = elapsed;
             if (st->last_fg_seen_mono > 0 && st->first_bg_seen_mono >= st->last_fg_seen_mono) {
                 delay_elapsed = now_mono - st->last_fg_seen_mono;
             }
+            int cand_wait_ms = PULSE_FAST_GATE_POLL_SEC * 1000;
             if (delay_elapsed >= 0 && delay_elapsed < (time_t)rule->delay_s) {
                 time_t rem_s = (time_t)rule->delay_s - delay_elapsed;
-                int rem_ms = (int)(rem_s * 1000);
-                if (rem_ms > 0 && rem_ms < wait_ms) {
-                    wait_ms = rem_ms;
+                time_t deadline_rem_s = (time_t)PULSE_DEADLINE_BG_SEC - elapsed;
+                if (g_appmon_active) {
+                    /* v0.9.5: APPMON 启用时回前台会毫秒级打断 select()，
+                     * delay 未满时直睡到 delay 到期（不超过 25s 死线），消除 delay_s=10 的多余 5s 空醒。 */
+                    if (rem_s > deadline_rem_s) rem_s = deadline_rem_s;
+                    if (rem_s > 0 && rem_s < 600) {
+                        cand_wait_ms = (int)(rem_s * 1000);
+                    }
+                } else {
+                    int rem_ms = (rem_s > 0 && rem_s < 600) ? (int)(rem_s * 1000) : cand_wait_ms;
+                    if (rem_ms < cand_wait_ms) {
+                        cand_wait_ms = rem_ms;
+                    }
                 }
+            }
+            if (cand_wait_ms > 0 && cand_wait_ms < wait_ms) {
+                wait_ms = cand_wait_ms;
             }
             if (reason != JP_WAIT_REASON_GATE_250) {
                 reason = JP_WAIT_REASON_GATE_5S;
@@ -9696,6 +9732,92 @@ static int appmon_bid_has_cfg_rule(const char *bid) {
     return 0;
 }
 
+/* v0.9.5: 判定 8->4 退后台是否可直走 Tier 1 O(1) 快轮（免除 270 进程全表慢扫）：
+ * 仅在 FAST_MODE_PID1 + APPMON 下放行，且满足全部安全前置：
+ * - 无非 bid: 路径片段规则，无针对该 bid 的 demote / restart 规则；
+ * - 若有 protect 规则，必须全部为 mainonly=1 且 pid 已在 g_applied 建档；
+ * - 若有启用的 bgkill 规则，必须为慢速 min>0 且 pid 已建档；
+ * - 若有启用的 pulse 规则，其 pulse_app_state 必须已 tracked_pid == pid；
+ * - 至少命中 protect(mainonly) 或 pulse 之一。任一不满足即 fail-closed 返回 0 走慢扫。 */
+static int appmon_can_fast_only_bg_enter(const char *bid, pid_t pid) {
+    if (g_fast_mode != FAST_MODE_PID1 || !g_appmon_active ||
+        !bid || bid[0] == '\0' || pid <= 0) {
+        return 0;
+    }
+
+    for (int i = 0; i < g_ndemote; i++) {
+        if (!g_demote[i].is_bid) return 0;
+        if (strncmp(g_demote[i].frag, "bid:", 4) == 0 &&
+            strcmp(g_demote[i].frag + 4, bid) == 0) {
+            return 0;
+        }
+    }
+
+    int has_protect_mainonly = 0;
+    for (int i = 0; i < g_nprotect; i++) {
+        if (!g_protect[i].is_bid) return 0;
+        if (strncmp(g_protect[i].frag, "bid:", 4) == 0 &&
+            strcmp(g_protect[i].frag + 4, bid) == 0) {
+            if (!g_protect[i].main_only) return 0;
+            has_protect_mainonly = 1;
+        }
+    }
+    if (has_protect_mainonly) {
+        applied_t *ap = applied_find(pid);
+        if (!ap || !ap->has_identity || ap->kind != 0 ||
+            strcmp(ap->bid, bid) != 0) {
+            return 0;
+        }
+    }
+
+    if (!g_restart_cfg_file_absent && g_nrestart_rules > 0) {
+        for (int i = 0; i < g_nrestart_rules; i++) {
+            if (strcmp(g_restart_rules[i].bid, bid) == 0) {
+                return 0;
+            }
+        }
+    }
+
+    if (!g_bgkill_cfg_file_absent && g_bgkill_master && g_nbgkill_rules > 0) {
+        for (int i = 0; i < g_nbgkill_rules; i++) {
+            if (g_bgkill_rules[i].enabled && strcmp(g_bgkill_rules[i].bid, bid) == 0) {
+                if (g_bgkill_rules[i].min <= 0) return 0;
+                bgkill_rule_state_t *bst = bgkill_get_rule_state(bid);
+                if (!bst || bst->tracked_pid != pid) return 0;
+                break;
+            }
+        }
+    }
+
+    int has_tracked_pulse = 0;
+    if (!g_pulse_cfg_file_absent && g_npulse_rules > 0) {
+        int has_pulse_rule = 0;
+        for (int i = 0; i < g_npulse_rules; i++) {
+            if (g_pulse_rules[i].enabled && strcmp(g_pulse_rules[i].bid, bid) == 0) {
+                has_pulse_rule = 1;
+                break;
+            }
+        }
+        if (has_pulse_rule) {
+            int pid_ok = 0;
+            pthread_mutex_lock(&s_pulse_mutex);
+            for (int i = 0; i < g_npulse_app_states; i++) {
+                if (strcmp(g_pulse_app_states[i].bid, bid) == 0) {
+                    if (g_pulse_app_states[i].tracked_pid == pid) {
+                        pid_ok = 1;
+                    }
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&s_pulse_mutex);
+            if (!pid_ok) return 0;
+            has_tracked_pulse = 1;
+        }
+    }
+
+    return (has_protect_mainonly || has_tracked_pulse) ? 1 : 0;
+}
+
 static void appmon_apply_single_event(const appmon_event_t *ev, const char *today_str,
                                       int from_seed, int *need_bg_scan_io) {
     if (!ev || ev->bid[0] == '\0') return;
@@ -9808,10 +9930,26 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
                 applied_t *ap = applied_find(ev->pid);
                 int tracked_cfg = (ap != NULL && ap->has_identity);
                 int needs_cfg_discover = (!tracked_cfg && appmon_bid_has_cfg_rule(ev->bid));
-                if (!already_bg || needs_cfg_discover) {
+                if ((!already_bg || needs_cfg_discover) &&
+                    !appmon_can_fast_only_bg_enter(ev->bid, ev->pid)) {
                     *need_bg_scan_io = 1;
                 } else {
                     s_appmon_last_need_fast = 1;
+                    /* 若同时配了慢速 bgkill，免慢扫时顺手记录退后台起点 */
+                    if (!g_bgkill_cfg_file_absent && g_bgkill_master) {
+                        for (int i = 0; i < g_nbgkill_rules; i++) {
+                            if (g_bgkill_rules[i].enabled && g_bgkill_rules[i].min > 0 &&
+                                strcmp(g_bgkill_rules[i].bid, ev->bid) == 0) {
+                                bgkill_rule_state_t *bst = bgkill_get_rule_state(ev->bid);
+                                if (bst && bst->tracked_pid == ev->pid && !bst->in_bg) {
+                                    bst->in_bg = 1;
+                                    bst->bg_start_mono = ev->mono;
+                                    bst->bg_rounds = 1;
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -10240,6 +10378,51 @@ static int jp_calc_resume_wait_ms(int64_t next_timer_due_ms, int64_t now_ms,
     return (int)rem;
 }
 
+/* v0.9.5: 锁屏/亮屏切换仅在距上次慢轮 >= 30s 时强制慢轮；
+ * 短时间频繁亮灭屏走 O(N) 快轮重断言 + 重置退避，避免反复触发 270 进程全表扫描。 */
+#define JP_LOCK_SLOW_MIN_INTERVAL_SEC 30
+static inline int jp_lock_change_needs_slow(int lock_changed, time_t now_mono,
+                                            time_t last_slow_mono) {
+    if (!lock_changed) return 0;
+    if (last_slow_mono <= 0 || now_mono < last_slow_mono) return 1;
+    return ((now_mono - last_slow_mono) >= JP_LOCK_SLOW_MIN_INTERVAL_SEC) ? 1 : 0;
+}
+
+/* v0.9.5: 重启状态机 (WAIT_PID / WAIT_SETTLE) 活跃时约束休眠上限并在到点时触发慢轮，
+ * 避免锁屏长退避（最长 240s）把 10s settle 拖延 4 分钟甚至误超 30s nopid 死线。
+ * 返回建议最大等待毫秒数（<=0 表示状态机空闲无需约束）。 */
+static int jp_restart_sm_wait_ms(int sm_state, const struct timespec *t_launch,
+                                 const struct timespec *now_ts, int *force_slow_out) {
+    if (force_slow_out) *force_slow_out = 0;
+    if (sm_state == RST_STATE_IDLE || !t_launch || !now_ts) return 0;
+
+    int64_t elapsed_ms = jp_timespec_diff_ms(t_launch, now_ts);
+    if (elapsed_ms < 0) elapsed_ms = 0;
+
+    if (sm_state == RST_STATE_WAIT_PID) {
+        if (elapsed_ms >= 2000) {
+            if (force_slow_out) *force_slow_out = 1;
+            return 2000;
+        }
+        int rem = (int)(2000 - elapsed_ms);
+        return (rem < 500) ? 500 : rem;
+    }
+
+    if (sm_state == RST_STATE_WAIT_SETTLE) {
+        if (elapsed_ms >= 10000) {
+            if (force_slow_out) *force_slow_out = 1;
+            return 1000;
+        }
+        /* 留 200ms 余量，避免刚醒时 9.99s 未跨过 10.0s 又多睡一轮 */
+        int64_t rem = 10200 - elapsed_ms;
+        if (rem < 500) rem = 500;
+        if (rem > 11000) rem = 11000;
+        return (int)rem;
+    }
+
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         if (argv[i] && strcmp(argv[i], "--probe") == 0) {
@@ -10336,8 +10519,9 @@ int main(int argc, char *argv[]) {
     /* E4: 启动探测定向查询命令，决定快轮初始模式（三级兜底见 fast_scan_probe） */
     fast_scan_probe();
 
-    int lock_changed_prev = 0;  /* E1: 休眠期间锁屏状态是否变化（触发下一轮慢轮） */
+    int lock_changed_prev = 0;  /* E1: 休眠期间锁屏状态是否变化（30s 节流触发慢轮） */
     time_t last_appmon_slow_mono = 0;
+    time_t last_slow_mono = 0;
     int have_pending_wake = 0;
     int prev_lock_woke = 0;
     int prev_appmon_woke = 0;
@@ -10408,8 +10592,9 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        /* ---- E1 + v0.8.7: 慢轮判定（任一满足即本轮走慢轮）----
-         * 首轮 / 周期到期 / 锁屏状态变化 / config 变化 / bands.req / APPMON 退后台事件（2s 节流）；
+        /* ---- E1 + v0.8.7 + v0.9.5: 慢轮判定（任一满足即本轮走慢轮）----
+         * 首轮 / 周期到期 / 锁屏状态变化（30s 节流） / config 变化 / bands.req /
+         * APPMON 退后台事件（2s 节流） / 重启状态机到期；
          * E4 最坏兜底 FAST_MODE_LEGACY 时每轮都是慢轮（回退现状） */
         time_t now_mono_start = mono_now();
         int appmon_force_slow = 0;
@@ -10418,12 +10603,20 @@ int main(int argc, char *argv[]) {
             appmon_force_slow = 1;
             last_appmon_slow_mono = now_mono_start;
         }
+        int rst_force_slow = 0;
+        if (g_rst_sm.state != RST_STATE_IDLE) {
+            struct timespec rst_ts_now;
+            clock_gettime(CLOCK_MONOTONIC, &rst_ts_now);
+            (void)jp_restart_sm_wait_ms(g_rst_sm.state, &g_rst_sm.t_launch,
+                                        &rst_ts_now, &rst_force_slow);
+        }
         int slow_round_now =
             (g_fast_mode == FAST_MODE_LEGACY) ||
             (g_slow_due_mono == 0) ||
             (now_mono_start >= g_slow_due_mono) ||
-            lock_changed_prev || config_changed || diag_changed || handle_bands_req ||
-            appmon_force_slow;
+            jp_lock_change_needs_slow(lock_changed_prev, now_mono_start, last_slow_mono) ||
+            config_changed || diag_changed || handle_bands_req ||
+            appmon_force_slow || rst_force_slow;
         if (have_pending_wake) {
             self_classify_wakeup(prev_lock_woke, prev_appmon_woke, prev_cfg_missing,
                                  prev_wait_reason, slow_round_now);
@@ -10444,6 +10637,15 @@ int main(int argc, char *argv[]) {
             int64_t now_ms_lw = mono_ms_now();
             int wait_ms = jp_calc_resume_wait_ms(next_timer_due_ms, now_ms_lw, pulse_wait_ms,
                                                  prev_wait_reason, wait_reason);
+            if (g_rst_sm.state != RST_STATE_IDLE) {
+                struct timespec rst_ts_lw;
+                clock_gettime(CLOCK_MONOTONIC, &rst_ts_lw);
+                int rst_wait_ms = jp_restart_sm_wait_ms(g_rst_sm.state, &g_rst_sm.t_launch,
+                                                        &rst_ts_lw, NULL);
+                if (rst_wait_ms > 0 && rst_wait_ms < wait_ms) {
+                    wait_ms = rst_wait_ms;
+                }
+            }
             if (prev_wait_reason != JP_WAIT_REASON_NORMAL &&
                 wait_reason == JP_WAIT_REASON_NORMAL) {
                 next_timer_due_ms = now_ms_lw + (int64_t)wait_ms;
@@ -10713,7 +10915,11 @@ int main(int argc, char *argv[]) {
                 g_slow_period = PULSE_FIRST_OBSERVE_MAX_SLOW;
             }
             /* 慢轮到期时间只在慢轮收尾推进：空转时慢轮仍按 g_slow_period 兜底 */
-            if (slow_round_now) g_slow_due_mono = mono_now() + g_slow_period;
+            if (slow_round_now) {
+                time_t slow_done = mono_now();
+                g_slow_due_mono = slow_done + g_slow_period;
+                last_slow_mono = slow_done;
+            }
         }
 
         /* v0.8.6 A3 + v0.8.7 + v0.9.1 F3: 锁屏逐级退避 10/10/60/120/180s（< TTL），并由门控优先 */
@@ -10730,6 +10936,15 @@ int main(int argc, char *argv[]) {
         int base_secs = jp_locked_now() ? jp_locked_backoff_secs(g_locked_passes) : g_interval;
         int wait_reason = JP_WAIT_REASON_NORMAL;
         int wait_ms = pulse_next_wait_ms(mono_now(), base_secs, &pulse_gate_active, &wait_reason);
+        if (g_rst_sm.state != RST_STATE_IDLE) {
+            struct timespec rst_ts_wait;
+            clock_gettime(CLOCK_MONOTONIC, &rst_ts_wait);
+            int rst_wait_ms = jp_restart_sm_wait_ms(g_rst_sm.state, &g_rst_sm.t_launch,
+                                                    &rst_ts_wait, NULL);
+            if (rst_wait_ms > 0 && rst_wait_ms < wait_ms) {
+                wait_ms = rst_wait_ms;
+            }
+        }
 
         if (should_stop() || g_got_sigterm) break;
 
