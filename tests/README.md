@@ -26,7 +26,9 @@ theos 真实 SDK，见 `.github/workflows/build-jetpilot.yml`），也不进入 
 | `test_v089_build34.c` | v0.8.9 Build 34/35 实机日志修复与评审收口（**白盒** `#include "jetpilotd.c"`，含可控 `memorystatus_control` mock + 模型 + 源码静态断言） | `pulse_get_cur_priority()` O(1) 单 PID 定向查询与 `ESRCH` 处理；`calc_pulse_limit_stage2()` `ceil(fp/0.90)` 安全边界；`pulse_next_wait_ms()` 跨日校验、`unresponsive` 有效期及冷却/日上限无对照组配额时关闭 5s 快轮门控；`appmon_is_slow_bgkill_only()` 排除 `protect`/`demote`/`pulse`/`restart` 后对纯慢速 `bgkill(min>0)` 跳过全表慢扫描；`restart_load_config()` 可选 `assert=0|1` 解析与 `[BAND_IDLE, BAND_PROTECT_DEFAULT)` 门禁；二次 `OVERRIDDEN` `fp_final` 真实降幅、早退 `TARGET_REACHED`、`<5s` 豁免 `PD_NO_DROP`、`escalated=1` 回读后置位及 `PLS_OVERRIDE` `reassert=0` 复位源码锚点 |
 | `test_invariants_prop.c` | v0.9.0 不变量穷举 + 20 万次随机属性测试（**白盒** `#include "jetpilotd.c"`） | (a) `fp` 穷举 `[1,16384]` 水位与 `<95%` 护栏及单调性；(b) `band[-10..200]×state[0..255]×known[0..1]` 穷举 `jp_kill_allowed_with_state()` fail-closed 语义（含 `band < BAND_IDLE`）；(c) 10 万次随机 `pulse_no_drop_judge()`；(d) 5 万次随机时钟 `pulse_circuit_on_gone()`/`pulse_circuit_skip_reason()` 冷却与跨日过期；(e) 5 万次随机状态 `pulse_next_wait_ms()` 区间 `[1, default_secs*1000]` 与 `unresponsive` 关门 |
 | `test_v091_idle.c` | v0.9.1 / Build 36 空转/唤醒修复与 `SELF` 自计量（**白盒** `#include "jetpilotd.c"`，`JP_TEST_LOG_SINK` 编译期测试桩） | F1 `load_config()`/`should_stop()` 共享 `s_config_stamp` 门控与读失败零半更新；F2 缺失配置沿用旧规则与 `g_applied`（零 `RETURN`/零 `sleep(5)`/边沿 1 WARN + 1 INFO）；F3 锁屏退避 `10,10,60,120,180`（`< JP_SNAPSHOT_TTL_SECS`）及 5 类重置、门控优先；`SELF` 7 类唤醒、`DIAG_OFF` 独立输出、`pulse_calc_cpu_ms` 复用、小时清零与 TSan 并发原子累加 |
+| `test_v094_changes.c` | v0.9.4 / Build 41–42 冻结门控与 4 项修复回归（**白盒** `#include "jetpilotd.c"`） | A1 全局 `kill_frozen=0\|1` 解析与外层门控；B1 热删规则清理 `g_applied`；B2 慢/快轮 `demote` 跳过 75 冻结态；B3 `jp_flock_ex_nb_retry` 真锁竞争；B4 `protect mainonly=1` 解析/过滤与 24h 回落隔离；App 端源码锚点 |
 | `test_v094_build43.c` | v0.9.4 / Build 43 日志修复与省电/O(1) 快检回归（**白盒** `#include "jetpilotd.c"`） | P2 `jp_slow_apply_cfg_rules()` `RAISE`/`LOWER` 同步更新 `plist.cur`；P1 单调时钟 60s/10s worker 截断与采样槽位窗口 + 源码锚点；APPMON 3 层路由（`4->2`/`2->4` Tier 1 轻唤醒与睡眠定时恢复 + TSan 并发入队出队）；`below_target_this_bg` 关闭 5s 快轮门控而不阻断慢轮；`pulse_fast_gate_try_direct()` O(1) 直查（零 `get_list`）及 5 类 fail-closed 回退 + `rst_ensure_app_procs` `n_pidpath` 计量 |
+| `test_v095_changes.c` | v0.9.5 / Build 44 省电优化、重启定型与逐规则 `nofreeze`（**白盒** `#include "jetpilotd.c"`） | `TARGET_REACHED` 满 10s 提前交出 worker + `_Atomic g_pulse_queue_nonempty` TSan 并发；`pulse_next_wait_ms` `APPMON` 直睡 `delay_s`、`jp_lock_change_needs_slow` 30s 亮灭屏慢扫节流、已建档纯 `pulse`/`protect mainonly=1` `8->4` 直走 Tier 1；`jp_restart_sm_wait_ms` 10s 定型门控；`bgkill` `nofreeze=0\|1` 解析、cmd 18 施加/防重复/多入口恢复及 PID 复用（系统进程/重启/异 App）负向拒写测试 + App/daemon 源码锚点 |
 
 ### v0.8.9 静态断言能力边界（据实声明）
 
@@ -136,6 +138,16 @@ gcc -O1 -g -fsanitize=thread -std=gnu11 -D_GNU_SOURCE \
     -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_v094_b43_tsan"' -Itests -Isrc \
     tests/test_v094_build43.c -o /tmp/jp_test_bin/v094_build43_tsan -lpthread
 setarch $(uname -m) -R /tmp/jp_test_bin/v094_build43_tsan   # ALL V0.9.4 BUILD 43 TESTS OK
+
+# --- v0.9.5 / Build 44 省电优化、重启定型与逐规则 nofreeze（ASan+UBSan 与 TSan） ---
+gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+    -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_v095_t"' -Itests -Isrc \
+    tests/test_v095_changes.c -o /tmp/jp_test_bin/v095_changes_asan -lpthread
+/tmp/jp_test_bin/v095_changes_asan    # ALL V0.9.5 CHANGES TESTS OK
+gcc -O1 -g -fsanitize=thread -std=gnu11 -D_GNU_SOURCE \
+    -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_v095_tsan"' -Itests -Isrc \
+    tests/test_v095_changes.c -o /tmp/jp_test_bin/v095_changes_tsan -lpthread
+setarch $(uname -m) -R /tmp/jp_test_bin/v095_changes_tsan   # ALL V0.9.5 CHANGES TESTS OK
 
 # --- 批次2 P2 文档性用例 ---
 gcc -O2 -std=gnu11 -Wall -Wextra jp_stale_seen.c -o /tmp/jp_test_bin/stale

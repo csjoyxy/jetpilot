@@ -1,0 +1,1023 @@
+/* test_v095_changes.c — v0.9.5 / Build 44 white-box regression & concurrency suite.
+ *
+ * Covers:
+ *   [1] Item 1: jp_pulse_post_restore_should_yield() truth table, atomic g_pulse_queue_nonempty
+ *       sync (including TSan concurrent producer/reader), and worker source-slice anchors.
+ *   [2] Item 2:
+ *       (2a) pulse_next_wait_ms() direct rem_ms sleep when g_appmon_active==1 vs <=5s when 0;
+ *       (2b) jp_lock_change_needs_slow() 30s throttle;
+ *       (2c) appmon_can_fast_only_bg_enter() + appmon_drain_events_ex() matrix for tracked
+ *            pure-pulse / protect mainonly=1 / slow-bgkill / untracked / multi-proc / demote /
+ *            restart / non-bid / FAST_MODE_LISTSCAN.
+ *   [3] Item 3a: jp_restart_sm_wait_ms() for IDLE / WAIT_PID / WAIT_SETTLE.
+ *   [4] Optional B: bgkill per-rule nofreeze=0|1 parsing (4-5 tokens, validation), cmd 18
+ *       apply on confirmed 8->4 APPMON & bgkill_round(), prewarm skip, zero redundant syscalls
+ *       in steady bg, fg->bg re-assert, restore flags=1 on opt-off/rule-off/delete/master-off/
+ *       cfg-absent/shutdown, and PID-reuse negative checks (changed start_sec/uniqueid, system
+ *       daemon path, different app bundle -> MUST NOT call flags=1).
+ *   [5] App & daemon source anchors for noFreeze UI, --probe-freeze, and shutdown restore.
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#include <utime.h>
+
+#define JP_TEST_LOG_SINK 1
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wformat-truncation"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
+#define main jp_daemon_main
+#include "jetpilotd.c"
+#undef main
+#pragma GCC diagnostic pop
+
+/* ---- Captured test log sink ---- */
+#define TEST_LOG_MAX 256
+static char g_test_logs[TEST_LOG_MAX][1024];
+static int  g_test_log_count = 0;
+
+static void jp_test_log_sink(const char *line) {
+    if (!line) return;
+    if (g_test_log_count < TEST_LOG_MAX) {
+        snprintf(g_test_logs[g_test_log_count], sizeof(g_test_logs[g_test_log_count]), "%s", line);
+        g_test_log_count++;
+    }
+}
+
+static void test_logs_reset(void) {
+    pthread_mutex_lock(&s_log_mutex);
+    g_test_log_count = 0;
+    memset(g_test_logs, 0, sizeof(g_test_logs));
+    pthread_mutex_unlock(&s_log_mutex);
+}
+
+static int test_logs_count_substr(const char *sub) {
+    int n = 0;
+    pthread_mutex_lock(&s_log_mutex);
+    for (int i = 0; i < g_test_log_count; i++) {
+        if (strstr(g_test_logs[i], sub)) n++;
+    }
+    pthread_mutex_unlock(&s_log_mutex);
+    return n;
+}
+
+/* ---- Controllable multi-PID Darwin/libproc & cmd 18 mocks ---- */
+#define MOCK_PROC_CAP 8
+typedef struct {
+    pid_t       pid;
+    int32_t     priority;
+    uint32_t    state;
+    const char *path;
+    uint64_t    fp_bytes;
+    uint64_t    start_sec;
+    uint64_t    start_usec;
+    uint64_t    uniqueid;
+    int         pidpath_ok;
+    int         bsdinfo_ok;
+} mock_proc_t;
+
+typedef struct {
+    pid_t    pid;
+    uint32_t flags;
+} mock_freeze_call_t;
+
+#define MOCK_FREEZE_LOG_CAP 64
+static mock_proc_t        g_mock_procs[MOCK_PROC_CAP];
+static int                g_mock_nprocs = 0;
+static mock_freeze_call_t g_mock_freeze_calls[MOCK_FREEZE_LOG_CAP];
+static int                g_mock_nfreeze_calls = 0;
+static int                g_mock_freeze_rc = 0;
+static int                g_mock_freeze_errno = 0;
+
+static void mock_clear_procs(void) {
+    memset(g_mock_procs, 0, sizeof(g_mock_procs));
+    g_mock_nprocs = 0;
+}
+
+static void mock_clear_freeze_calls(void) {
+    memset(g_mock_freeze_calls, 0, sizeof(g_mock_freeze_calls));
+    g_mock_nfreeze_calls = 0;
+    g_mock_freeze_rc = 0;
+    g_mock_freeze_errno = 0;
+}
+
+static void mock_set_proc(pid_t pid, int32_t prio, uint32_t state,
+                          const char *path, uint64_t fp_mb,
+                          uint64_t start_sec, uint64_t start_usec, uint64_t uniqueid) {
+    for (int i = 0; i < g_mock_nprocs; i++) {
+        if (g_mock_procs[i].pid == pid) {
+            g_mock_procs[i].priority = prio;
+            g_mock_procs[i].state = state;
+            g_mock_procs[i].path = path;
+            g_mock_procs[i].fp_bytes = fp_mb * 1024ULL * 1024ULL;
+            g_mock_procs[i].start_sec = start_sec;
+            g_mock_procs[i].start_usec = start_usec;
+            g_mock_procs[i].uniqueid = uniqueid;
+            g_mock_procs[i].pidpath_ok = (path != NULL);
+            g_mock_procs[i].bsdinfo_ok = 1;
+            return;
+        }
+    }
+    if (g_mock_nprocs < MOCK_PROC_CAP) {
+        mock_proc_t *mp = &g_mock_procs[g_mock_nprocs++];
+        mp->pid = pid;
+        mp->priority = prio;
+        mp->state = state;
+        mp->path = path;
+        mp->fp_bytes = fp_mb * 1024ULL * 1024ULL;
+        mp->start_sec = start_sec;
+        mp->start_usec = start_usec;
+        mp->uniqueid = uniqueid;
+        mp->pidpath_ok = (path != NULL);
+        mp->bsdinfo_ok = 1;
+    }
+}
+
+static mock_proc_t *mock_find_proc(pid_t pid) {
+    for (int i = 0; i < g_mock_nprocs; i++) {
+        if (g_mock_procs[i].pid == pid) return &g_mock_procs[i];
+    }
+    return NULL;
+}
+
+int proc_pidpath(int pid, void *buffer, uint32_t buffersize) {
+    if (buffer && buffersize > 0) {
+        ((char *)buffer)[0] = '\0';
+        mock_proc_t *mp = mock_find_proc((pid_t)pid);
+        if (mp && mp->pidpath_ok && mp->path) {
+            int n = snprintf((char *)buffer, buffersize, "%s", mp->path);
+            return (n > 0 && (uint32_t)n < buffersize) ? n : 0;
+        }
+    }
+    errno = ESRCH;
+    return 0;
+}
+
+int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize) {
+    (void)arg;
+    mock_proc_t *mp = mock_find_proc((pid_t)pid);
+    if (!mp || !mp->bsdinfo_ok || !buffer) {
+        errno = ESRCH;
+        return 0;
+    }
+    if (flavor == PROC_PIDTBSDINFO && buffersize >= (int)sizeof(struct proc_bsdinfo)) {
+        struct proc_bsdinfo *bi = (struct proc_bsdinfo *)buffer;
+        memset(bi, 0, sizeof(*bi));
+        bi->pbi_pid = (uint32_t)mp->pid;
+        bi->pbi_start_tvsec = mp->start_sec;
+        bi->pbi_start_tvusec = mp->start_usec;
+        return (int)sizeof(*bi);
+    }
+    if (flavor == PROC_PIDUNIQIDENTIFIERINFO &&
+        buffersize >= (int)sizeof(struct proc_uniqidentifierinfo)) {
+        struct proc_uniqidentifierinfo *ui = (struct proc_uniqidentifierinfo *)buffer;
+        memset(ui, 0, sizeof(*ui));
+        ui->p_uniqueid = mp->uniqueid;
+        return (int)sizeof(*ui);
+    }
+    return 0;
+}
+
+int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer) {
+    (void)flavor;
+    if (buffer) {
+        struct rusage_info_v4 *ri = (struct rusage_info_v4 *)buffer;
+        memset(ri, 0, sizeof(*ri));
+        mock_proc_t *mp = mock_find_proc((pid_t)pid);
+        ri->ri_phys_footprint = mp ? mp->fp_bytes : (80ULL * 1024ULL * 1024ULL);
+    }
+    return 0;
+}
+
+int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
+                         void *buffer, size_t buffersize) {
+    if (command == MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE) {
+        if (g_mock_nfreeze_calls < MOCK_FREEZE_LOG_CAP) {
+            g_mock_freeze_calls[g_mock_nfreeze_calls].pid = (pid_t)pid;
+            g_mock_freeze_calls[g_mock_nfreeze_calls].flags = flags;
+            g_mock_nfreeze_calls++;
+        }
+        if (g_mock_freeze_rc != 0) {
+            errno = g_mock_freeze_errno ? g_mock_freeze_errno : EPERM;
+            return -1;
+        }
+        return 0;
+    }
+    if (command == MEMORYSTATUS_CMD_GET_PRIORITY_LIST) {
+        if (pid > 0 && buffer && buffersize == sizeof(memorystatus_priority_entry_t)) {
+            mock_proc_t *mp = mock_find_proc((pid_t)pid);
+            if (!mp) { errno = ESRCH; return -1; }
+            memorystatus_priority_entry_t *e = (memorystatus_priority_entry_t *)buffer;
+            memset(e, 0, sizeof(*e));
+            e->pid = mp->pid;
+            e->priority = mp->priority;
+            e->state = mp->state;
+            return (int)sizeof(*e);
+        }
+        if (pid == 0) {
+            int need = g_mock_nprocs * (int)sizeof(memorystatus_priority_entry_t);
+            if (!buffer || buffersize == 0) return need;
+            memorystatus_priority_entry_t *out = (memorystatus_priority_entry_t *)buffer;
+            int max_n = (int)(buffersize / sizeof(memorystatus_priority_entry_t));
+            int n = (g_mock_nprocs < max_n) ? g_mock_nprocs : max_n;
+            for (int i = 0; i < n; i++) {
+                memset(&out[i], 0, sizeof(out[i]));
+                out[i].pid = g_mock_procs[i].pid;
+                out[i].priority = g_mock_procs[i].priority;
+                out[i].state = g_mock_procs[i].state;
+            }
+            return n * (int)sizeof(memorystatus_priority_entry_t);
+        }
+        errno = EINVAL;
+        return -1;
+    }
+    if (command == MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES) {
+        return 0;
+    }
+    errno = ENOSYS;
+    return -1;
+}
+
+int mach_timebase_info(mach_timebase_info_data_t *info) {
+    if (info) { info->numer = 1; info->denom = 1; }
+    return 0;
+}
+int sysctl(const int *name, unsigned namelen, void *oldp, size_t *oldlenp,
+           const void *newp, size_t newlen) {
+    (void)name; (void)namelen; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    return 0;
+}
+int sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                 const void *newp, size_t newlen) {
+    (void)name; (void)oldp; (void)oldlenp; (void)newp; (void)newlen;
+    return 0;
+}
+uint32_t notify_register_file_descriptor(const char *name, int *notify_fd,
+                                         int flags, int *notify_token) {
+    (void)name; (void)notify_fd; (void)flags; (void)notify_token;
+    return 1;
+}
+uint32_t notify_get_state(int token, uint64_t *state) {
+    (void)token;
+    if (state) *state = 0;
+    return 1;
+}
+
+const CFAllocatorRef kCFAllocatorDefault = 0;
+const CFBooleanRef kCFBooleanTrue = 0;
+const CFDictionaryKeyCallBacks kCFTypeDictionaryKeyCallBacks = {0, 0, 0, 0};
+const CFDictionaryKeyCallBacks kCFTypeDictionaryValueCallBacks = {0, 0, 0, 0};
+CFURLRef CFURLCreateFromFileSystemRepresentation(CFAllocatorRef alloc,
+        const UInt8 *path, CFIndex pathLen, bool isDirectory) {
+    (void)alloc; (void)path; (void)pathLen; (void)isDirectory;
+    return 0;
+}
+CFBundleRef CFBundleCreate(CFAllocatorRef alloc, CFURLRef url) {
+    (void)alloc; (void)url;
+    return 0;
+}
+CFStringRef CFBundleGetIdentifier(CFBundleRef bundle) { (void)bundle; return 0; }
+bool CFStringGetCString(CFStringRef str, char *buffer, CFIndex bufferSize, unsigned encoding) {
+    (void)str; (void)buffer; (void)bufferSize; (void)encoding;
+    return 0;
+}
+CFStringRef CFStringCreateWithCString(CFAllocatorRef alloc, const char *cStr, unsigned encoding) {
+    (void)alloc; (void)cStr; (void)encoding;
+    return 0;
+}
+void CFRelease(const void *cf) { (void)cf; }
+
+/* ---- Test assertions & helpers ---- */
+static int g_fail = 0;
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__); \
+        g_fail++; \
+    } \
+} while (0)
+
+static void seed_bid_cache(const char *app_dir, const char *bid) {
+    int idx = g_bid_cache_head % MAX_BID_CACHE;
+    g_bid_cache_head++;
+    snprintf(g_bid_cache[idx].app_dir, sizeof(g_bid_cache[idx].app_dir), "%s", app_dir);
+    snprintf(g_bid_cache[idx].bid, sizeof(g_bid_cache[idx].bid), "%s", bid);
+    g_bid_cache[idx].valid = 1;
+}
+
+static void write_file_atomic(const char *path, const char *content) {
+    static time_t s_mtime_bump = 1700000000;
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    CHECK(f != NULL, "fopen tmp config");
+    if (f) {
+        fputs(content, f);
+        fclose(f);
+        struct utimbuf ut;
+        s_mtime_bump += 3;
+        ut.actime = s_mtime_bump;
+        ut.modtime = s_mtime_bump;
+        utime(tmp, &ut);
+        CHECK(rename(tmp, path) == 0, "rename tmp config");
+    }
+}
+
+static char *read_repo_file(const char *relpath) {
+    char alt[512];
+    snprintf(alt, sizeof(alt), "../%s", relpath);
+    FILE *f = fopen(relpath, "rb");
+    if (!f) f = fopen(alt, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    buf[got] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static int fn_slice(const char *src, const char *sig, const char **beg_out, const char **end_out) {
+    const char *p = strstr(src, sig);
+    if (!p) return 0;
+    const char *e = strstr(p, "\n}\n");
+    if (!e) return 0;
+    *beg_out = p;
+    *end_out = e + 3;
+    return 1;
+}
+
+static int range_has(const char *beg, const char *end, const char *needle) {
+    size_t nlen = strlen(needle);
+    for (const char *p = beg; p + nlen <= end; p++) {
+        if (memcmp(p, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static void reset_env(void) {
+    mkdir(CONFIG_DIR, 0755);
+    unlink(CONFIG_PATH);
+    unlink(BGKILL_CONFIG_PATH);
+
+    mock_clear_procs();
+    mock_clear_freeze_calls();
+    memset(&g_self, 0, sizeof(g_self));
+    memset(g_bid_cache, 0, sizeof(g_bid_cache));
+    g_bid_cache_head = 0;
+
+    memset(&s_config_stamp, 0, sizeof(s_config_stamp));
+    memset(&s_bgkill_cfg_stamp, 0, sizeof(s_bgkill_cfg_stamp));
+    g_config_missing = 0;
+    g_config_ever_loaded = 1;
+    g_config_stop_requested = 0;
+    memset(g_protect, 0, sizeof(g_protect));
+    memset(g_demote, 0, sizeof(g_demote));
+    g_nprotect = 0;
+    g_ndemote = 0;
+    g_has_bid_rules = 0;
+    g_loglevel = JP_LOG_INFO;
+
+    g_napplied = 0;
+    memset(g_applied, 0, sizeof(g_applied));
+
+    pthread_mutex_lock(&s_pulse_mutex);
+    g_npulse_rules = 0;
+    g_npulse_app_states = 0;
+    g_npulse_queue = 0;
+    pulse_queue_sync_nonempty();
+    g_pulse_cfg_file_absent = 0;
+    memset(g_pulse_rules, 0, sizeof(g_pulse_rules));
+    memset(g_pulse_app_states, 0, sizeof(g_pulse_app_states));
+    memset(g_pulse_queue, 0, sizeof(g_pulse_queue));
+    g_pulse_global_today_count = 0;
+    g_pulse_ctrl_global_today_count = 0;
+    pulse_get_local_date_str(g_pulse_global_today_date, sizeof(g_pulse_global_today_date));
+    pthread_mutex_unlock(&s_pulse_mutex);
+
+    g_nbgkill_rules = 0;
+    g_nbgkill_rule_states = 0;
+    g_nbgkill_nofreeze = 0;
+    g_bgkill_master = 1;
+    g_bgkill_bandgate = 1;
+    g_bgkill_kill_frozen = 0;
+    g_bgkill_cfg_file_absent = 1;
+    g_bgkill_cfg_bad_count = 0;
+    memset(g_bgkill_rules, 0, sizeof(g_bgkill_rules));
+    memset(g_bgkill_rule_states, 0, sizeof(g_bgkill_rule_states));
+    memset(g_bgkill_nofreeze, 0, sizeof(g_bgkill_nofreeze));
+
+    g_nrestart_rules = 0;
+    g_nrst_rule_states = 0;
+    g_restart_cfg_file_absent = 1;
+    memset(g_restart_rules, 0, sizeof(g_restart_rules));
+    memset(g_rst_rule_states, 0, sizeof(g_rst_rule_states));
+    g_rst_sm.state = RST_STATE_IDLE;
+
+    appmon_reset_prev_states();
+    pthread_mutex_lock(&s_appmon_mutex);
+    s_appmon_head = 0;
+    s_appmon_count = 0;
+    g_appmon_active = 0;
+    pthread_mutex_unlock(&s_appmon_mutex);
+
+    g_fast_mode = FAST_MODE_PID1;
+    s_napp_procs = -1;
+    s_app_proc_epoch = 0;
+    s_round_epoch = 1;
+    test_logs_reset();
+}
+
+static void push_appmon_event(const char *bid, pid_t pid, uint32_t state, time_t mono) {
+    pthread_mutex_lock(&s_appmon_mutex);
+    if (s_appmon_count < APPMON_RING_CAP) {
+        unsigned tail = (s_appmon_head + s_appmon_count) % APPMON_RING_CAP;
+        memset(&s_appmon_ring[tail], 0, sizeof(s_appmon_ring[tail]));
+        rst_str_copy(s_appmon_ring[tail].bid, sizeof(s_appmon_ring[tail].bid), bid);
+        s_appmon_ring[tail].pid = pid;
+        s_appmon_ring[tail].state = state;
+        s_appmon_ring[tail].mono = mono;
+        s_appmon_count++;
+    }
+    pthread_mutex_unlock(&s_appmon_mutex);
+}
+
+/* [1] Item 1: TARGET_REACHED early-yield + atomic queue flag TSan check */
+typedef struct {
+    int iters;
+    _Atomic int stop;
+    int saw_nonempty;
+} tsan_yield_reader_t;
+
+static void *tsan_yield_reader(void *arg) {
+    tsan_yield_reader_t *r = (tsan_yield_reader_t *)arg;
+    while (!atomic_load_explicit(&r->stop, memory_order_acquire)) {
+        int qne = atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire);
+        if (jp_pulse_post_restore_should_yield(10, qne, DIAG_DETAILED)) {
+            r->saw_nonempty = 1;
+        }
+        struct timespec ts = { 0, 50000L };
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void test_item1_post_restore_yield(void) {
+    reset_env();
+
+    /* Mandatory 10s survival monitor: NEVER yields for elapsed < 10 regardless of queue or diag */
+    for (int t = 0; t < 10; t++) {
+        CHECK(jp_pulse_post_restore_should_yield(t, 0, DIAG_OFF) == 0, "no yield <10s DIAG_OFF empty");
+        CHECK(jp_pulse_post_restore_should_yield(t, 1, DIAG_OFF) == 0, "no yield <10s DIAG_OFF queued");
+        CHECK(jp_pulse_post_restore_should_yield(t, 1, DIAG_DETAILED) == 0, "no yield <10s DIAG_DETAILED queued");
+    }
+
+    /* >= 10s: yields when DIAG_OFF or queue_nonempty; continues when DIAG!=OFF & queue empty */
+    CHECK(jp_pulse_post_restore_should_yield(10, 0, DIAG_OFF) == 1, "yields at 10s when DIAG_OFF");
+    CHECK(jp_pulse_post_restore_should_yield(10, 1, DIAG_DETAILED) == 1, "yields at 10s when queued even in DIAG_DETAILED");
+    CHECK(jp_pulse_post_restore_should_yield(10, 1, DIAG_BASIC) == 1, "yields at 10s when queued in DIAG_BASIC");
+    CHECK(jp_pulse_post_restore_should_yield(10, 0, DIAG_DETAILED) == 0, "continues sampling when DIAG_DETAILED and queue empty");
+    CHECK(jp_pulse_post_restore_should_yield(25, 0, DIAG_BASIC) == 0, "continues sampling when DIAG_BASIC and queue empty");
+
+    /* Queue sync + TSan concurrent reader */
+    CHECK(atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire) == 0, "queue flag starts 0");
+    tsan_yield_reader_t reader = { .iters = 100, .stop = 0, .saw_nonempty = 0 };
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, tsan_yield_reader, &reader) == 0, "spawn yield reader");
+    for (int i = 0; i < 60; i++) {
+        g_pulse_queue[g_npulse_queue++].pid = 3000 + i;
+        pulse_queue_sync_nonempty();
+        CHECK(atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire) == 1, "queue flag 1 after push");
+        struct timespec ts = { 0, 100000L };
+        nanosleep(&ts, NULL);
+        pulse_queue_remove_at(0);
+        CHECK(atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire) == 0, "queue flag 0 after pop");
+    }
+    atomic_store_explicit(&reader.stop, 1, memory_order_release);
+    pthread_join(th, NULL);
+    CHECK(reader.saw_nonempty == 1, "concurrent worker reader observed queued app");
+
+    /* Source anchors in pulse_worker_thread */
+    char *jsrc = read_repo_file("src/jetpilotd.c");
+    CHECK(jsrc != NULL, "read src/jetpilotd.c for Item 1 anchors");
+    if (jsrc) {
+        const char *wb = NULL, *we = NULL;
+        CHECK(fn_slice(jsrc, "static void *pulse_worker_thread(void *arg)", &wb, &we), "slice pulse_worker_thread");
+        if (wb && we) {
+            CHECK(range_has(wb, we, "jp_pulse_post_restore_should_yield("), "worker calls early-yield helper");
+            CHECK(range_has(wb, we, "g_pulse_queue_nonempty"), "worker reads atomic queue flag");
+            CHECK(range_has(wb, we, "if (real_sec >= 60) break;"), "60s cutoff preserved");
+            CHECK(range_has(wb, we, "if (post_sec >= 10) break;"), "10s survival cutoff preserved");
+        }
+        free(jsrc);
+    }
+
+    printf("[1] Item 1 post-restore early-yield & TSan queue sync OK\n");
+}
+
+/* [2] Item 2: direct delay sleep, 30s lock throttle, and Tier 1 8->4 fast routing */
+static void test_item2_daytime_wake_and_scan(void) {
+    reset_env();
+    time_t mono = 50000;
+
+    /* (2a) pulse_next_wait_ms() direct delay sleep when g_appmon_active == 1 */
+    g_npulse_rules = 1;
+    rst_str_copy(g_pulse_rules[0].bid, sizeof(g_pulse_rules[0].bid), "com.xunmeng.pinduoduo");
+    g_pulse_rules[0].enabled = 1;
+    g_pulse_rules[0].target_mb = 350;
+    g_pulse_rules[0].n_min = 15;
+    g_pulse_rules[0].daymax = 6;
+    g_pulse_rules[0].delay_s = 10;
+
+    g_npulse_app_states = 1;
+    rst_str_copy(g_pulse_app_states[0].bid, sizeof(g_pulse_app_states[0].bid), "com.xunmeng.pinduoduo");
+    pulse_get_local_date_str(g_pulse_app_states[0].day_date, sizeof(g_pulse_app_states[0].day_date));
+    g_pulse_app_states[0].tracked_pid = 4001;
+    g_pulse_app_states[0].in_bg = 1;
+    g_pulse_app_states[0].bg_start_mono = mono - 1;
+    g_pulse_app_states[0].last_fg_seen_mono = mono - 1;
+    g_pulse_app_states[0].first_bg_seen_mono = mono - 1;
+
+    int open = 0, reason = -1;
+    g_appmon_active = 0;
+    int w0 = pulse_next_wait_ms(mono, 60, &open, &reason);
+    CHECK(open == 1 && w0 == 5000 && reason == JP_WAIT_REASON_GATE_5S,
+          "2a: APPMON=0 caps delay_s=10 wait at 5000ms");
+
+    g_appmon_active = 1;
+    int w1 = pulse_next_wait_ms(mono, 60, &open, &reason);
+    CHECK(open == 1 && w1 == 9000 && reason == JP_WAIT_REASON_GATE_5S,
+          "2a: APPMON=1 sleeps directly 9000ms to delay_s=10");
+
+    /* Clamped by default_secs * 1000 */
+    int w_def = pulse_next_wait_ms(mono, 5, &open, &reason);
+    CHECK(open == 1 && w_def == 5000, "2a: direct delay wait stays <= default_secs * 1000");
+
+    /* Clamped by PULSE_DEADLINE_BG_SEC - elapsed */
+    g_pulse_app_states[0].bg_start_mono = mono - 21; /* 4s left to 25s deadline */
+    g_pulse_app_states[0].last_fg_seen_mono = mono - 1;
+    g_pulse_app_states[0].first_bg_seen_mono = mono - 1;
+    int w_dl = pulse_next_wait_ms(mono, 60, &open, &reason);
+    CHECK(open == 1 && w_dl == 4000, "2a: direct delay wait clamped by 25s deadline");
+
+    /* Once delay_s reached, falls back to 5000ms poll */
+    g_pulse_app_states[0].bg_start_mono = mono - 12;
+    g_pulse_app_states[0].last_fg_seen_mono = mono - 12;
+    g_pulse_app_states[0].first_bg_seen_mono = mono - 12;
+    int w_mat = pulse_next_wait_ms(mono, 60, &open, &reason);
+    CHECK(open == 1 && w_mat == 5000, "2a: post-delay wait uses 5000ms poll");
+
+    /* (2b) jp_lock_change_needs_slow() 30s throttle */
+    CHECK(jp_lock_change_needs_slow(0, 1000, 900) == 0, "2b: no lock change -> 0");
+    CHECK(jp_lock_change_needs_slow(1, 1000, 0) == 1, "2b: first slow (last=0) -> 1");
+    CHECK(jp_lock_change_needs_slow(1, 1000, 990) == 0, "2b: 10s since slow -> throttled (0)");
+    CHECK(jp_lock_change_needs_slow(1, 1000, 971) == 0, "2b: 29s since slow -> throttled (0)");
+    CHECK(jp_lock_change_needs_slow(1, 1000, 970) == 1, "2b: 30s since slow -> slow allowed (1)");
+    CHECK(jp_lock_change_needs_slow(1, 900, 1000) == 1, "2b: clock rollback -> conservative slow (1)");
+
+    /* (2c) appmon_can_fast_only_bg_enter() + appmon_drain_events_ex() matrix */
+    reset_env();
+    g_appmon_active = 1;
+    g_fast_mode = FAST_MODE_PID1;
+
+    /* Setup: WeChat (protect mainonly=1 + pulse), MultiProt (protect mainonly=0),
+     * PurePulse (pulse only), PulsePlusSlowBgk (pulse + bgkill min=15),
+     * DemoteApp (demote), RstApp (pulse + restart), FastBgkApp (pulse + bgkill min=0) */
+    g_nprotect = 2;
+    g_has_bid_rules = 1;
+    snprintf(g_protect[0].frag, sizeof(g_protect[0].frag), "bid:com.tencent.xin");
+    g_protect[0].target = 90; g_protect[0].is_bid = 1; g_protect[0].main_only = 1;
+    snprintf(g_protect[1].frag, sizeof(g_protect[1].frag), "bid:com.multi.prot");
+    g_protect[1].target = 90; g_protect[1].is_bid = 1; g_protect[1].main_only = 0;
+
+    g_ndemote = 1;
+    snprintf(g_demote[0].frag, sizeof(g_demote[0].frag), "bid:com.demote.app");
+    g_demote[0].target = 20; g_demote[0].is_bid = 1;
+
+    g_npulse_rules = 5;
+    const char *pbids[5] = { "com.tencent.xin", "com.pure.pulse", "com.pulse.bgk", "com.rst.pulse", "com.bgk0.pulse" };
+    for (int i = 0; i < 5; i++) {
+        rst_str_copy(g_pulse_rules[i].bid, sizeof(g_pulse_rules[i].bid), pbids[i]);
+        g_pulse_rules[i].enabled = 1;
+        g_pulse_rules[i].target_mb = 350;
+        g_pulse_rules[i].n_min = 15;
+        g_pulse_rules[i].daymax = 6;
+        g_pulse_rules[i].delay_s = 5;
+    }
+
+    g_restart_cfg_file_absent = 0;
+    g_nrestart_rules = 1;
+    rst_str_copy(g_restart_rules[0].bid, sizeof(g_restart_rules[0].bid), "com.rst.pulse");
+
+    g_bgkill_cfg_file_absent = 0;
+    g_bgkill_master = 1;
+    g_nbgkill_rules = 2;
+    rst_str_copy(g_bgkill_rules[0].bid, sizeof(g_bgkill_rules[0].bid), "com.pulse.bgk");
+    g_bgkill_rules[0].enabled = 1; g_bgkill_rules[0].min = 15; g_bgkill_rules[0].max = 5;
+    rst_str_copy(g_bgkill_rules[1].bid, sizeof(g_bgkill_rules[1].bid), "com.bgk0.pulse");
+    g_bgkill_rules[1].enabled = 1; g_bgkill_rules[1].min = 0; g_bgkill_rules[1].max = 5;
+
+    int nb = 0, nf = 0;
+
+    /* Tracked WeChat (protect mainonly=1 + pulse): 8->4 routes to Tier 1! */
+    applied_set_ex(5001, 90, 30);
+    applied_fill_identity(applied_find(5001),
+                          "/var/containers/Bundle/Application/WC/WeChat.app/WeChat",
+                          "bid:com.tencent.xin", 90, 0, "com.tencent.xin");
+    push_appmon_event("com.tencent.xin", 5001, JP_BKS_STATE_FOREGROUND, mono);
+    CHECK(appmon_drain_events_ex(&nb, &nf) == 1 && nb == 0 && nf == 0, "2c: WeChat FG Tier 0");
+    push_appmon_event("com.tencent.xin", 5001, JP_BKS_STATE_BG_RUNNING, mono + 1);
+    CHECK(appmon_drain_events_ex(&nb, &nf) == 1 && nb == 0 && nf == 1,
+          "2c: tracked WeChat (protect mainonly=1 + pulse) 8->4 routes to Tier 1");
+
+    /* Untracked WeChat pid 5099 (not in g_applied): stays Tier 2 */
+    push_appmon_event("com.tencent.xin", 5099, JP_BKS_STATE_FOREGROUND, mono + 2);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    push_appmon_event("com.tencent.xin", 5099, JP_BKS_STATE_BG_RUNNING, mono + 3);
+    CHECK(appmon_drain_events_ex(&nb, &nf) == 1 && nb == 1 && nf == 0,
+          "2c: untracked protect mainonly=1 pid stays Tier 2");
+
+    /* Multi-process protect (main_only=0): stays Tier 2 even if tracked */
+    applied_set_ex(5002, 90, 30);
+    applied_fill_identity(applied_find(5002),
+                          "/var/containers/Bundle/Application/MP/Multi.app/Multi",
+                          "bid:com.multi.prot", 90, 0, "com.multi.prot");
+    push_appmon_event("com.multi.prot", 5002, JP_BKS_STATE_FOREGROUND, mono + 4);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    push_appmon_event("com.multi.prot", 5002, JP_BKS_STATE_BG_RUNNING, mono + 5);
+    CHECK(appmon_drain_events_ex(&nb, &nf) == 1 && nb == 1 && nf == 0,
+          "2c: protect mainonly=0 8->4 stays Tier 2");
+
+    /* Tracked pure pulse: 8->4 -> Tier 1; untracked -> Tier 2 */
+    push_appmon_event("com.pure.pulse", 5003, JP_BKS_STATE_FOREGROUND, mono + 6);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    push_appmon_event("com.pure.pulse", 5003, JP_BKS_STATE_BG_RUNNING, mono + 7);
+    CHECK(appmon_drain_events_ex(&nb, &nf) == 1 && nb == 0 && nf == 1,
+          "2c: tracked pure pulse 8->4 routes to Tier 1");
+    push_appmon_event("com.pure.pulse", 5098, JP_BKS_STATE_BG_RUNNING, mono + 8);
+    CHECK(appmon_drain_events_ex(&nb, &nf) == 1 && nb == 1 && nf == 0,
+          "2c: untracked pure pulse ->4 stays Tier 2");
+
+    /* Tracked pulse + slow bgkill (min=15): 8->4 routes to Tier 1 AND starts bgkill bg timer */
+    push_appmon_event("com.pulse.bgk", 5004, JP_BKS_STATE_FOREGROUND, mono + 9);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    push_appmon_event("com.pulse.bgk", 5004, JP_BKS_STATE_BG_RUNNING, mono + 10);
+    CHECK(appmon_drain_events_ex(&nb, &nf) == 1 && nb == 0 && nf == 1,
+          "2c: tracked pulse + slow bgkill 8->4 routes to Tier 1");
+    bgkill_rule_state_t *bst = bgkill_get_rule_state("com.pulse.bgk");
+    CHECK(bst && bst->in_bg == 1 && bst->bg_start_mono == mono + 10,
+          "2c: Tier 1 routing refreshes slow bgkill bg_start_mono");
+
+    /* Restart / bgkill min=0 / demote: stay Tier 2 */
+    push_appmon_event("com.rst.pulse", 5005, JP_BKS_STATE_FOREGROUND, mono + 11);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    push_appmon_event("com.rst.pulse", 5005, JP_BKS_STATE_BG_RUNNING, mono + 12);
+    CHECK(appmon_drain_events_ex(&nb, &nf) == 1 && nb == 1 && nf == 0,
+          "2c: restart rule stays Tier 2");
+
+    push_appmon_event("com.bgk0.pulse", 5006, JP_BKS_STATE_FOREGROUND, mono + 13);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    push_appmon_event("com.bgk0.pulse", 5006, JP_BKS_STATE_BG_RUNNING, mono + 14);
+    CHECK(appmon_drain_events_ex(&nb, &nf) == 1 && nb == 1 && nf == 0,
+          "2c: bgkill min=0 stays Tier 2");
+
+    CHECK(appmon_can_fast_only_bg_enter("com.demote.app", 5007) == 0, "2c: demote rule returns 0");
+
+    /* Non-bid protect rule disables fast-only bypass (fail-closed) */
+    g_protect[g_nprotect].is_bid = 0;
+    snprintf(g_protect[g_nprotect].frag, sizeof(g_protect[g_nprotect].frag), "Legacy.app/");
+    g_nprotect++;
+    CHECK(appmon_can_fast_only_bg_enter("com.pure.pulse", 5003) == 0,
+          "2c: non-bid protect rule fails closed to slow scan");
+    g_nprotect--;
+
+    /* FAST_MODE_LISTSCAN disables fast-only bypass */
+    g_fast_mode = FAST_MODE_LISTSCAN;
+    CHECK(appmon_can_fast_only_bg_enter("com.pure.pulse", 5003) == 0,
+          "2c: FAST_MODE_LISTSCAN fails closed to slow scan");
+
+    printf("[2] Item 2 direct delay sleep, 30s lock throttle & Tier 1 8->4 routing OK\n");
+}
+
+/* [3] Item 3a: jp_restart_sm_wait_ms() */
+static void test_item3_restart_sm_wait(void) {
+    struct timespec t0 = { 1000, 0 };
+    struct timespec ts;
+    int force = -1;
+
+    ts = (struct timespec){ 1005, 0 };
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_IDLE, &t0, &ts, &force) == 0 && force == 0,
+          "3a: IDLE returns 0 / force=0");
+
+    ts = (struct timespec){ 1000, 500000000L }; /* 0.5s */
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_PID, &t0, &ts, &force) == 1500 && force == 0,
+          "3a: WAIT_PID at 0.5s waits 1500ms, force=0");
+
+    ts = (struct timespec){ 1001, 800000000L }; /* 1.8s -> floored to 500ms */
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_PID, &t0, &ts, &force) == 500 && force == 0,
+          "3a: WAIT_PID near 2s floors wait at 500ms");
+
+    ts = (struct timespec){ 1002, 100000000L }; /* 2.1s */
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_PID, &t0, &ts, &force) == 2000 && force == 1,
+          "3a: WAIT_PID >= 2s sets force_slow=1 and caps wait at 2000ms");
+
+    ts = (struct timespec){ 1002, 0 }; /* 2.0s into WAIT_SETTLE */
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_SETTLE, &t0, &ts, &force) == 8200 && force == 0,
+          "3a: WAIT_SETTLE at 2s sleeps 8200ms directly to 10.2s");
+
+    ts = (struct timespec){ 1009, 900000000L }; /* 9.9s -> floored to 500ms */
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_SETTLE, &t0, &ts, &force) == 500 && force == 0,
+          "3a: WAIT_SETTLE at 9.9s floors wait at 500ms");
+
+    ts = (struct timespec){ 1010, 0 }; /* 10.0s */
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_SETTLE, &t0, &ts, &force) == 1000 && force == 1,
+          "3a: WAIT_SETTLE >= 10s sets force_slow=1");
+
+    printf("[3] Item 3a restart SM settle wait & slow trigger OK\n");
+}
+
+/* [4] Optional B: bgkill per-rule nofreeze=0|1 parsing, apply, restore, and PID-reuse safety */
+static void test_optb_bgkill_nofreeze(void) {
+    reset_env();
+    const char *alipay_dir = "/var/containers/Bundle/Application/AAA1/Alipay.app";
+    const char *alipay_bin = "/var/containers/Bundle/Application/AAA1/Alipay.app/Alipay";
+    const char *other_dir  = "/var/containers/Bundle/Application/BBB2/Other.app";
+    const char *other_bin  = "/var/containers/Bundle/Application/BBB2/Other.app/Other";
+    const char *sys_daemon = "/usr/libexec/runningboardd";
+
+    seed_bid_cache(alipay_dir, "com.alipay.iphoneclient");
+    seed_bid_cache(other_dir, "com.other.app");
+
+    /* 4.1 Config parsing: 4 tokens (default 0), 5 tokens (nofreeze=1 / nofreeze=0 / reordered), invalid lines */
+    write_file_atomic(BGKILL_CONFIG_PATH,
+        "global on\n"
+        "bid:com.alipay.iphoneclient on min=10 max=5 nofreeze=1\n"
+        "bid:com.plain.app on min=15 max=3\n"
+        "bid:com.explicit0.app on nofreeze=0 min=20 max=4\n"
+        "bid:com.bad.val on min=10 max=5 nofreeze=2\n"
+        "bid:com.bad.str on min=10 max=5 nofreeze=yes\n"
+        "bid:com.bad.dup on min=10 max=5 nofreeze=1 nofreeze=0\n"
+        "bid:com.bad.miss on min=10 nofreeze=1\n");
+    CHECK(bgkill_load_config() == 0, "4.1 load bgkill.txt with nofreeze");
+    CHECK(g_nbgkill_rules == 3 && g_bgkill_cfg_bad_count == 4,
+          "4.1 parsed 3 valid rules and rejected 4 malformed lines");
+    CHECK(g_bgkill_rules[0].nofreeze == 1 && g_bgkill_rules[1].nofreeze == 0 && g_bgkill_rules[2].nofreeze == 0,
+          "4.1 parsed nofreeze flags accurately (1, 0, 0)");
+
+    /* 4.2 Confirmed 8->4 APPMON applies SET_PROCESS_IS_FREEZABLE(pid, 0) in O(1) */
+    g_appmon_active = 1;
+    mock_set_proc(7001, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 120, 1700001000, 12345, 90001);
+    time_t mono = 80000;
+    int nb = 0, nf = 0;
+
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_FOREGROUND, mono);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    CHECK(g_mock_nfreeze_calls == 0, "4.2 FG event does not call cmd 18");
+
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_BG_RUNNING, mono + 2);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    CHECK(g_mock_nfreeze_calls == 1 &&
+          g_mock_freeze_calls[0].pid == 7001 &&
+          g_mock_freeze_calls[0].flags == 0,
+          "4.2 confirmed 8->4 immediately calls cmd 18 flags=0 in O(1)");
+    CHECK(test_logs_count_substr("nofreeze pid=7001 bid=com.alipay.iphoneclient rc=0") == 1,
+          "4.2 logs BGK nofreeze rc=0");
+
+    /* 4.3 Steady bgkill_round() makes ZERO redundant cmd 18 calls */
+    memorystatus_priority_entry_t list[1];
+    memset(list, 0, sizeof(list));
+    list[0].pid = 7001; list[0].priority = 30; list[0].state = JP_MEMSTAT_SUSPENDED;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1, "4.3 steady background makes 0 redundant cmd 18 calls");
+
+    /* 4.4 Returning to FG and back to BG re-asserts flags=0 once (defends against runningboardd reset) */
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_FOREGROUND, mono + 20);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    CHECK(g_mock_nfreeze_calls == 1, "4.4 FG marks nf_was_fg without calling cmd 18");
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_BG_RUNNING, mono + 25);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    CHECK(g_mock_nfreeze_calls == 2 &&
+          g_mock_freeze_calls[1].pid == 7001 &&
+          g_mock_freeze_calls[1].flags == 0,
+          "4.4 fg->bg re-asserts cmd 18 flags=0 once");
+
+    /* 4.5 Toggling nofreeze=1 -> nofreeze=0 in config immediately restores flags=1 */
+    write_file_atomic(BGKILL_CONFIG_PATH,
+        "global on\n"
+        "bid:com.alipay.iphoneclient on min=10 max=5 nofreeze=0\n");
+    CHECK(bgkill_load_config() == 0, "4.5 reload with nofreeze=0");
+    CHECK(g_mock_nfreeze_calls == 3 &&
+          g_mock_freeze_calls[2].pid == 7001 &&
+          g_mock_freeze_calls[2].flags == 1,
+          "4.5 toggling nofreeze=0 restores cmd 18 flags=1");
+    CHECK(g_nbgkill_nofreeze == 0, "4.5 nofreeze slot cleared after restore");
+
+    /* 4.6 Prewarm shell (<40MB, never FG) is NOT touched by bgkill_round; applies once >= 40MB */
+    mock_clear_freeze_calls();
+    write_file_atomic(BGKILL_CONFIG_PATH,
+        "global on\n"
+        "bid:com.alipay.iphoneclient on min=10 max=5 nofreeze=1\n");
+    CHECK(bgkill_load_config() == 0, "4.6 re-enable nofreeze=1");
+    mock_clear_procs();
+    mock_set_proc(7002, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 20, 1700002000, 111, 90002);
+    list[0].pid = 7002; list[0].priority = 30; list[0].state = JP_MEMSTAT_SUSPENDED;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 0, "4.6 prewarm shell (<40MB never FG) skipped for nofreeze");
+    /* Promote footprint >= 40MB */
+    mock_set_proc(7002, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 85, 1700002000, 111, 90002);
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 &&
+          g_mock_freeze_calls[0].pid == 7002 &&
+          g_mock_freeze_calls[0].flags == 0,
+          "4.6 bgkill_round applies flags=0 once prewarm_hold clears");
+
+    /* 4.7 Disabling rule (on -> off) restores flags=1 */
+    write_file_atomic(BGKILL_CONFIG_PATH,
+        "global on\n"
+        "bid:com.alipay.iphoneclient off min=10 max=5 nofreeze=1\n");
+    CHECK(bgkill_load_config() == 0, "4.7 disable rule");
+    CHECK(g_mock_nfreeze_calls == 2 &&
+          g_mock_freeze_calls[1].pid == 7002 &&
+          g_mock_freeze_calls[1].flags == 1,
+          "4.7 rule off restores flags=1");
+
+    /* 4.8 global off (master_off) & shutdown restore flags=1 */
+    mock_clear_freeze_calls();
+    write_file_atomic(BGKILL_CONFIG_PATH,
+        "global on\n"
+        "bid:com.alipay.iphoneclient on min=10 max=5 nofreeze=1\n");
+    CHECK(bgkill_load_config() == 0, "4.8 enable rule");
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.8 applied flags=0");
+    write_file_atomic(BGKILL_CONFIG_PATH,
+        "global off\n"
+        "bid:com.alipay.iphoneclient on min=10 max=5 nofreeze=1\n");
+    CHECK(bgkill_load_config() == 0, "4.8 global off");
+    CHECK(g_mock_nfreeze_calls == 2 && g_mock_freeze_calls[1].flags == 1, "4.8 master_off restores flags=1");
+
+    /* Re-apply then test bgkill.txt deleted (cfg_absent) */
+    mock_clear_freeze_calls();
+    write_file_atomic(BGKILL_CONFIG_PATH,
+        "global on\n"
+        "bid:com.alipay.iphoneclient on min=10 max=5 nofreeze=1\n");
+    CHECK(bgkill_load_config() == 0, "4.8b re-enable");
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.8b applied flags=0");
+    unlink(BGKILL_CONFIG_PATH);
+    CHECK(bgkill_load_config() == -1, "4.8b bgkill.txt deleted returns -1");
+    CHECK(g_mock_nfreeze_calls == 2 && g_mock_freeze_calls[1].flags == 1, "4.8b cfg_absent restores flags=1");
+
+    /* 4.9 CRITICAL PID-REUSE SAFETY: reused PID MUST NEVER receive flags=1! */
+    /* Case A: PID reused by a system daemon (/usr/libexec/runningboardd) */
+    mock_clear_freeze_calls();
+    write_file_atomic(BGKILL_CONFIG_PATH,
+        "global on\n"
+        "bid:com.alipay.iphoneclient on min=10 max=5 nofreeze=1\n");
+    CHECK(bgkill_load_config() == 0, "4.9a reload");
+    mock_clear_procs();
+    mock_set_proc(7003, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 100, 1700003000, 222, 90003);
+    list[0].pid = 7003; list[0].priority = 30; list[0].state = JP_MEMSTAT_SUSPENDED;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.9a applied flags=0 to 7003");
+    /* Simulate Alipay exited and PID 7003 was reused by runningboardd (even with same start_sec!) */
+    mock_set_proc(7003, 180, 0, sys_daemon, 20, 1700003000, 222, 90003);
+    bgkill_nofreeze_restore_all("shutdown");
+    CHECK(g_mock_nfreeze_calls == 1,
+          "4.9a PID reused by system daemon REFUSES to call cmd 18 flags=1");
+
+    /* Case B: Same binary path, DIFFERENT start_sec / uniqueid (app relaunched on same PID) */
+    mock_clear_freeze_calls();
+    mock_clear_procs();
+    mock_set_proc(7004, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 100, 1700004000, 333, 90004);
+    list[0].pid = 7004;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.9b applied flags=0 to 7004");
+    mock_set_proc(7004, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 100, 1700004999, 444, 90099);
+    bgkill_nofreeze_restore_all("shutdown");
+    CHECK(g_mock_nfreeze_calls == 1,
+          "4.9b changed start_sec/uniqueid REFUSES to call cmd 18 flags=1");
+
+    /* Case C: PID reused by a different user App bundle */
+    mock_clear_freeze_calls();
+    mock_clear_procs();
+    mock_set_proc(7005, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 100, 1700005000, 555, 90005);
+    list[0].pid = 7005;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.9c applied flags=0 to 7005");
+    mock_set_proc(7005, 30, JP_MEMSTAT_SUSPENDED, other_bin, 100, 1700005000, 555, 90005);
+    bgkill_nofreeze_restore_all("shutdown");
+    CHECK(g_mock_nfreeze_calls == 1,
+          "4.9c PID reused by other app bundle REFUSES to call cmd 18 flags=1");
+
+    /* Case D: Valid live process on clean shutdown DOES restore flags=1 */
+    mock_clear_freeze_calls();
+    mock_clear_procs();
+    mock_set_proc(7006, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 100, 1700006000, 666, 90006);
+    list[0].pid = 7006;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.9d applied flags=0 to 7006");
+    bgkill_nofreeze_restore_all("shutdown");
+    CHECK(g_mock_nfreeze_calls == 2 &&
+          g_mock_freeze_calls[1].pid == 7006 &&
+          g_mock_freeze_calls[1].flags == 1,
+          "4.9d verified live process restores flags=1 on shutdown");
+
+    /* 4.10 Kernel failure logs once without spamming steady rounds */
+    mock_clear_freeze_calls();
+    test_logs_reset();
+    g_mock_freeze_rc = -1;
+    g_mock_freeze_errno = EPERM;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 &&
+          test_logs_count_substr("nofreeze_fail pid=7006 bid=com.alipay.iphoneclient errno=") == 1,
+          "4.10 kernel error logs once and suppresses repeated steady-bg retries");
+
+    printf("[4] Optional B bgkill nofreeze=0|1 parsing, apply/restore & PID-reuse safety OK\n");
+}
+
+/* [5] App & daemon source anchors */
+static void test_v095_source_anchors(void) {
+    char *js = read_repo_file("src/jetpilotd.c");
+    char *mh = read_repo_file("src/app/JPModels.h");
+    char *mm = read_repo_file("src/app/JPModels.m");
+    char *bh = read_repo_file("src/app/JPBgKillTabVC.h");
+    char *bm = read_repo_file("src/app/JPBgKillTabVC.m");
+    CHECK(js && mh && mm && bh && bm, "read daemon and App source files");
+    if (js && mh && mm && bh && bm) {
+        CHECK(strstr(js, "#define MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE 18") != NULL,
+              "daemon defines MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE 18");
+        CHECK(strstr(js, "\"--probe-freeze\"") != NULL,
+              "daemon provides --probe-freeze CLI");
+        CHECK(strstr(js, "bgkill_nofreeze_restore_all(\"shutdown\");") != NULL,
+              "daemon restores nofreeze on clean shutdown");
+        CHECK(strstr(js, "jp_lock_change_needs_slow(") != NULL,
+              "daemon wires jp_lock_change_needs_slow");
+        CHECK(strstr(js, "jp_restart_sm_wait_ms(") != NULL,
+              "daemon wires jp_restart_sm_wait_ms");
+        CHECK(strstr(mh, "BOOL noFreeze;") != NULL,
+              "JPModels.h declares JPBgKillRule.noFreeze");
+        CHECK(strstr(mm, "isEqualToString:@\"nofreeze\"") != NULL &&
+              strstr(mm, "nofreeze=1") != NULL,
+              "JPModels.m parses and serializes nofreeze=1");
+        CHECK(strstr(bh, "BOOL currentNoFreeze;") != NULL,
+              "JPBgKillTabVC.h declares currentNoFreeze");
+        CHECK(strstr(bm, "禁止系统冻结") != NULL &&
+              strstr(bm, "noFreezeSwitchToggled:") != NULL &&
+              strstr(bm, "· 禁冻结") != NULL,
+              "JPBgKillTabVC.m wires nofreeze switch UI and card badge");
+    }
+    free(js); free(mh); free(mm); free(bh); free(bm);
+    printf("[5] v0.9.5 daemon & App source anchors OK\n");
+}
+
+int main(void) {
+    test_item1_post_restore_yield();
+    test_item2_daytime_wake_and_scan();
+    test_item3_restart_sm_wait();
+    test_optb_bgkill_nofreeze();
+    test_v095_source_anchors();
+
+    unlink(CONFIG_PATH);
+    unlink(BGKILL_CONFIG_PATH);
+    rmdir(CONFIG_DIR);
+
+    if (g_fail != 0) {
+        fprintf(stderr, "FAILED: %d check(s)\n", g_fail);
+        return 1;
+    }
+    printf("ALL V0.9.5 CHANGES TESTS OK\n");
+    return 0;
+}
