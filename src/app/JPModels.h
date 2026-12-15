@@ -229,6 +229,7 @@ extern uint64_t JPGetDeviceMemcapMB(void);
 @property (nonatomic, assign, getter=isEnabled) BOOL enabled;
 @property (nonatomic, assign) NSInteger min;                      // 分钟: 0 ~ 720
 @property (nonatomic, assign) NSInteger max;                      // 每天次数: 1 ~ 30
+@property (nonatomic, assign) BOOL noFreeze;                      // 禁止系统冻结 (nofreeze=1)
 @property (nonatomic, copy) NSString *displayName;
 @property (nonatomic, assign) NSInteger lineIndex;
 @property (nonatomic, assign) BOOL isDuplicate;

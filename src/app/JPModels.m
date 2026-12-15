@@ -1009,6 +1009,7 @@ const NSInteger kBgKillMaxRules = 32;
         _enabled = NO; // 新建规则默认关闭
         _min = kBgKillDefaultMin;
         _max = kBgKillDefaultMax;
+        _noFreeze = NO;
     }
     return self;
 }
@@ -1163,8 +1164,8 @@ static BOOL JPIsKillFrozenRawLine(NSString *rawText) {
             }
         }
 
-        /* 规则行格式: bid:<bid> on|off min=<分钟> max=<每天次数> (4 个 token) */
-        if (tokens.count != 4 || ![tokens[0] hasPrefix:@"bid:"]) {
+        /* 规则行格式: bid:<bid> on|off min=<分钟> max=<每天次数> [nofreeze=0|1] (4~5 个 token) */
+        if (tokens.count < 4 || tokens.count > 5 || ![tokens[0] hasPrefix:@"bid:"]) {
             JPBgKillLine *l = [JPBgKillLine new];
             l.isUnknownOrComment = YES;
             l.rawText = rawLine;
@@ -1195,10 +1196,11 @@ static BOOL JPIsKillFrozenRawLine(NSString *rawText) {
         }
 
         BOOL bad = NO;
-        BOOL hasMin = NO, hasMax = NO;
+        BOOL hasMin = NO, hasMax = NO, hasNoFreeze = NO;
         NSInteger valMin = 0, valMax = 0;
+        BOOL valNoFreeze = NO;
 
-        for (int k = 2; k < 4; k++) {
+        for (NSUInteger k = 2; k < tokens.count; k++) {
             NSString *tok = tokens[k];
             NSRange eq = [tok rangeOfString:@"="];
             if (eq.location == NSNotFound || eq.location == 0 || eq.location == tok.length - 1) {
@@ -1221,6 +1223,10 @@ static BOOL JPIsKillFrozenRawLine(NSString *rawText) {
                 if (hasMax || v < kBgKillMinMax || v > kBgKillMaxMax) { bad = YES; break; }
                 valMax = v;
                 hasMax = YES;
+            } else if ([key isEqualToString:@"nofreeze"]) {
+                if (hasNoFreeze || (v != 0 && v != 1)) { bad = YES; break; }
+                valNoFreeze = (v == 1);
+                hasNoFreeze = YES;
             } else {
                 bad = YES;
                 break;
@@ -1240,6 +1246,7 @@ static BOOL JPIsKillFrozenRawLine(NSString *rawText) {
         r.enabled = enabled;
         r.min = valMin;
         r.max = valMax;
+        r.noFreeze = valNoFreeze;
         r.lineIndex = (NSInteger)cfg.lines.count;
 
         JPBgKillLine *l = [JPBgKillLine new];
@@ -1283,9 +1290,11 @@ static BOOL JPIsKillFrozenRawLine(NSString *rawText) {
             [outputLines addObject:l.rawText ?: @""];
         } else {
             JPBgKillRule *r = l.rule;
-            NSString *rLine = [NSString stringWithFormat:@"bid:%@ %@ min=%ld max=%ld",
-                               r.bid, r.enabled ? @"on" : @"off",
-                               (long)r.min, (long)r.max];
+            NSString *rLine = r.noFreeze
+                ? [NSString stringWithFormat:@"bid:%@ %@ min=%ld max=%ld nofreeze=1",
+                   r.bid, r.enabled ? @"on" : @"off", (long)r.min, (long)r.max]
+                : [NSString stringWithFormat:@"bid:%@ %@ min=%ld max=%ld",
+                   r.bid, r.enabled ? @"on" : @"off", (long)r.min, (long)r.max];
             [newLines addObject:l];
             [outputLines addObject:rLine];
         }

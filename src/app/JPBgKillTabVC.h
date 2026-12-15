@@ -66,6 +66,7 @@
 @property (nonatomic, assign) NSInteger currentMin;
 @property (nonatomic, assign) NSInteger currentMax;
 @property (nonatomic, assign) BOOL isEnabled;
+@property (nonatomic, assign) BOOL currentNoFreeze;
 @property (nonatomic, copy) NSString *currentDisplayName;
 @property (nonatomic, assign) NSInteger todayCount;
 @property (nonatomic, assign) BOOL hasRelaunchRestartRule;

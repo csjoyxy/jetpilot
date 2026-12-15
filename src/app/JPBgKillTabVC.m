@@ -140,19 +140,20 @@
 - (void)updateStatus {
     self.ruleSwitch.on = self.rule.isEnabled;
     NSInteger today = self.appState ? self.appState.today : 0;
+    NSString *nfTag = self.rule.noFreeze ? @" · 禁冻结" : @"";
     if (self.rule.isDuplicate) {
         self.statusLabel.text = @"⚠️ 重复，只有第一条生效";
         self.statusLabel.textColor = UIColor.systemRedColor;
         self.alpha = 1.0;
     } else if (!self.rule.isEnabled) {
-        self.statusLabel.text = [NSString stringWithFormat:@"未启用 · 今日 %ld 次", (long)today];
+        self.statusLabel.text = [NSString stringWithFormat:@"未启用 · 今日 %ld 次%@", (long)today, nfTag];
         self.statusLabel.textColor = UIColor.secondaryLabelColor;
         self.alpha = 0.65;
     } else {
         if (self.rule.min == 0) {
-            self.statusLabel.text = [NSString stringWithFormat:@"已在后台立即清理 · 今日 %ld 次", (long)today];
+            self.statusLabel.text = [NSString stringWithFormat:@"已在后台立即清理 · 今日 %ld 次%@", (long)today, nfTag];
         } else {
-            self.statusLabel.text = [NSString stringWithFormat:@"已在后台 %ld 分钟清理 · 今日 %ld 次", (long)self.rule.min, (long)today];
+            self.statusLabel.text = [NSString stringWithFormat:@"已在后台 %ld 分钟清理 · 今日 %ld 次%@", (long)self.rule.min, (long)today, nfTag];
         }
         self.statusLabel.textColor = (today > 0) ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
         self.alpha = 1.0;
@@ -255,6 +256,7 @@
     self.currentMin = (self.rule.min >= kBgKillMinMin && self.rule.min <= kBgKillMaxMin) ? self.rule.min : kBgKillDefaultMin;
     self.currentMax = (self.rule.max >= kBgKillMinMax && self.rule.max <= kBgKillMaxMax) ? self.rule.max : kBgKillDefaultMax;
     self.isEnabled = self.rule.isEnabled;
+    self.currentNoFreeze = self.rule.noFreeze;
     self.currentDisplayName = self.rule.displayName ?: @"";
 
     JPStatusInfo *st = [JPStatusInfo loadCurrentStatus];
@@ -317,6 +319,7 @@
     self.rule.min = self.currentMin;
     self.rule.max = self.currentMax;
     self.rule.enabled = self.isEnabled;
+    self.rule.noFreeze = self.currentNoFreeze;
     self.rule.displayName = self.currentDisplayName;
 
     NSError *error = nil;
@@ -345,7 +348,7 @@
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 3;
     if (section == 1) return 1;
-    if (section == 2) return 2;
+    if (section == 2) return 3;
     if (section == 3) return 1;
     return 0;
 }
@@ -379,6 +382,14 @@
         fixedLabel.numberOfLines = 0;
         fixedLabel.text = @"在后台连续待满设定时间就直接结束这个 App，不看内存。正在播放、导航、通话或下载的 App 也会被结束，不要给这类 App 开启。锁屏期间照样计时。";
         [stack addArrangedSubview:fixedLabel];
+
+        UILabel *noFreezeLabel = [UILabel new];
+        noFreezeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        noFreezeLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+        noFreezeLabel.textColor = UIColor.secondaryLabelColor;
+        noFreezeLabel.numberOfLines = 0;
+        noFreezeLabel.text = @"「禁止系统冻结」开启后，系统不再把该 App 冻结压入闪存（减少无用冻结与闪存写入），适合用完即走的 App；关闭开关、删规则或停止守护进程时自动恢复系统默认。";
+        [stack addArrangedSubview:noFreezeLabel];
 
         if (self.currentMin == 0) {
             UILabel *min0Label = [UILabel new];
@@ -454,7 +465,7 @@
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             }
             return cell;
-        } else {
+        } else if (indexPath.row == 1) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
             cell.textLabel.text = @"每天上限";
             cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld 次", (long)self.currentMax];
@@ -469,6 +480,21 @@
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             }
+            return cell;
+        } else {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"禁止系统冻结";
+            cell.textLabel.textColor = self.isEnabled ? UIColor.labelColor : UIColor.secondaryLabelColor;
+            UISwitch *sw = [UISwitch new];
+            sw.on = self.currentNoFreeze;
+            sw.enabled = self.isEnabled;
+            [sw setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                forAxis:UILayoutConstraintAxisHorizontal];
+            [sw setContentHuggingPriority:UILayoutPriorityRequired
+                                  forAxis:UILayoutConstraintAxisHorizontal];
+            [sw addTarget:self action:@selector(noFreezeSwitchToggled:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
             return cell;
         }
     } else {
@@ -497,6 +523,10 @@
 - (void)masterSwitchToggled:(UISwitch *)sender {
     self.isEnabled = sender.isOn;
     [self.tableView reloadData];
+}
+
+- (void)noFreezeSwitchToggled:(UISwitch *)sender {
+    self.currentNoFreeze = sender.isOn;
 }
 
 - (void)promptEditMin {

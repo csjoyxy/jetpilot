@@ -2648,6 +2648,12 @@ typedef struct {
 #ifndef MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES
 #define MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES  8
 #endif
+#ifndef MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE
+#define MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE 18
+#endif
+#ifndef MEMORYSTATUS_CMD_GET_PROCESS_IS_FREEZABLE
+#define MEMORYSTATUS_CMD_GET_PROCESS_IS_FREEZABLE 19
+#endif
 #ifndef MEMORYSTATUS_MEMLIMIT_ATTR_FATAL
 #define MEMORYSTATUS_MEMLIMIT_ATTR_FATAL          0x1
 #endif
@@ -2719,6 +2725,7 @@ typedef struct {
     int     enabled;
     int32_t min;
     int32_t max;
+    int     nofreeze;   /* v0.9.5: 1 = 禁止 XNU 将该 App 冻结到闪存 (MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE) */
 } bgkill_rule_t;
 
 typedef struct {
@@ -2741,6 +2748,17 @@ typedef struct {
     int    daymax_logged;  /* v0.8.8 BL-017: 本日已输出过 BGK skip=daymax 行 */
 } bgkill_rule_state_t;
 
+/* v0.9.5: 按 bid 追踪已施加 P_MEMSTAT_FREEZE_DISABLED 的目标进程及完整身份，
+ * 以便关闭选项/删规则/停服时安全恢复 flags=1（严禁复用 PID 误改系统进程）。 */
+typedef struct {
+    char            bid[128];
+    pid_t           nf_pid;
+    proc_identity_t nf_ident;
+    int             nf_applied;
+    int             nf_was_fg;
+    int             nf_fail_logged;
+} bgkill_nofreeze_state_t;
+
 static bgkill_rule_t g_bgkill_rules[BGKILL_MAX_RULES];
 static int g_nbgkill_rules = 0;
 static int g_bgkill_master = 1;
@@ -2756,6 +2774,8 @@ static jp_file_stamp_t s_bgkill_cfg_stamp = {0};
 
 static bgkill_rule_state_t g_bgkill_rule_states[BGKILL_MAX_RULES];
 static int g_nbgkill_rule_states = 0;
+static bgkill_nofreeze_state_t g_bgkill_nofreeze[BGKILL_MAX_RULES];
+static int g_nbgkill_nofreeze = 0;
 
 static int g_memp_level_first_logged = 0;
 
@@ -8427,7 +8447,174 @@ static int bgkill_rule_cfg_equal(const bgkill_rule_t *a, const bgkill_rule_t *b)
     if (a->enabled != b->enabled) return 0;
     if (a->min != b->min) return 0;
     if (a->max != b->max) return 0;
+    if (a->nofreeze != b->nofreeze) return 0;
     return 1;
+}
+
+/* v0.9.5: 逐进程控制 XNU 冻结资格（MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE=18）。
+ * XNU 每次调用都会写一条 os_log，因此严禁每轮重复写入，仅在状态跃迁（新 PID / fg->bg / 关闭恢复）时调用。 */
+static int jp_set_process_freezable(pid_t pid, int freezable) {
+    if (pid <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return memorystatus_control(MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE,
+                                pid, freezable ? 1 : 0, NULL, 0);
+}
+
+static int bgkill_nofreeze_find_idx(const char *bid) {
+    if (!bid || bid[0] == '\0') return -1;
+    for (int i = 0; i < g_nbgkill_nofreeze; i++) {
+        if (strcmp(g_bgkill_nofreeze[i].bid, bid) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void bgkill_nofreeze_remove_idx(int idx) {
+    if (idx < 0 || idx >= g_nbgkill_nofreeze) return;
+    for (int i = idx; i + 1 < g_nbgkill_nofreeze; i++) {
+        g_bgkill_nofreeze[i] = g_bgkill_nofreeze[i + 1];
+    }
+    g_nbgkill_nofreeze--;
+    memset(&g_bgkill_nofreeze[g_nbgkill_nofreeze], 0, sizeof(g_bgkill_nofreeze[0]));
+}
+
+static void bgkill_nofreeze_clear_bid(const char *bid) {
+    int idx = bgkill_nofreeze_find_idx(bid);
+    if (idx >= 0) {
+        bgkill_nofreeze_remove_idx(idx);
+    }
+}
+
+/* 恢复 flags=1 前严格核验实时进程身份（uniqueid + start_sec/usec + main_app_binary + bid），
+ * 防止 PID 退出复用给系统守护进程后误把系统进程改成可冻结！ */
+static void bgkill_nofreeze_restore_idx(int idx, const char *reason) {
+    if (idx < 0 || idx >= g_nbgkill_nofreeze) return;
+    bgkill_nofreeze_state_t ns = g_bgkill_nofreeze[idx];
+    bgkill_nofreeze_remove_idx(idx);
+
+    if (!ns.nf_applied || ns.nf_pid <= 0) return;
+
+    proc_identity_t cur_ident;
+    if (pulse_get_proc_identity(ns.nf_pid, &cur_ident) != 0 ||
+        !pulse_compare_proc_identity(&ns.nf_ident, &cur_ident)) {
+        JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=identity pid=%d bid=%s trigger=%s",
+              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
+        return;
+    }
+    if (!memp_is_main_app_binary(cur_ident.path)) {
+        JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=path pid=%d bid=%s trigger=%s",
+              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
+        return;
+    }
+    const char *actual_bid = app_bid_for_path(cur_ident.path);
+    if (!actual_bid || strcmp(actual_bid, ns.bid) != 0) {
+        JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=bid pid=%d bid=%s trigger=%s",
+              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
+        return;
+    }
+
+    int rc = jp_set_process_freezable(ns.nf_pid, 1);
+    int err = (rc == 0) ? 0 : errno;
+    JPLOG(JP_INFO, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=%d",
+          "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown", err);
+}
+
+static void bgkill_nofreeze_restore_bid(const char *bid, const char *reason) {
+    int idx = bgkill_nofreeze_find_idx(bid);
+    if (idx >= 0) {
+        bgkill_nofreeze_restore_idx(idx, reason);
+    }
+}
+
+static void bgkill_nofreeze_restore_all(const char *reason) {
+    while (g_nbgkill_nofreeze > 0) {
+        bgkill_nofreeze_restore_idx(g_nbgkill_nofreeze - 1, reason);
+    }
+}
+
+static void bgkill_nofreeze_mark_fg(const char *bid, pid_t pid) {
+    if (!bid || bid[0] == '\0' || pid <= 0) return;
+    int idx = bgkill_nofreeze_find_idx(bid);
+    if (idx >= 0 && g_bgkill_nofreeze[idx].nf_pid == pid) {
+        g_bgkill_nofreeze[idx].nf_was_fg = 1;
+    }
+}
+
+static void bgkill_nofreeze_apply(const char *bid, pid_t pid) {
+    if (!bid || bid[0] == '\0' || pid <= 0) return;
+
+    int idx = bgkill_nofreeze_find_idx(bid);
+    if (idx >= 0) {
+        bgkill_nofreeze_state_t *existing = &g_bgkill_nofreeze[idx];
+        if (existing->nf_pid == pid && !existing->nf_was_fg &&
+            (existing->nf_applied || existing->nf_fail_logged)) {
+            return; /* 稳态后台无跃迁，零 syscall / 零 os_log */
+        }
+    }
+
+    proc_identity_t cur_ident;
+    if (pulse_get_proc_identity(pid, &cur_ident) != 0 ||
+        !memp_is_main_app_binary(cur_ident.path)) {
+        return;
+    }
+    const char *actual_bid = app_bid_for_path(cur_ident.path);
+    if (!actual_bid || strcmp(actual_bid, bid) != 0) {
+        return;
+    }
+
+    bgkill_nofreeze_state_t *ns = NULL;
+    if (idx >= 0) {
+        ns = &g_bgkill_nofreeze[idx];
+    } else {
+        if (g_nbgkill_nofreeze >= BGKILL_MAX_RULES) return;
+        ns = &g_bgkill_nofreeze[g_nbgkill_nofreeze++];
+        memset(ns, 0, sizeof(*ns));
+        rst_str_copy(ns->bid, sizeof(ns->bid), bid);
+    }
+
+    int prev_pid = ns->nf_pid;
+    int rc = jp_set_process_freezable(pid, 0);
+    if (rc == 0) {
+        ns->nf_pid = pid;
+        ns->nf_ident = cur_ident;
+        ns->nf_applied = 1;
+        ns->nf_was_fg = 0;
+        ns->nf_fail_logged = 0;
+        JPLOG(JP_INFO, "%-6s nofreeze pid=%d bid=%s rc=0", "BGK", (int)pid, bid);
+    } else {
+        int err = errno;
+        ns->nf_pid = pid;
+        ns->nf_applied = 0;
+        ns->nf_was_fg = 0;
+        if (prev_pid != pid || !ns->nf_fail_logged) {
+            ns->nf_fail_logged = 1;
+            JPLOG(JP_WARN, "%-6s nofreeze_fail pid=%d bid=%s errno=%d",
+                  "BGK", (int)pid, bid, err);
+        }
+    }
+}
+
+static void bgkill_nofreeze_reconcile_cfg(const char *reason) {
+    if (g_bgkill_cfg_file_absent || !g_bgkill_master) {
+        bgkill_nofreeze_restore_all(reason);
+        return;
+    }
+    for (int i = g_nbgkill_nofreeze - 1; i >= 0; i--) {
+        int keep = 0;
+        for (int j = 0; j < g_nbgkill_rules; j++) {
+            if (g_bgkill_rules[j].enabled && g_bgkill_rules[j].nofreeze &&
+                strcmp(g_bgkill_rules[j].bid, g_bgkill_nofreeze[i].bid) == 0) {
+                keep = 1;
+                break;
+            }
+        }
+        if (!keep) {
+            bgkill_nofreeze_restore_idx(i, reason);
+        }
+    }
 }
 
 static bgkill_rule_state_t *bgkill_get_rule_state(const char *bid) {
@@ -8496,6 +8683,7 @@ static int bgkill_load_config(void) {
         g_bgkill_cfg_bad_count = 0;
         g_bgkill_bandgate = 1;   /* 配置消失时回到安全的默认门禁 */
         g_bgkill_kill_frozen = 0; /* 配置消失时回到默认：跳过 75 档冻结态 */
+        bgkill_nofreeze_restore_all("cfg_absent");
         return -1;
     }
 
@@ -8598,8 +8786,8 @@ static int bgkill_load_config(void) {
             continue;
         }
 
-        /* 规则行格式: bid:<bid> on|off min=<分钟> max=<每天次数> (4 个 token) */
-        if (ntokens != 4) {
+        /* 规则行格式: bid:<bid> on|off min=<分钟> max=<每天次数> [nofreeze=0|1] (4~5 个 token) */
+        if (ntokens < 4 || ntokens > 5) {
             bad_line_count++;
             JPLOG(JP_ERR, "%-6s cfg_bad line=%d text=%s", "BGK", line_no, raw_text);
             continue;
@@ -8642,11 +8830,12 @@ static int bgkill_load_config(void) {
             continue;
         }
 
-        int has_min = 0, has_max = 0;
+        int has_min = 0, has_max = 0, has_nofreeze = 0;
         int32_t val_min = 0, val_max = 0;
+        int val_nofreeze = 0;
         int bad = 0;
 
-        for (int k = 2; k < 4; k++) {
+        for (int k = 2; k < ntokens; k++) {
             char *eq = strchr(tokens[k], '=');
             if (!eq || eq == tokens[k] || *(eq + 1) == '\0') {
                 bad = 1;
@@ -8674,6 +8863,11 @@ static int bgkill_load_config(void) {
                 if (v < BGKILL_MIN_MAX || v > BGKILL_MAX_MAX) { bad = 1; break; }
                 val_max = (int32_t)v;
                 has_max = 1;
+            } else if (strcmp(key, "nofreeze") == 0) {
+                if (has_nofreeze) { bad = 1; break; }
+                if (v != 0 && v != 1) { bad = 1; break; }
+                val_nofreeze = (int)v;
+                has_nofreeze = 1;
             } else {
                 bad = 1;
                 break;
@@ -8693,11 +8887,13 @@ static int bgkill_load_config(void) {
         }
 
         bgkill_rule_t *br = &parsed_rules[nparsed++];
+        memset(br, 0, sizeof(*br));
         strncpy(br->bid, bid, sizeof(br->bid) - 1);
         br->bid[sizeof(br->bid) - 1] = '\0';
         br->enabled = enabled;
         br->min = val_min;
         br->max = val_max;
+        br->nofreeze = val_nofreeze;
     }
     fclose(f);
 
@@ -8707,6 +8903,9 @@ static int bgkill_load_config(void) {
     if (parsed_master != g_bgkill_master) {
         g_bgkill_master = parsed_master;
         JPLOG(JP_INFO, "%-6s master=%s", "BGK", g_bgkill_master ? "on" : "off");
+        if (!g_bgkill_master) {
+            bgkill_nofreeze_restore_all("master_off");
+        }
     }
     if (parsed_bandgate != g_bgkill_bandgate) {
         g_bgkill_bandgate = parsed_bandgate;
@@ -8740,9 +8939,10 @@ static int bgkill_load_config(void) {
         JPLOG(JP_INFO, "%-6s cfg rules=%d file=%s",
               "BGK", nparsed, file_absent ? "absent" : "ok");
         for (int i = 0; i < nparsed; i++) {
-            JPLOG(JP_DEBUG, "%-6s cfg_rule i=%d bid=%s on=%d min=%d max=%d",
+            JPLOG(JP_DEBUG, "%-6s cfg_rule i=%d bid=%s on=%d min=%d max=%d nofreeze=%d",
                   "BGK", i, parsed_rules[i].bid, parsed_rules[i].enabled,
-                  (int)parsed_rules[i].min, (int)parsed_rules[i].max);
+                  (int)parsed_rules[i].min, (int)parsed_rules[i].max,
+                  parsed_rules[i].nofreeze);
         }
         /* H2: 整块替换规则数组必须在写锁内完成（worker 可能正在读） */
         pthread_rwlock_wrlock(&s_rule_lock);
@@ -8768,6 +8968,7 @@ static int bgkill_load_config(void) {
             }
         }
         g_nbgkill_rule_states = new_nbgkill_rule_states;
+        bgkill_nofreeze_reconcile_cfg("cfg_change");
     }
 
     return 0;
@@ -8876,6 +9077,7 @@ static void bgkill_log_skip(const bgkill_rule_t *rule, bgkill_rule_state_t *st,
 
 static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
     if (g_bgkill_cfg_file_absent || !g_bgkill_master) {
+        bgkill_nofreeze_restore_all("inactive");
         for (int i = 0; i < g_nbgkill_rule_states; i++) {
             bgkill_clear_pid_tracking(&g_bgkill_rule_states[i]);
         }
@@ -8905,8 +9107,12 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         bgkill_check_date_reset(st, &tm_now);
 
         if (!rule->enabled) {
+            bgkill_nofreeze_restore_bid(rule->bid, "rule_off");
             bgkill_clear_pid_tracking(st);
             continue;
+        }
+        if (!rule->nofreeze) {
+            bgkill_nofreeze_restore_bid(rule->bid, "opt_off");
         }
 
         /* 查找该 bid 的用户 App 主进程 */
@@ -8925,6 +9131,7 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         }
 
         if (main_pid <= 0) {
+            bgkill_nofreeze_clear_bid(rule->bid);
             bgkill_clear_pid_tracking(st);
             continue;
         }
@@ -8993,6 +9200,15 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
                         st->bg_rounds = 1;
                     }
                 }
+            }
+        }
+
+        /* v0.9.5: 逐规则禁冻结（nofreeze=1）：前台仅记标记，后台且非预热空壳时按跃迁施加一次 flags=0 */
+        if (rule->nofreeze) {
+            if (is_fg_screen) {
+                bgkill_nofreeze_mark_fg(rule->bid, main_pid);
+            } else if (!st->prewarm_hold) {
+                bgkill_nofreeze_apply(rule->bid, main_pid);
             }
         }
 
@@ -9145,6 +9361,7 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         if (kill_errno == 0 || kill_errno == ESRCH) {
             st->today_count++;
             snprintf(st->last_kill_hhmm, sizeof(st->last_kill_hhmm), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+            bgkill_nofreeze_clear_bid(rule->bid);
         }
         int today_n = st->today_count;
 
@@ -9851,6 +10068,9 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
                         bst->prewarm_logged = 0;
                         bst->frozen_skip_logged = 0;
                     }
+                    if (g_bgkill_rules[i].nofreeze) {
+                        bgkill_nofreeze_mark_fg(ev->bid, ev->pid);
+                    }
                     break;
                 }
             }
@@ -9916,6 +10136,18 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
     } else if ((ev->state == JP_BKS_STATE_BG_RUNNING ||
                 ev->state == JP_BKS_STATE_BG_SUSPENDED) && ev->pid > 0) {
         uint32_t prev_st = appmon_prev_state_swap(ev->bid, ev->pid, ev->state);
+        /* v0.9.5: 确认真 8->4 退后台瞬间 O(1) 立即置 P_MEMSTAT_FREEZE_DISABLED，
+         * 抢在 iOS 15~30s 冻结前生效，无需额外慢扫（dasd 后台预热无 prev_st=FG 不会被误触）。 */
+        if (!from_seed && prev_st == JP_BKS_STATE_FOREGROUND &&
+            !g_bgkill_cfg_file_absent && g_bgkill_master) {
+            for (int i = 0; i < g_nbgkill_rules; i++) {
+                if (g_bgkill_rules[i].enabled && g_bgkill_rules[i].nofreeze &&
+                    strcmp(g_bgkill_rules[i].bid, ev->bid) == 0) {
+                    bgkill_nofreeze_apply(ev->bid, ev->pid);
+                    break;
+                }
+            }
+        }
         if (!from_seed && need_bg_scan_io) {
             if (appmon_is_slow_bgkill_only(ev->bid)) {
                 bgkill_rule_state_t *bst = bgkill_get_rule_state(ev->bid);
@@ -9981,6 +10213,7 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
             pthread_mutex_unlock(&s_pulse_mutex);
         }
     } else if (ev->state == JP_BKS_STATE_TERMINATED) {
+        bgkill_nofreeze_clear_bid(ev->bid);
         if (ev->pid > 0) {
             (void)appmon_prev_state_swap(ev->bid, ev->pid, 0);
         } else {
@@ -10427,6 +10660,49 @@ int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         if (argv[i] && strcmp(argv[i], "--probe") == 0) {
             exit(0);
+        }
+        if (argv[i] && strcmp(argv[i], "--probe-freeze") == 0) {
+            pid_t target_pid = getpid();
+            if (i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
+                char *endp = NULL;
+                errno = 0;
+                long v = strtol(argv[i + 1], &endp, 10);
+                if (errno == 0 && endp && *endp == '\0' && v > 0) {
+                    target_pid = (pid_t)v;
+                } else {
+                    fprintf(stderr, "invalid pid: %s\n", argv[i + 1]);
+                    exit(2);
+                }
+            }
+            int self_probe = (target_pid == getpid());
+            int get_before = -1, get_before_err = 0;
+            if (self_probe) {
+                errno = 0;
+                get_before = memorystatus_control(MEMORYSTATUS_CMD_GET_PROCESS_IS_FREEZABLE,
+                                                  target_pid, 0, NULL, 0);
+                get_before_err = (get_before < 0) ? errno : 0;
+            }
+            errno = 0;
+            int rc0 = jp_set_process_freezable(target_pid, 0);
+            int err0 = (rc0 == 0) ? 0 : errno;
+            int get_mid = -1, get_mid_err = 0;
+            if (self_probe) {
+                errno = 0;
+                get_mid = memorystatus_control(MEMORYSTATUS_CMD_GET_PROCESS_IS_FREEZABLE,
+                                               target_pid, 0, NULL, 0);
+                get_mid_err = (get_mid < 0) ? errno : 0;
+            }
+            errno = 0;
+            int rc1 = jp_set_process_freezable(target_pid, 1);
+            int err1 = (rc1 == 0) ? 0 : errno;
+            printf("probe-freeze pid=%d self=%d set0=%d(errno=%d) set1=%d(errno=%d)",
+                   (int)target_pid, self_probe, rc0, err0, rc1, err1);
+            if (self_probe) {
+                printf(" get_before=%d(errno=%d) get_mid=%d(errno=%d)",
+                       get_before, get_before_err, get_mid, get_mid_err);
+            }
+            printf("\n");
+            exit((rc0 == 0 && rc1 == 0) ? 0 : 1);
         }
     }
 
@@ -10974,6 +11250,7 @@ int main(int argc, char *argv[]) {
         g_pulse_thread_has_handle = 0;
     }
 
+    bgkill_nofreeze_restore_all("shutdown");
     appmon_close_pipe();
     act_dedup_flush_all();
     JPLOG(JP_INFO, "STOP");
