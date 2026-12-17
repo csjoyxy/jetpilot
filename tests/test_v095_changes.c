@@ -1,8 +1,9 @@
-/* test_v095_changes.c — v0.9.5 / Build 44 white-box regression & concurrency suite.
+/* test_v095_changes.c — v0.9.5 / Build 44-45 white-box regression & concurrency suite.
  *
  * Covers:
- *   [1] Item 1: jp_pulse_post_restore_should_yield() truth table, atomic g_pulse_queue_nonempty
- *       sync (including TSan concurrent producer/reader), and worker source-slice anchors.
+ *   [1] Item 1 + Build 45 P2-2: jp_pulse_post_restore_should_yield() & jp_pulse_ctrl_should_yield()
+ *       truth tables, atomic g_pulse_queue_nonempty sync (TSan concurrent producer/reader),
+ *       and pulse_worker_thread / pulse_ctrl_worker_thread source-slice anchors.
  *   [2] Item 2:
  *       (2a) pulse_next_wait_ms() direct rem_ms sleep when g_appmon_active==1 vs <=5s when 0;
  *       (2b) jp_lock_change_needs_slow() 30s throttle;
@@ -10,12 +11,14 @@
  *            pure-pulse / protect mainonly=1 / slow-bgkill / untracked / multi-proc / demote /
  *            restart / non-bid / FAST_MODE_LISTSCAN.
  *   [3] Item 3a: jp_restart_sm_wait_ms() for IDLE / WAIT_PID / WAIT_SETTLE.
- *   [4] Optional B: bgkill per-rule nofreeze=0|1 parsing (4-5 tokens, validation), cmd 18
- *       apply on confirmed 8->4 APPMON & bgkill_round(), prewarm skip, zero redundant syscalls
- *       in steady bg, fg->bg re-assert, restore flags=1 on opt-off/rule-off/delete/master-off/
- *       cfg-absent/shutdown, and PID-reuse negative checks (changed start_sec/uniqueid, system
- *       daemon path, different app bundle -> MUST NOT call flags=1).
- *   [5] App & daemon source anchors for noFreeze UI, --probe-freeze, and shutdown restore.
+ *   [4] Optional B + Build 45 P1-1/P1-2: bgkill per-rule nofreeze=0|1 parsing (4-5 tokens,
+ *       validation), cmd 18 apply on confirmed 8->4 APPMON & bgkill_round(), prewarm skip,
+ *       frozen-process skip (band=75 FROZEN), true-foreground-only mark_fg (ignoring 90/120
+ *       system elevation), 30s same-PID cooldown, zero redundant syscalls in steady bg,
+ *       fg->bg re-assert after cooldown, PID-scoped APPMON TERMINATED cleanup, restore flags=1
+ *       on opt-off/rule-off/delete/master-off/cfg-absent/shutdown, and PID-reuse negative checks.
+ *   [5] App & daemon source anchors for noFreeze UI (P1-3 disabled-rule badge hiding),
+ *       --probe-freeze, and shutdown restore.
  */
 
 #include <errno.h>
@@ -498,6 +501,10 @@ static void test_item1_post_restore_yield(void) {
     CHECK(jp_pulse_post_restore_should_yield(10, 0, DIAG_DETAILED) == 0, "continues sampling when DIAG_DETAILED and queue empty");
     CHECK(jp_pulse_post_restore_should_yield(25, 0, DIAG_BASIC) == 0, "continues sampling when DIAG_BASIC and queue empty");
 
+    /* Build 45 P2-2: ctrl worker yields immediately when real pulse queue is non-empty */
+    CHECK(jp_pulse_ctrl_should_yield(0) == 0, "ctrl worker continues when queue empty");
+    CHECK(jp_pulse_ctrl_should_yield(1) == 1, "ctrl worker yields when queue non-empty");
+
     /* Queue sync + TSan concurrent reader */
     CHECK(atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire) == 0, "queue flag starts 0");
     tsan_yield_reader_t reader = { .iters = 100, .stop = 0, .saw_nonempty = 0 };
@@ -527,6 +534,17 @@ static void test_item1_post_restore_yield(void) {
             CHECK(range_has(wb, we, "g_pulse_queue_nonempty"), "worker reads atomic queue flag");
             CHECK(range_has(wb, we, "if (real_sec >= 60) break;"), "60s cutoff preserved");
             CHECK(range_has(wb, we, "if (post_sec >= 10) break;"), "10s survival cutoff preserved");
+        }
+        const char *cb = NULL, *ce = NULL;
+        CHECK(fn_slice(jsrc, "static void *pulse_ctrl_worker_thread(void *arg)", &cb, &ce),
+              "slice pulse_ctrl_worker_thread");
+        if (cb && ce) {
+            CHECK(range_has(cb, ce, "jp_pulse_ctrl_should_yield("),
+                  "ctrl worker calls queue-yield helper");
+            CHECK(range_has(cb, ce, "g_pulse_queue_nonempty"),
+                  "ctrl worker reads atomic queue flag");
+            CHECK(range_has(cb, ce, "if (real_sec >= 60) break;"),
+                  "ctrl worker preserves 60s cutoff");
         }
         free(jsrc);
     }
@@ -783,10 +801,12 @@ static void test_optb_bgkill_nofreeze(void) {
     CHECK(g_bgkill_rules[0].nofreeze == 1 && g_bgkill_rules[1].nofreeze == 0 && g_bgkill_rules[2].nofreeze == 0,
           "4.1 parsed nofreeze flags accurately (1, 0, 0)");
 
-    /* 4.2 Confirmed 8->4 APPMON applies SET_PROCESS_IS_FREEZABLE(pid, 0) in O(1) */
+    /* 4.2 Confirmed 8->4 APPMON applies SET_PROCESS_IS_FREEZABLE(pid, 0) in O(1)
+     * Use real mono_now() so bgkill_round()'s CLOCK_MONOTONIC does not see bg_s >= 600
+     * on hosts with uptime > 80000s (~22.2h) and kill mock PID 7001 with ESRCH. */
     g_appmon_active = 1;
     mock_set_proc(7001, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 120, 1700001000, 12345, 90001);
-    time_t mono = 80000;
+    time_t mono = mono_now();
     int nb = 0, nf = 0;
 
     push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_FOREGROUND, mono);
@@ -812,27 +832,120 @@ static void test_optb_bgkill_nofreeze(void) {
     bgkill_round(list, 1);
     CHECK(g_mock_nfreeze_calls == 1, "4.3 steady background makes 0 redundant cmd 18 calls");
 
-    /* 4.4 Returning to FG and back to BG re-asserts flags=0 once (defends against runningboardd reset) */
-    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_FOREGROUND, mono + 20);
+    /* 4.4 Cooldown & fg->bg re-assert (Build 45 P1-1):
+     * Within 30s cooldown, rapid fg->bg suppresses redundant cmd 18 (keeping nf_was_fg=1);
+     * after >= 30s, fg->bg re-asserts flags=0 once (defending against runningboardd reset). */
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_FOREGROUND, mono + 15);
     (void)appmon_drain_events_ex(&nb, &nf);
-    CHECK(g_mock_nfreeze_calls == 1, "4.4 FG marks nf_was_fg without calling cmd 18");
-    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_BG_RUNNING, mono + 25);
+    CHECK(g_mock_nfreeze_calls == 1, "4.4a FG marks nf_was_fg without calling cmd 18");
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_BG_RUNNING, mono + 20);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    CHECK(g_mock_nfreeze_calls == 1 && g_bgkill_nofreeze[0].nf_was_fg == 1,
+          "4.4b within 30s cooldown skips redundant cmd 18 and preserves nf_was_fg=1");
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_FOREGROUND, mono + 33);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_BG_RUNNING, mono + 35);
     (void)appmon_drain_events_ex(&nb, &nf);
     CHECK(g_mock_nfreeze_calls == 2 &&
           g_mock_freeze_calls[1].pid == 7001 &&
-          g_mock_freeze_calls[1].flags == 0,
-          "4.4 fg->bg re-asserts cmd 18 flags=0 once");
+          g_mock_freeze_calls[1].flags == 0 &&
+          g_bgkill_nofreeze[0].nf_was_fg == 0,
+          "4.4c after 30s cooldown fg->bg re-asserts cmd 18 flags=0 once");
+
+    /* 4.4d System elevation (90 / 120) in bgkill_round MUST NOT mark nf_was_fg or trigger re-apply */
+    g_bgkill_nofreeze[0].nf_last_apply_mono = 0; /* clear cooldown so only mark_fg guards it */
+    list[0].pid = 7001; list[0].priority = 90; list[0].state = 0;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_bgkill_nofreeze[0].nf_was_fg == 0,
+          "4.4d band=90 system elevation does not mark nf_was_fg");
+    list[0].priority = BAND_SYSTEM_ELEVATED; list[0].state = 0;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_bgkill_nofreeze[0].nf_was_fg == 0,
+          "4.4d band=120 system elevation does not mark nf_was_fg");
+    list[0].priority = 30; list[0].state = JP_MEMSTAT_SUSPENDED;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 2,
+          "4.4d drop from 90/120 back to bg makes 0 redundant cmd 18 calls");
+
+    /* 4.4e Without APPMON, exact BAND_FOREGROUND(100) marks nf_was_fg, while 90/120 still do not */
+    g_appmon_active = 0;
+    list[0].priority = BAND_SYSTEM_ELEVATED; list[0].state = 0;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_bgkill_nofreeze[0].nf_was_fg == 0,
+          "4.4e no-APPMON band=120 still does not mark nf_was_fg");
+    list[0].priority = BAND_FOREGROUND; list[0].state = 0;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_bgkill_nofreeze[0].nf_was_fg == 1,
+          "4.4e no-APPMON exact BAND_FOREGROUND(100) marks nf_was_fg");
+    g_bgkill_nofreeze[0].nf_was_fg = 0;
+    g_appmon_active = 1;
+
+    /* 4.4f Stale APPMON TERMINATED(old_pid) MUST NOT wipe new_pid's nofreeze record (Build 45 P1-2) */
+    push_appmon_event("com.alipay.iphoneclient", 6999, JP_BKS_STATE_TERMINATED, mono + 40);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    CHECK(g_nbgkill_nofreeze == 1 && g_bgkill_nofreeze[0].nf_pid == 7001,
+          "4.4f stale TERMINATED(old_pid) preserves active new_pid nofreeze slot");
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_TERMINATED, mono + 41);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    CHECK(g_nbgkill_nofreeze == 0,
+          "4.4f matching TERMINATED(cur_pid) clears nofreeze slot");
+    /* Re-apply for 4.5 toggle-off test */
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_FOREGROUND, mono + 42);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    push_appmon_event("com.alipay.iphoneclient", 7001, JP_BKS_STATE_BG_RUNNING, mono + 43);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    CHECK(g_mock_nfreeze_calls == 3 && g_mock_freeze_calls[2].flags == 0,
+          "4.4f re-applied flags=0 to 7001 before 4.5");
 
     /* 4.5 Toggling nofreeze=1 -> nofreeze=0 in config immediately restores flags=1 */
     write_file_atomic(BGKILL_CONFIG_PATH,
         "global on\n"
         "bid:com.alipay.iphoneclient on min=10 max=5 nofreeze=0\n");
     CHECK(bgkill_load_config() == 0, "4.5 reload with nofreeze=0");
-    CHECK(g_mock_nfreeze_calls == 3 &&
-          g_mock_freeze_calls[2].pid == 7001 &&
-          g_mock_freeze_calls[2].flags == 1,
+    CHECK(g_mock_nfreeze_calls == 4 &&
+          g_mock_freeze_calls[3].pid == 7001 &&
+          g_mock_freeze_calls[3].flags == 1,
           "4.5 toggling nofreeze=0 restores cmd 18 flags=1");
     CHECK(g_nbgkill_nofreeze == 0, "4.5 nofreeze slot cleared after restore");
+
+    /* 4.5b Already-frozen process (band=75 + JP_MEMSTAT_FROZEN) is skipped for cmd 18 (Build 45 P1-1) */
+    mock_clear_freeze_calls();
+    write_file_atomic(BGKILL_CONFIG_PATH,
+        "global on\n"
+        "bid:com.alipay.iphoneclient on min=10 max=5 nofreeze=1\n");
+    CHECK(bgkill_load_config() == 0, "4.5b reload with nofreeze=1");
+    mock_clear_procs();
+    mock_set_proc(7010, BAND_FREEZER, JP_MEMSTAT_SUSPENDED | JP_MEMSTAT_FROZEN,
+                  alipay_bin, 120, 1700001900, 100, 90010);
+    list[0].pid = 7010;
+    list[0].priority = BAND_FREEZER;
+    list[0].state = JP_MEMSTAT_SUSPENDED | JP_MEMSTAT_FROZEN;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 0 && g_nbgkill_nofreeze == 0,
+          "4.5b already-frozen band=75 process skips cmd 18 in bgkill_round");
+    /* Also verify APPMON 8->4 live-entry check skips if process is already frozen */
+    push_appmon_event("com.alipay.iphoneclient", 7010, JP_BKS_STATE_FOREGROUND, mono + 50);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    push_appmon_event("com.alipay.iphoneclient", 7010, JP_BKS_STATE_BG_RUNNING, mono + 51);
+    (void)appmon_drain_events_ex(&nb, &nf);
+    CHECK(g_mock_nfreeze_calls == 0,
+          "4.5b APPMON 8->4 live-entry check skips frozen band=75 process");
+    /* Once thawed (band=30, FROZEN cleared), cmd 18 applies normally */
+    mock_set_proc(7010, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 120, 1700001900, 100, 90010);
+    list[0].priority = 30;
+    list[0].state = JP_MEMSTAT_SUSPENDED;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].pid == 7010 &&
+          g_mock_freeze_calls[0].flags == 0,
+          "4.5b thawed process receives cmd 18 flags=0 normally");
+    bgkill_nofreeze_clear_bid("com.alipay.iphoneclient");
 
     /* 4.6 Prewarm shell (<40MB, never FG) is NOT touched by bgkill_round; applies once >= 40MB */
     mock_clear_freeze_calls();
@@ -996,8 +1109,10 @@ static void test_v095_source_anchors(void) {
               "JPBgKillTabVC.h declares currentNoFreeze");
         CHECK(strstr(bm, "禁止系统冻结") != NULL &&
               strstr(bm, "noFreezeSwitchToggled:") != NULL &&
-              strstr(bm, "· 禁冻结") != NULL,
-              "JPBgKillTabVC.m wires nofreeze switch UI and card badge");
+              strstr(bm, "· 禁冻结") != NULL &&
+              strstr(bm, "(self.rule.isEnabled && self.rule.noFreeze)") != NULL &&
+              strstr(bm, "未启用 · 今日 %ld 次%@") == NULL,
+              "JPBgKillTabVC.m wires nofreeze switch UI and hides badge when rule disabled");
     }
     free(js); free(mh); free(mm); free(bh); free(bm);
     printf("[5] v0.9.5 daemon & App source anchors OK\n");

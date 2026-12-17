@@ -2749,7 +2749,9 @@ typedef struct {
 } bgkill_rule_state_t;
 
 /* v0.9.5: 按 bid 追踪已施加 P_MEMSTAT_FREEZE_DISABLED 的目标进程及完整身份，
- * 以便关闭选项/删规则/停服时安全恢复 flags=1（严禁复用 PID 误改系统进程）。 */
+ * 以便关闭选项/删规则/停服时安全恢复 flags=1（严禁复用 PID 误改系统进程）。
+ * Build 45: 增加同 PID 最短冷却间隔，防止短时抖动反复写内核 os_log。 */
+#define BGKILL_NOFREEZE_COOLDOWN_SEC 30
 typedef struct {
     char            bid[128];
     pid_t           nf_pid;
@@ -2757,6 +2759,7 @@ typedef struct {
     int             nf_applied;
     int             nf_was_fg;
     int             nf_fail_logged;
+    time_t          nf_last_apply_mono;
 } bgkill_nofreeze_state_t;
 
 static bgkill_rule_t g_bgkill_rules[BGKILL_MAX_RULES];
@@ -4833,6 +4836,12 @@ static inline int jp_pulse_post_restore_should_yield(int elapsed_post_restore,
     return (queue_nonempty || diag_lv == DIAG_OFF) ? 1 : 0;
 }
 
+/* v0.9.5 Build 45: 对照组只读采样在队列已有真 pulse 候选等候时立即交出 worker，
+ * 避免低优对照组占位 60s 把同时退后台的真候选拖成 PULSE_LATE。 */
+static inline int jp_pulse_ctrl_should_yield(int queue_nonempty) {
+    return queue_nonempty ? 1 : 0;
+}
+
 /* H1 并发原子性：in_progress/pid/running 全部原子化。
  * running 是 worker 完成的唯一权威信号：worker 先清逻辑态，最后
  * atomic_store(running,0,release)；主循环以 atomic_load(running,acquire)==0
@@ -6655,9 +6664,18 @@ static void *pulse_ctrl_worker_thread(void *arg) {
     clock_gettime(CLOCK_MONOTONIC, &t_start);
 
     for (int sec = 1; sec <= 60; sec++) {
+        if (g_got_sigterm || g_pulse_stop_requested) break;
+        if (jp_pulse_ctrl_should_yield(
+                atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire))) {
+            break;
+        }
         usleep(1000 * 1000);
         if (jp_locked_now()) was_locked = 1;
         if (g_got_sigterm || g_pulse_stop_requested) break;
+        if (jp_pulse_ctrl_should_yield(
+                atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire))) {
+            break;
+        }
 
         struct proc_bsdinfo bi;
         if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) != sizeof(bi)) {
@@ -8488,6 +8506,17 @@ static void bgkill_nofreeze_clear_bid(const char *bid) {
     }
 }
 
+/* v0.9.5 Build 45: 按 (bid, pid) 精确清理；pid > 0 时仅在槽位记录与退出 PID 一致时移除，
+ * 防止旧进程迟到的 APPMON TERMINATED 事件误抹新拉起进程的 nofreeze 记录导致漏恢复 flags=1。 */
+static void bgkill_nofreeze_clear_bid_pid(const char *bid, pid_t pid) {
+    int idx = bgkill_nofreeze_find_idx(bid);
+    if (idx < 0) return;
+    if (pid > 0 && g_bgkill_nofreeze[idx].nf_pid != pid) {
+        return;
+    }
+    bgkill_nofreeze_remove_idx(idx);
+}
+
 /* 恢复 flags=1 前严格核验实时进程身份（uniqueid + start_sec/usec + main_app_binary + bid），
  * 防止 PID 退出复用给系统守护进程后误把系统进程改成可冻结！ */
 static void bgkill_nofreeze_restore_idx(int idx, const char *reason) {
@@ -8543,15 +8572,43 @@ static void bgkill_nofreeze_mark_fg(const char *bid, pid_t pid) {
     }
 }
 
-static void bgkill_nofreeze_apply(const char *bid, pid_t pid) {
+static void bgkill_nofreeze_apply(const char *bid, pid_t pid,
+                                  int32_t cur_band, uint32_t cur_state,
+                                  int state_known, time_t now_mono) {
     if (!bid || bid[0] == '\0' || pid <= 0) return;
+    if (now_mono <= 0) now_mono = mono_now();
 
     int idx = bgkill_nofreeze_find_idx(bid);
     if (idx >= 0) {
         bgkill_nofreeze_state_t *existing = &g_bgkill_nofreeze[idx];
-        if (existing->nf_pid == pid && !existing->nf_was_fg &&
-            (existing->nf_applied || existing->nf_fail_logged)) {
-            return; /* 稳态后台无跃迁，零 syscall / 零 os_log */
+        if (existing->nf_pid == pid) {
+            if (!existing->nf_was_fg &&
+                (existing->nf_applied || existing->nf_fail_logged)) {
+                return; /* 稳态后台无跃迁，零 syscall / 零 os_log */
+            }
+            if (existing->nf_last_apply_mono > 0 &&
+                now_mono >= existing->nf_last_apply_mono &&
+                (now_mono - existing->nf_last_apply_mono) < (time_t)BGKILL_NOFREEZE_COOLDOWN_SEC) {
+                return; /* 同 PID 30s 冷却期内跳过重设（保留 nf_was_fg，满冷却后再补） */
+            }
+        }
+    }
+
+    /* v0.9.5 Build 45: 已在 75 档冷冻室（或带 FROZEN 位的 >=75 进程）调用 cmd 18 flags=0
+     * 虽返回 0 但 XNU 不会立即解冻，直接跳过避免白写内核 os_log 与无意义循环。 */
+    if (state_known) {
+        if (jp_is_frozen_at_or_above_freezer(cur_band, cur_state)) {
+            return;
+        }
+    } else {
+        int32_t live_band = -1;
+        uint32_t live_state = 0;
+        if (jp_read_current_entry(pid, &live_band, &live_state) == 0) {
+            if (jp_is_frozen_at_or_above_freezer(live_band, live_state)) {
+                return;
+            }
+        } else if (errno == ESRCH) {
+            return;
         }
     }
 
@@ -8583,12 +8640,14 @@ static void bgkill_nofreeze_apply(const char *bid, pid_t pid) {
         ns->nf_applied = 1;
         ns->nf_was_fg = 0;
         ns->nf_fail_logged = 0;
+        ns->nf_last_apply_mono = now_mono;
         JPLOG(JP_INFO, "%-6s nofreeze pid=%d bid=%s rc=0", "BGK", (int)pid, bid);
     } else {
         int err = errno;
         ns->nf_pid = pid;
         ns->nf_applied = 0;
         ns->nf_was_fg = 0;
+        ns->nf_last_apply_mono = now_mono;
         if (prev_pid != pid || !ns->nf_fail_logged) {
             ns->nf_fail_logged = 1;
             JPLOG(JP_WARN, "%-6s nofreeze_fail pid=%d bid=%s errno=%d",
@@ -9203,12 +9262,17 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
             }
         }
 
-        /* v0.9.5: 逐规则禁冻结（nofreeze=1）：前台仅记标记，后台且非预热空壳时按跃迁施加一次 flags=0 */
+        /* v0.9.5 Build 45: 逐规则禁冻结（nofreeze=1）：
+         * 仅真前台才置 nf_was_fg（APPMON 启用时由 BKS 前台事件唯一驱动；无 APPMON 兜底仅认精确 BAND_FOREGROUND=100），
+         * 避免后台系统抬升 (90 / 120) 被误判为前台导致同 PID 反复重设 cmd 18；
+         * 后台且非预热空壳、未进冷冻室时按跃迁+冷却施加一次 flags=0。 */
         if (rule->nofreeze) {
             if (is_fg_screen) {
-                bgkill_nofreeze_mark_fg(rule->bid, main_pid);
+                if (!g_appmon_active && main_cur == BAND_FOREGROUND) {
+                    bgkill_nofreeze_mark_fg(rule->bid, main_pid);
+                }
             } else if (!st->prewarm_hold) {
-                bgkill_nofreeze_apply(rule->bid, main_pid);
+                bgkill_nofreeze_apply(rule->bid, main_pid, main_cur, main_state, 1, now_mono);
             }
         }
 
@@ -9361,7 +9425,7 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         if (kill_errno == 0 || kill_errno == ESRCH) {
             st->today_count++;
             snprintf(st->last_kill_hhmm, sizeof(st->last_kill_hhmm), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
-            bgkill_nofreeze_clear_bid(rule->bid);
+            bgkill_nofreeze_clear_bid_pid(rule->bid, main_pid);
         }
         int today_n = st->today_count;
 
@@ -10143,7 +10207,7 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
             for (int i = 0; i < g_nbgkill_rules; i++) {
                 if (g_bgkill_rules[i].enabled && g_bgkill_rules[i].nofreeze &&
                     strcmp(g_bgkill_rules[i].bid, ev->bid) == 0) {
-                    bgkill_nofreeze_apply(ev->bid, ev->pid);
+                    bgkill_nofreeze_apply(ev->bid, ev->pid, -1, 0, 0, ev->mono);
                     break;
                 }
             }
@@ -10213,7 +10277,7 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
             pthread_mutex_unlock(&s_pulse_mutex);
         }
     } else if (ev->state == JP_BKS_STATE_TERMINATED) {
-        bgkill_nofreeze_clear_bid(ev->bid);
+        bgkill_nofreeze_clear_bid_pid(ev->bid, ev->pid);
         if (ev->pid > 0) {
             (void)appmon_prev_state_swap(ev->bid, ev->pid, 0);
         } else {

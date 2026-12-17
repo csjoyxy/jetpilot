@@ -140,13 +140,13 @@
 - (void)updateStatus {
     self.ruleSwitch.on = self.rule.isEnabled;
     NSInteger today = self.appState ? self.appState.today : 0;
-    NSString *nfTag = self.rule.noFreeze ? @" · 禁冻结" : @"";
+    NSString *nfTag = (self.rule.isEnabled && self.rule.noFreeze) ? @" · 禁冻结" : @"";
     if (self.rule.isDuplicate) {
         self.statusLabel.text = @"⚠️ 重复，只有第一条生效";
         self.statusLabel.textColor = UIColor.systemRedColor;
         self.alpha = 1.0;
     } else if (!self.rule.isEnabled) {
-        self.statusLabel.text = [NSString stringWithFormat:@"未启用 · 今日 %ld 次%@", (long)today, nfTag];
+        self.statusLabel.text = [NSString stringWithFormat:@"未启用 · 今日 %ld 次", (long)today];
         self.statusLabel.textColor = UIColor.secondaryLabelColor;
         self.alpha = 0.65;
     } else {
