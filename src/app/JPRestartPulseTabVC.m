@@ -73,25 +73,27 @@
     self.paramLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.paramLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
     self.paramLabel.textColor = UIColor.secondaryLabelColor;
-    self.paramLabel.numberOfLines = 1;
-    self.paramLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.paramLabel.numberOfLines = 0;
+    self.paramLabel.lineBreakMode = NSLineBreakByWordWrapping;
     [self.paramLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [self.paramLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
 
     NSString *bgStr = (self.rule.bg % 60 == 0) ?
-        [NSString stringWithFormat:@"%ld分", (long)(self.rule.bg / 60)] :
-        [NSString stringWithFormat:@"%ld秒", (long)self.rule.bg];
+        [NSString stringWithFormat:@"%ld 分", (long)(self.rule.bg / 60)] :
+        [NSString stringWithFormat:@"%ld 秒", (long)self.rule.bg];
     NSString *relaunchStr = (self.rule.relaunch == 1) ? @"自动拉起" : @"不拉起";
     NSString *assertStr = (self.rule.allowAssert == 1) ? @" · 含后台断言" : @"";
-    self.paramLabel.text = [NSString stringWithFormat:@"%ld MB · 后台 %@ · 每天 %ld 次 · %@%@",
+    self.paramLabel.text = [NSString stringWithFormat:@"%ld MB · 后台 %@\n每天 %ld 次 · %@%@",
                             (long)self.rule.thr, bgStr, (long)self.rule.max, relaunchStr, assertStr];
     [self addSubview:self.paramLabel];
 
     self.statusLabel = [UILabel new];
     self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.statusLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
-    self.statusLabel.numberOfLines = 1;
-    self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.statusLabel.numberOfLines = 0;
+    self.statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
     [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [self addSubview:self.statusLabel];
 
     self.thrLabel = [UILabel new];
@@ -112,6 +114,8 @@
     [NSLayoutConstraint activateConstraints:@[
         [self.iconImageView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
         [self.iconImageView.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [self.iconImageView.topAnchor constraintGreaterThanOrEqualToAnchor:self.topAnchor constant:12],
+        [self.iconImageView.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomAnchor constant:-12],
         [self.iconImageView.widthAnchor constraintEqualToConstant:40],
         [self.iconImageView.heightAnchor constraintEqualToConstant:40],
 
@@ -134,11 +138,11 @@
 
         [self.paramLabel.topAnchor constraintEqualToAnchor:self.fragLabel.bottomAnchor constant:3],
         [self.paramLabel.leadingAnchor constraintEqualToAnchor:self.iconImageView.trailingAnchor constant:12],
-        [self.paramLabel.trailingAnchor constraintLessThanOrEqualToAnchor:chevron.leadingAnchor constant:-8],
+        [self.paramLabel.trailingAnchor constraintEqualToAnchor:chevron.leadingAnchor constant:-8],
 
         [self.statusLabel.topAnchor constraintEqualToAnchor:self.paramLabel.bottomAnchor constant:3],
         [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.iconImageView.trailingAnchor constant:12],
-        [self.statusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:chevron.leadingAnchor constant:-8],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:chevron.leadingAnchor constant:-8],
         [self.statusLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-12]
     ]];
 

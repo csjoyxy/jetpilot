@@ -70,8 +70,9 @@
 
     self.titleLabel = [UILabel new];
     self.titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+    self.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     self.titleLabel.textColor = UIColor.labelColor;
+    self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                                      forAxis:UILayoutConstraintAxisHorizontal];
     NSString *dName = ResolveDisplayNameHelper([NSString stringWithFormat:@"bid:%@", self.rule.bid], self.installedApps);
@@ -83,22 +84,41 @@
     self.subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.subtitleLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     self.subtitleLabel.textColor = UIColor.secondaryLabelColor;
+    self.subtitleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     [self.subtitleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                                         forAxis:UILayoutConstraintAxisHorizontal];
     self.subtitleLabel.text = self.rule.bid;
     [self addSubview:self.subtitleLabel];
 
+    self.paramLabel = [UILabel new];
+    self.paramLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.paramLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
+    self.paramLabel.textColor = UIColor.secondaryLabelColor;
+    self.paramLabel.numberOfLines = 0;
+    self.paramLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    [self.paramLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                     forAxis:UILayoutConstraintAxisHorizontal];
+    [self.paramLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                     forAxis:UILayoutConstraintAxisVertical];
+    [self addSubview:self.paramLabel];
+
     self.statusLabel = [UILabel new];
     self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.statusLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
+    self.statusLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
     self.statusLabel.textColor = UIColor.secondaryLabelColor;
+    self.statusLabel.numberOfLines = 0;
+    self.statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
     [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                                       forAxis:UILayoutConstraintAxisHorizontal];
+    [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                      forAxis:UILayoutConstraintAxisVertical];
     [self addSubview:self.statusLabel];
 
     [NSLayoutConstraint activateConstraints:@[
         [self.iconImageView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
-        [self.iconImageView.topAnchor constraintEqualToAnchor:self.topAnchor constant:14],
+        [self.iconImageView.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [self.iconImageView.topAnchor constraintGreaterThanOrEqualToAnchor:self.topAnchor constant:12],
+        [self.iconImageView.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomAnchor constant:-12],
         [self.iconImageView.widthAnchor constraintEqualToConstant:40],
         [self.iconImageView.heightAnchor constraintEqualToConstant:40],
 
@@ -113,9 +133,13 @@
         [self.subtitleLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
         [self.subtitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.ruleSwitch.leadingAnchor constant:-8],
 
-        [self.statusLabel.topAnchor constraintEqualToAnchor:self.subtitleLabel.bottomAnchor constant:4],
+        [self.paramLabel.topAnchor constraintEqualToAnchor:self.subtitleLabel.bottomAnchor constant:3],
+        [self.paramLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
+        [self.paramLabel.trailingAnchor constraintEqualToAnchor:self.ruleSwitch.leadingAnchor constant:-8],
+
+        [self.statusLabel.topAnchor constraintEqualToAnchor:self.paramLabel.bottomAnchor constant:3],
         [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.titleLabel.leadingAnchor],
-        [self.statusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.ruleSwitch.leadingAnchor constant:-8],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:self.ruleSwitch.leadingAnchor constant:-8],
         [self.statusLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-12]
     ]];
 
@@ -141,20 +165,24 @@
     self.ruleSwitch.on = self.rule.isEnabled;
     NSInteger today = self.appState ? self.appState.today : 0;
     NSString *nfTag = (self.rule.isEnabled && self.rule.noFreeze) ? @" · 禁冻结" : @"";
+    self.statusLabel.text = [NSString stringWithFormat:@"今日 %ld 次", (long)today];
     if (self.rule.isDuplicate) {
-        self.statusLabel.text = @"⚠️ 重复，只有第一条生效";
-        self.statusLabel.textColor = UIColor.systemRedColor;
+        self.paramLabel.text = @"⚠️ 重复，只有第一条生效";
+        self.paramLabel.textColor = UIColor.systemRedColor;
+        self.statusLabel.textColor = UIColor.secondaryLabelColor;
         self.alpha = 1.0;
     } else if (!self.rule.isEnabled) {
-        self.statusLabel.text = [NSString stringWithFormat:@"未启用 · 今日 %ld 次", (long)today];
+        self.paramLabel.text = @"未启用";
+        self.paramLabel.textColor = UIColor.secondaryLabelColor;
         self.statusLabel.textColor = UIColor.secondaryLabelColor;
         self.alpha = 0.65;
     } else {
         if (self.rule.min == 0) {
-            self.statusLabel.text = [NSString stringWithFormat:@"后台立即清理%@ · 今日 %ld 次", nfTag, (long)today];
+            self.paramLabel.text = [NSString stringWithFormat:@"后台立即清理%@", nfTag];
         } else {
-            self.statusLabel.text = [NSString stringWithFormat:@"后台 %ld 分钟清理%@ · 今日 %ld 次", (long)self.rule.min, nfTag, (long)today];
+            self.paramLabel.text = [NSString stringWithFormat:@"后台 %ld 分钟清理%@", (long)self.rule.min, nfTag];
         }
+        self.paramLabel.textColor = UIColor.secondaryLabelColor;
         self.statusLabel.textColor = (today > 0) ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
         self.alpha = 1.0;
     }

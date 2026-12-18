@@ -1268,8 +1268,9 @@ static void test_v095_source_anchors(void) {
     char *mm = read_repo_file("src/app/JPModels.m");
     char *bh = read_repo_file("src/app/JPBgKillTabVC.h");
     char *bm = read_repo_file("src/app/JPBgKillTabVC.m");
-    CHECK(js && mh && mm && bh && bm, "read daemon and App source files");
-    if (js && mh && mm && bh && bm) {
+    char *rpm = read_repo_file("src/app/JPRestartPulseTabVC.m");
+    CHECK(js && mh && mm && bh && bm && rpm, "read daemon and App source files");
+    if (js && mh && mm && bh && bm && rpm) {
         CHECK(strstr(js, "#define MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE 18") != NULL,
               "daemon defines MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE 18");
         CHECK(strstr(js, "\"--probe-freeze\"") != NULL,
@@ -1297,19 +1298,39 @@ static void test_v095_source_anchors(void) {
         CHECK(strstr(mm, "isEqualToString:@\"nofreeze\"") != NULL &&
               strstr(mm, "nofreeze=1") != NULL,
               "JPModels.m parses and serializes nofreeze=1");
-        CHECK(strstr(bh, "BOOL currentNoFreeze;") != NULL,
-              "JPBgKillTabVC.h declares currentNoFreeze");
+        CHECK(strstr(bh, "BOOL currentNoFreeze;") != NULL &&
+              strstr(bh, "UILabel *paramLabel;") != NULL,
+              "JPBgKillTabVC.h declares currentNoFreeze and paramLabel");
         CHECK(strstr(bm, "禁止系统冻结") != NULL &&
               strstr(bm, "noFreezeSwitchToggled:") != NULL &&
               strstr(bm, "· 禁冻结") != NULL &&
               strstr(bm, "(self.rule.isEnabled && self.rule.noFreeze)") != NULL &&
               strstr(bm, "未启用 · 今日 %ld 次%@") == NULL &&
-              strstr(bm, "后台立即清理%@ · 今日 %ld 次") != NULL &&
-              strstr(bm, "后台 %ld 分钟清理%@ · 今日 %ld 次") != NULL &&
-              strstr(bm, "已在后台 %ld 分钟清理 · 今日 %ld 次%@") == NULL,
-              "JPBgKillTabVC.m places nofreeze badge before today count and hides when disabled");
+              strstr(bm, "self.paramLabel.numberOfLines = 0;") != NULL &&
+              strstr(bm, "self.statusLabel.numberOfLines = 0;") != NULL &&
+              strstr(bm, "self.paramLabel.text = @\"未启用\";") != NULL &&
+              strstr(bm, "self.statusLabel.text = [NSString stringWithFormat:@\"今日 %ld 次\", (long)today];") != NULL &&
+              strstr(bm, "self.paramLabel.text = [NSString stringWithFormat:@\"后台立即清理%@\", nfTag];") != NULL &&
+              strstr(bm, "self.paramLabel.text = [NSString stringWithFormat:@\"后台 %ld 分钟清理%@\", (long)self.rule.min, nfTag];") != NULL &&
+              strstr(bm, "后台 %ld 分钟清理%@ · 今日 %ld 次") == NULL &&
+              strstr(bm, "已在后台 %ld 分钟清理 · 今日 %ld 次%@") == NULL &&
+              strstr(bm, "[self.paramLabel.trailingAnchor constraintEqualToAnchor:self.ruleSwitch.leadingAnchor constant:-8]") != NULL &&
+              strstr(bm, "[self.statusLabel.trailingAnchor constraintEqualToAnchor:self.ruleSwitch.leadingAnchor constant:-8]") != NULL,
+              "JPBgKillTabVC.m splits rule summary and today count into two wrapping lines and hides badge when disabled");
+        const char *rc_beg = strstr(rpm, "@implementation JPRestartRuleCardView");
+        const char *rc_end = rc_beg ? strstr(rc_beg, "@end") : NULL;
+        CHECK(rc_beg && rc_end &&
+              range_has(rc_beg, rc_end, "self.paramLabel.numberOfLines = 0;") &&
+              range_has(rc_beg, rc_end, "self.statusLabel.numberOfLines = 0;") &&
+              range_has(rc_beg, rc_end, "NSLineBreakByWordWrapping") &&
+              range_has(rc_beg, rc_end, "%ld MB · 后台 %@\\n每天 %ld 次 · %@%@") &&
+              range_has(rc_beg, rc_end, "· 含后台断言") &&
+              range_has(rc_beg, rc_end, "已开启 · 近 7 天 %ld 次") &&
+              range_has(rc_beg, rc_end, "[self.paramLabel.trailingAnchor constraintEqualToAnchor:chevron.leadingAnchor constant:-8]") &&
+              range_has(rc_beg, rc_end, "[self.statusLabel.trailingAnchor constraintEqualToAnchor:chevron.leadingAnchor constant:-8]"),
+              "JPRestartPulseTabVC.m wraps restart card paramLabel onto two lines without truncation");
     }
-    free(js); free(mh); free(mm); free(bh); free(bm);
+    free(js); free(mh); free(mm); free(bh); free(bm); free(rpm);
     printf("[5] v0.9.5-v0.9.6 daemon & App source anchors OK\n");
 }
 
