@@ -10,17 +10,18 @@
 - **核心能力**：Jetsam 档位保护/降级（`protect [mainonly=1]` / `demote`）、后台温和内存释放（`pulse`）、超内存自动重启静默重拉（`restart`）、后台定时清理（`bgkill`，支持全局 `kill_frozen=0|1` 与逐规则 `nofreeze=0|1`）、`BKSApplicationStateMonitor` 零轮询前后台监听（`APPMON`）、默认关闭的 `CoreLocation` 重大位置变更静默自启（`SLC`），以及 `diag` / `loglevel debug` 24 小时内存侧自动回落。
 - **App 模块布局（`src/app/`）**：`main.m`、`JPModels.{h,m}`、`JPDaemonManager.{h,m}`、`JPSLCManager.{h,m}`、`JPSharedViews.{h,m}`、`JPMainTabVC.{h,m}`、`JPRestartPulseTabVC.{h,m}`、`JPBgKillTabVC.{h,m}`。
 - **当前状态**：
-  - 线上最新正式 Tag：**`v0.9.4`**（`37a17ea`，`main` / `origin/main`；Build `43`，已完成 15.2 小时连续过夜 + 日间真机验收并于 2026-12-15 正式发布）。
-  - 当前开发预览分支：**`review/v0.9.5`**（版本号 `0.9.5` / Build `44`，基于 `main` / `37a17ea` 切出，待真机验收后决定合入 `main`）。
-- **最后活动时间**：2026-12-15（完成 `v0.9.4` 正式发版，并推进 `v0.9.5` Build `44` 四项优化与逐规则 `nofreeze=0|1`）。
+  - 线上最新正式 Tag：**`v0.9.5`**（`763f317`，`main` / `origin/main`；Build `45`，已完成 18.10 小时连续过夜 + 日间实测及支付宝 `nofreeze_restore` / UI 验证并于 2026-12-18 正式发布）。
+  - 当前开发预览分支：**`review/v0.9.6`**（基于 `origin/main` / `763f317` 切出，用于轻量小修迭代，待真机验收后决定合入 `main`）。
+- **最后活动时间**：2026-12-18（`v0.9.5` Build `45` 正式发版，并切出 `review/v0.9.6` 启动轻量小修）。
 
 ---
 
 ## 2. 仓库状态
 
-- **当前分支**：`review/v0.9.5`（基于 `main` / `37a17ea` 切出）
+- **当前分支**：`review/v0.9.6`（基于 `origin/main` / `763f317` 切出）
 - **历史关键分支 / Tag 指针**：
-  - `main` & `origin/main` & Tag **`v0.9.4`**：`37a17ea`（Build `43`；含 Build `41–43` 完整特性与回归套件）
+  - `main` & `origin/main` & Tag **`v0.9.5`**：`763f317`（Build `45`；含 Build `44–45` 完整特性、加固与回归套件）
+  - Tag `v0.9.4`：`37a17ea`（Build `43`；含 Build `41–43` 完整特性与回归套件）
   - Tag `v0.9.3`：`f8e0016`（Build `40`）
   - Tag `v0.9.2`：`77b333f`（含 Build `37` 代码 `f19f212` 与 `docs/bench-design.md`）
   - Tag `v0.9.1`：`fee55f6`（Build `36`）
@@ -59,21 +60,29 @@
      - 零 `WARN`/`ERR`/`FAIL`、零 `ABORT`/`GONE`/`PID_REUSED`/`DUP_INSTANCE`、`set_fail_total=0`、`cfg_bad=0`、`wk_g250=0`。
      - 过夜纯锁屏深睡（`h=1..h=6`，6 小时）：`slow=128`（~21 次/h）、`cpu_ms` 仅 `173~307 ms/h`（均值 ~206 ms/h）、`energy=0`、`idle_wk=0`。
      - `pulse` 20 次实效优异（微信 14 次释放最高 `245 MB`，零误杀）；`RST kill` 在 `06:16:37` 成功清零微信并静默重拉；`mainonly=1` 零插件误抬。
+7. **早交 worker、亮屏瘦身、重启定型与逐规则 `nofreeze=0|1`（`v0.9.5` `763f317`，Build `44→45`，已发正式版）**
+   - **Build `44`（`8de10ce` / `6b5c60e` / `83c620a`，`tests/test_v095_changes.c`）**：
+     - `TARGET_REACHED` / `ABORT` 满 10s 存活监控后，队列非空（`_Atomic g_pulse_queue_nonempty`）或 `DIAG_OFF` 提前交出 worker；
+     - `pulse_next_wait_ms()` `APPMON` 直睡 `delay_s`、`jp_lock_change_needs_slow()` 30s 亮灭屏慢扫节流、`appmon_can_fast_only_bg_enter()` 已建档纯 `pulse`/`protect mainonly=1` `8->4` 直走 Tier 1 快轮；
+     - `jp_restart_sm_wait_ms()` 约束 `RST_STATE_WAIT_PID` / `RST_STATE_WAIT_SETTLE` 及时定型；
+     - `bgkill` 逐规则 `nofreeze=0|1`（`cmd 18` 跃迁施加 + 防 PID 复用核验恢复 `flags=1` + `--probe-freeze` + App Tab 3 开关）。
+   - **Build `45`（`763f317`）**：
+     - `bgkill_nofreeze_apply()` 排除后台 90/120 系统抬升误标 `nf_was_fg`、跳过 `>=75` 且带 `FROZEN` 位已冻结进程、增加同 PID 30s 冷却（`BGKILL_NOFREEZE_COOLDOWN_SEC`）；
+     - `bgkill_nofreeze_clear_bid_pid()` 按 `(bid, pid)` 精确清理 `APPMON TERMINATED` 与 `BGK kill`；
+     - `JPBgKillTabVC.m` 规则关闭时隐藏 `· 禁冻结` 标签；
+     - `pulse_ctrl_worker_thread()` 新增 `jp_pulse_ctrl_should_yield()` 队列非空提前交出 worker。
+   - **Build `45` 真机验收结果（iPhone 11 / iOS 16.4.1，`2026-12-17 23:59:17 → 2026-12-18 18:05:11`，18.10h + 支付宝专项验证）**：
+     - `nofreeze` 同 PID 刷屏彻底消除（8 个独立 PID 各恰 1 次 `rc=0`，0 重复）；过夜 6h `energy=0`、`wk_g250=0`；`PULSE_LATE=0`、`PULSE_GONE=0`、`ABORT=0`；亮屏 `RST relaunch` 3 次均 13–14s 定型；支付宝 `nofreeze_restore` 恢复闭环与禁用态 UI 隐藏标签均实测通过。
 
 ---
 
-## 4. 进行中（`review/v0.9.5` / Build `44`）
+## 4. 进行中（`review/v0.9.6` / Build `46` 轻量小修）
 
-1. **`TARGET_REACHED` / `ABORT` 满 10s 提前交出 worker**：保底完成 10s 存活监控（`elapsed_post_restore < 10`）后，若队列有其他 App 等候（`_Atomic g_pulse_queue_nonempty`）或处于日常 `DIAG_OFF` 模式，立即结束只读采样交出 worker，消除拼多多 `TARGET_REACHED` 堵死微信 15s 与白烧 1Hz CPU 问题。
-2. **亮屏唤醒与全表扫描进一步瘦身**：
-   - `pulse_next_wait_ms()`：`g_appmon_active == 1` 且未满 `delay_s` 时直睡到 `delay_s`（不先钳 5s），消除 `delay_s=10` 多余 5s 空醒；
-   - `jp_lock_change_needs_slow()`：锁屏/亮屏切换距上次慢轮 `< 30s` 时走 O(N) 快轮重断言与退避重置，不再触发 270 进程全表慢扫；
-   - `appmon_can_fast_only_bg_enter()`：`FAST_MODE_PID1 + APPMON` 下，已建档纯 `pulse` 或 `protect mainonly=1`（+ 可选慢速 `bgkill`）App 的 `8->4` 退后台直接走 Tier 1 O(1) 快轮，免除全表慢扫。
-3. **重启状态机及时定型**：`jp_restart_sm_wait_ms()` 在 `RST_STATE_WAIT_PID` / `RST_STATE_WAIT_SETTLE` 期间收敛休眠并在 2s / 10s 到点触发慢轮，避免锁屏 240s 退避把 `RST relaunch ok=1` 拖延 4 分钟。
-4. **`bgkill` 逐规则「禁止系统冻结」(`nofreeze=0|1`)**：
-   - `bgkill.txt` 规则行扩展为 4~5 token：`bid:<bid> on|off min=<m> max=<n> [nofreeze=0|1]`（默认 `0` 向下兼容）；
-   - 守护进程在确认真 `8->4`（O(1)）及 `bgkill_round()` 非预热后台时按跃迁调用一次 `memorystatus_control(18, pid, 0, NULL, 0)`（稳态零 syscall / 零 XNU `os_log`）；关闭选项、禁/删规则、`global off`、配置缺失或停服时，先核验完整实时身份（`uniqueid` + `start_sec/usec` + `memp_is_main_app_binary` + `bid`）防 PID 复用误改系统进程，再写回 `flags=1`；同步提供 `--probe-freeze [pid]` 命令行探针；
-   - App Tab 3 编辑页新增「禁止系统冻结」开关，卡片显示 `· 禁冻结` 标签。
+1. **P2-1 对照组提前让出标记与防配额污染**：`pulse_ctrl_worker_thread()` 命中 `jp_pulse_ctrl_should_yield()` 提前退出时，`PULSE_SKIP_CTRL` 行尾附 `yield=1` 且不递增 `ctrl_day_count` / `g_pulse_ctrl_global_today_count`，正常跑满 60s 格式不变，并补单测。
+2. **P2-2 `nofreeze_restore` 护栏日志分级与字段统一**：`bgkill_nofreeze_restore_idx()` 中 PID 复用拦截（身份/路径/bid 不符）升为 `JP_WARN`，进程已死 `ESRCH` 保持 `JP_DEBUG`；失败日志统一 `rc=-1 errno=%d`，成功保持 `rc=0`。
+3. **P2-3 `RST_STATE_WAIT_PID` 慢扫放宽**：将 `WAIT_PID` 强制全表慢扫阈值由 2s 放宽至 3–4s，且等待期不误推进 `g_locked_passes` 锁屏退避计数。
+4. **UI「· 禁冻结」标签防截断**：调整 `JPBgKillTabVC.m` 规则列表卡片副标题文案顺序或缩写，确保禁冻结标签在长文案截断前可见，保持禁用态隐藏不变。
+5. **M2 `set_priority()` 区分 `ESRCH` 与 `EPERM`**：进程瞬时退出（`ESRCH`）不累计 `g_set_fail_total`、不触发 App 红字告警；`EPERM` 及其他错误保持现有计数。
 
 ---
 
@@ -164,9 +173,11 @@ gh workflow run build-jetpilot.yml -R csjoyxy/jetpilot --ref <分支名>
 
 ## 9. 下一步
 
-1. **真机验收 `review/v0.9.5`（Build `44`）**：
-   - 验证 `TARGET_REACHED` 满 10s 提前释放 worker（观察 `pulse_ms` 大幅下降、拼多多不再堵微信）；
-   - 验证白天 `slow` / `pidpath` 次数进一步下降，锁屏重启定型在 ~10s 完成；
-   - 挑 1~2 个「用完即走」App（如支付宝 / 菜鸟）在后台定时清理页打开「禁止系统冻结」，核验日志中 `BGK nofreeze pid=... rc=0`、关闭或删规则时 `BGK nofreeze_restore ... rc=0`、且目标 App 不再因跳 75 档冻结而触发 `skip=frozen`。
-2. **确认通过后再合入 `main` 并打 `v0.9.5` 正式 Tag 发布**。
-3. **后续可推进第 4 Tab「版本对比（性能体检）」**（见 `docs/bench-design.md`）。
+1. **在 `review/v0.9.6`（Build `46`）落地 5 项轻量小修并过全套门禁**：
+   - P2-1 对照组让出 `yield=1` 标记 + 跳过 `ctrl_day_count` 累加与单测；
+   - P2-2 `bgkill_nofreeze_restore_idx()` PID 复用拦截升 `JP_WARN`、`ESRCH` 留 `JP_DEBUG`、失败统一 `rc=-1 errno=%d`；
+   - P2-3 `RST_STATE_WAIT_PID` 慢扫放宽至 3–4s 且不误推进 `g_locked_passes`；
+   - `JPBgKillTabVC.m` 卡片副标题缩短/调序，防「· 禁冻结」截断（禁用态仍隐藏）；
+   - M2 `set_priority()` 区分 `ESRCH`（不计 `g_set_fail_total`）与 `EPERM`。
+2. **真机验收 `review/v0.9.6`（Build `46`）**：重点核对对照组竞争场景 `yield=1`、Tab 3 卡片「· 禁冻结」不截断、以及 `RST_STATE_WAIT_PID` / `set_priority` 无回归，通过后再合入 `main` 并打 `v0.9.6` 正式 Tag。
+3. **后续规划**：第 4 Tab「版本对比（性能体检）」（见 `docs/bench-design.md`）与其他低优技术债（`docs/ROADMAP.md`）。
