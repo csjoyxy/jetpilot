@@ -242,7 +242,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.9.5"
+#define JP_VERSION   "0.9.6"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -1755,6 +1755,7 @@ enum {
     JP_WAIT_REASON_NORMAL   = 0,
     JP_WAIT_REASON_GATE_250 = 1,
     JP_WAIT_REASON_GATE_5S  = 2,
+    JP_WAIT_REASON_RST_SM   = 3,
 };
 
 typedef struct {
@@ -2105,32 +2106,40 @@ static int should_stop(void) {
 
 static int set_priority(pid_t pid, int32_t band) {
     memorystatus_priority_properties_t props = { band, 0 };
+    errno = 0;
     int rc = memorystatus_control(MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES,
                                   pid, 0, &props, sizeof(props));
     if (rc != 0) {
-        /* EPERM 多半是缺权限；记下来写进 status.txt，App 端红字展示 */
-        g_set_fail_total++;
-        g_last_err_no = errno;
-        {
-            /* 错误文本一并记录；管道符替换掉以免破坏字段分隔 */
-            const char *es = strerror(errno);
-            size_t n = 0;
-            while (es[n] && n < sizeof(g_last_err_text) - 1) {
-                char c = es[n];
-                g_last_err_text[n] = (c == '|') ? '/' : c;
-                n++;
+        int saved_errno = errno;
+        if (saved_errno == 0) saved_errno = EIO;
+        /* M2 (v0.9.6): 进程在扫描与写档间隙瞬时退出 (ESRCH) 属正常竞态，
+         * 不累计 g_set_fail_total、不覆写 g_last_err_*、不触发 App 红字告警；
+         * EPERM 及其他真实错误保持原计数与状态记录。 */
+        if (saved_errno != ESRCH) {
+            g_set_fail_total++;
+            g_last_err_no = saved_errno;
+            {
+                /* 错误文本一并记录；管道符替换掉以免破坏字段分隔 */
+                const char *es = strerror(saved_errno);
+                size_t n = 0;
+                while (es[n] && n < sizeof(g_last_err_text) - 1) {
+                    char c = es[n];
+                    g_last_err_text[n] = (c == '|') ? '/' : c;
+                    n++;
+                }
+                g_last_err_text[n] = '\0';
             }
-            g_last_err_text[n] = '\0';
+            g_last_err_pid = pid;
+            g_last_err_target = band;
+            time_t t = time(NULL);
+            struct tm tm_val;
+            localtime_r(&t, &tm_val);
+            strftime(g_last_err_time, sizeof(g_last_err_time),
+                     "%Y-%m-%d %H:%M:%S", &tm_val);
+            fprintf(stderr, "[JetPilot] set pid %d -> %d 失败: %s\n",
+                    pid, band, strerror(saved_errno));
         }
-        g_last_err_pid = pid;
-        g_last_err_target = band;
-        time_t t = time(NULL);
-        struct tm tm_val;
-        localtime_r(&t, &tm_val);
-        strftime(g_last_err_time, sizeof(g_last_err_time),
-                 "%Y-%m-%d %H:%M:%S", &tm_val);
-        fprintf(stderr, "[JetPilot] set pid %d -> %d 失败: %s\n",
-                pid, band, strerror(errno));
+        errno = saved_errno;
     }
     return rc;
 }
@@ -6663,10 +6672,12 @@ static void *pulse_ctrl_worker_thread(void *arg) {
     struct timespec t_start;
     clock_gettime(CLOCK_MONOTONIC, &t_start);
 
+    int ctrl_yielded = 0;
     for (int sec = 1; sec <= 60; sec++) {
         if (g_got_sigterm || g_pulse_stop_requested) break;
         if (jp_pulse_ctrl_should_yield(
                 atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire))) {
+            ctrl_yielded = 1;
             break;
         }
         usleep(1000 * 1000);
@@ -6674,6 +6685,7 @@ static void *pulse_ctrl_worker_thread(void *arg) {
         if (g_got_sigterm || g_pulse_stop_requested) break;
         if (jp_pulse_ctrl_should_yield(
                 atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire))) {
+            ctrl_yielded = 1;
             break;
         }
 
@@ -6732,17 +6744,25 @@ static void *pulse_ctrl_worker_thread(void *arg) {
 
     if (jp_locked_now()) was_locked = 1;
 
-    JPLOG(JP_INFO, "PULSE_SKIP_CTRL app=%s pid=%d fp0=%llu fp15=%s fp30=%s fp60=%s cpu_ms=%s bg_lag=%s bg_lag_max=%s locked=%d",
-          bid, (int)pid, (unsigned long long)fp0, s_fp15, s_fp30, s_fp60, s_ctrl_cpu_ms,
-          s_bg_lag, s_bg_lag_max, was_locked);
+    if (ctrl_yielded) {
+        /* v0.9.6 P2-1: 队列有真 pulse 候选取走 worker 时打 yield=1 区分截断，
+         * 且不递增对照组当日计数，避免白耗对照配额或污染正常 60s 对照口径。 */
+        JPLOG(JP_INFO, "PULSE_SKIP_CTRL app=%s pid=%d fp0=%llu fp15=%s fp30=%s fp60=%s cpu_ms=%s bg_lag=%s bg_lag_max=%s locked=%d yield=1",
+              bid, (int)pid, (unsigned long long)fp0, s_fp15, s_fp30, s_fp60, s_ctrl_cpu_ms,
+              s_bg_lag, s_bg_lag_max, was_locked);
+    } else {
+        JPLOG(JP_INFO, "PULSE_SKIP_CTRL app=%s pid=%d fp0=%llu fp15=%s fp30=%s fp60=%s cpu_ms=%s bg_lag=%s bg_lag_max=%s locked=%d",
+              bid, (int)pid, (unsigned long long)fp0, s_fp15, s_fp30, s_fp60, s_ctrl_cpu_ms,
+              s_bg_lag, s_bg_lag_max, was_locked);
 
-    pthread_mutex_lock(&s_pulse_mutex);
-    pulse_app_state_t *st = pulse_get_app_state(bid, today_str);
-    if (st) {
-        st->ctrl_day_count++;
+        pthread_mutex_lock(&s_pulse_mutex);
+        pulse_app_state_t *st = pulse_get_app_state(bid, today_str);
+        if (st) {
+            st->ctrl_day_count++;
+        }
+        g_pulse_ctrl_global_today_count++;
+        pthread_mutex_unlock(&s_pulse_mutex);
     }
-    g_pulse_ctrl_global_today_count++;
-    pthread_mutex_unlock(&s_pulse_mutex);
 
 ctrl_done:
     /* H1: 同 pulse worker——先清逻辑态，最后 running=0(release) */
@@ -8527,28 +8547,46 @@ static void bgkill_nofreeze_restore_idx(int idx, const char *reason) {
     if (!ns.nf_applied || ns.nf_pid <= 0) return;
 
     proc_identity_t cur_ident;
-    if (pulse_get_proc_identity(ns.nf_pid, &cur_ident) != 0 ||
-        !pulse_compare_proc_identity(&ns.nf_ident, &cur_ident)) {
-        JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=identity pid=%d bid=%s trigger=%s",
+    errno = 0;
+    if (pulse_get_proc_identity(ns.nf_pid, &cur_ident) != 0) {
+        int id_err = errno;
+        if (id_err == ESRCH) {
+            JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=esrch pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
+        } else {
+            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=identity_err errno=%d pid=%d bid=%s trigger=%s",
+                  "BGK", id_err, (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
+        }
+        return;
+    }
+    if (!pulse_compare_proc_identity(&ns.nf_ident, &cur_ident)) {
+        JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=identity pid=%d bid=%s trigger=%s",
               "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
         return;
     }
     if (!memp_is_main_app_binary(cur_ident.path)) {
-        JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=path pid=%d bid=%s trigger=%s",
+        JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=path pid=%d bid=%s trigger=%s",
               "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
         return;
     }
     const char *actual_bid = app_bid_for_path(cur_ident.path);
     if (!actual_bid || strcmp(actual_bid, ns.bid) != 0) {
-        JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=bid pid=%d bid=%s trigger=%s",
+        JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=bid pid=%d bid=%s trigger=%s",
               "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
         return;
     }
 
+    errno = 0;
     int rc = jp_set_process_freezable(ns.nf_pid, 1);
-    int err = (rc == 0) ? 0 : errno;
-    JPLOG(JP_INFO, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=%d",
-          "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown", err);
+    if (rc == 0) {
+        JPLOG(JP_INFO, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=0",
+              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
+    } else {
+        int err = errno;
+        if (err == 0) err = EIO;
+        JPLOG(JP_WARN, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=-1 errno=%d",
+              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown", err);
+    }
 }
 
 static void bgkill_nofreeze_restore_bid(const char *bid, const char *reason) {
@@ -10511,10 +10549,15 @@ static void jp_slow_apply_cfg_rules(int run_cfg_rules, pid_t pid, int32_t *cur_i
                 cur = target;
                 rst_update_cached_priority(pid, cur);
             } else {
-                /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
-                JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
-                      "RAISE", (int)pid, proc_label_log(path), frag, (int)cur, (int)target,
-                      g_last_err_no, strerror(g_last_err_no));
+                int err = errno;
+                if (err == ESRCH) {
+                    JPLOG(JP_DEBUG, "%-6s pid=%d %s %s %d->%d skip=esrch",
+                          "RAISE", (int)pid, proc_label_log(path), frag, (int)cur, (int)target);
+                } else {
+                    JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
+                          "RAISE", (int)pid, proc_label_log(path), frag, (int)cur, (int)target,
+                          err, strerror(err));
+                }
             }
         } else if (cur > target && !jp_is_foreground(cur)) {
             /* T3-IMP 3.3: 需可信来源 + 新鲜观察，禁止纯数值相等误归属 */
@@ -10533,10 +10576,15 @@ static void jp_slow_apply_cfg_rules(int run_cfg_rules, pid_t pid, int32_t *cur_i
                     cur = target;
                     rst_update_cached_priority(pid, cur);
                 } else {
-                    /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
-                    JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
-                          "LOWER", (int)pid, proc_label_log(path), frag, (int)cur, (int)target,
-                          g_last_err_no, strerror(g_last_err_no));
+                    int err = errno;
+                    if (err == ESRCH) {
+                        JPLOG(JP_DEBUG, "%-6s pid=%d %s %s %d->%d skip=esrch",
+                              "LOWER", (int)pid, proc_label_log(path), frag, (int)cur, (int)target);
+                    } else {
+                        JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
+                              "LOWER", (int)pid, proc_label_log(path), frag, (int)cur, (int)target,
+                              err, strerror(err));
+                    }
                 }
             } else {
                 /* 本轮走了 SKIP：置位，去重表留待连续 SKIP 判断 */
@@ -10581,10 +10629,15 @@ static void jp_slow_apply_cfg_rules(int run_cfg_rules, pid_t pid, int32_t *cur_i
                 cur = demote_target;
                 rst_update_cached_priority(pid, cur);
             } else {
-                /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
-                JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
-                      "DEMOTE", (int)pid, proc_label_log(path), demote_frag, (int)cur, (int)demote_target,
-                      g_last_err_no, strerror(g_last_err_no));
+                int err = errno;
+                if (err == ESRCH) {
+                    JPLOG(JP_DEBUG, "%-6s pid=%d %s %s %d->%d skip=esrch",
+                          "DEMOTE", (int)pid, proc_label_log(path), demote_frag, (int)cur, (int)demote_target);
+                } else {
+                    JPLOG(JP_ERR, "%-6s pid=%d %s %s %d->%d FAIL errno=%d %s",
+                          "DEMOTE", (int)pid, proc_label_log(path), demote_frag, (int)cur, (int)demote_target,
+                          err, strerror(err));
+                }
             }
         }
         if (!demote_applied && prev && prev->has_identity && prev->kind == 0) {
@@ -10605,10 +10658,15 @@ static void jp_slow_apply_cfg_rules(int run_cfg_rules, pid_t pid, int32_t *cur_i
                 JPLOG(JP_INFO, "%-6s pid=%d %s %d->%d ok",
                       "RETURN", (int)pid, proc_label_log(path), (int)old_cur, BAND_BACKGROUND);
             } else {
-                /* errno 已被 set_priority 失败分支的日志调用污染，用 g_last_err_no */
-                JPLOG(JP_ERR, "%-6s pid=%d %s %d->%d FAIL errno=%d %s",
-                      "RETURN", (int)pid, proc_label_log(path), (int)cur, BAND_BACKGROUND,
-                      g_last_err_no, strerror(g_last_err_no));
+                int err = errno;
+                if (err == ESRCH) {
+                    JPLOG(JP_DEBUG, "%-6s pid=%d %s %d->%d skip=esrch",
+                          "RETURN", (int)pid, proc_label_log(path), (int)cur, BAND_BACKGROUND);
+                } else {
+                    JPLOG(JP_ERR, "%-6s pid=%d %s %d->%d FAIL errno=%d %s",
+                          "RETURN", (int)pid, proc_label_log(path), (int)cur, BAND_BACKGROUND,
+                          err, strerror(err));
+                }
             }
         } else {
             /* cur <= BAND_BACKGROUND：demote 压过的，或已是后台档；不动档位，只把记录忘掉，交还系统 */
@@ -10688,6 +10746,9 @@ static inline int jp_lock_change_needs_slow(int lock_changed, time_t now_mono,
 /* v0.9.5: 重启状态机 (WAIT_PID / WAIT_SETTLE) 活跃时约束休眠上限并在到点时触发慢轮，
  * 避免锁屏长退避（最长 240s）把 10s settle 拖延 4 分钟甚至误超 30s nopid 死线。
  * 返回建议最大等待毫秒数（<=0 表示状态机空闲无需约束）。 */
+/* v0.9.6 P2-3: WAIT_PID 强制慢扫阈值由 2s 放宽至 4s，贴合 iPhone 11 重拉新进程出现耗时
+ *（实测约 3-4s），避免 2s 提前空扫且将 30s nopid 窗口内最大慢扫次数减半，同时不影响 10s settle。 */
+#define JP_RST_WAIT_PID_MS 4000
 static int jp_restart_sm_wait_ms(int sm_state, const struct timespec *t_launch,
                                  const struct timespec *now_ts, int *force_slow_out) {
     if (force_slow_out) *force_slow_out = 0;
@@ -10697,11 +10758,11 @@ static int jp_restart_sm_wait_ms(int sm_state, const struct timespec *t_launch,
     if (elapsed_ms < 0) elapsed_ms = 0;
 
     if (sm_state == RST_STATE_WAIT_PID) {
-        if (elapsed_ms >= 2000) {
+        if (elapsed_ms >= JP_RST_WAIT_PID_MS) {
             if (force_slow_out) *force_slow_out = 1;
-            return 2000;
+            return JP_RST_WAIT_PID_MS;
         }
-        int rem = (int)(2000 - elapsed_ms);
+        int rem = (int)(JP_RST_WAIT_PID_MS - elapsed_ms);
         return (rem < 500) ? 500 : rem;
     }
 
@@ -10984,6 +11045,9 @@ int main(int argc, char *argv[]) {
                                                         &rst_ts_lw, NULL);
                 if (rst_wait_ms > 0 && rst_wait_ms < wait_ms) {
                     wait_ms = rst_wait_ms;
+                    if (wait_reason == JP_WAIT_REASON_NORMAL) {
+                        wait_reason = JP_WAIT_REASON_RST_SM;
+                    }
                 }
             }
             if (prev_wait_reason != JP_WAIT_REASON_NORMAL &&
@@ -11283,6 +11347,9 @@ int main(int argc, char *argv[]) {
                                                     &rst_ts_wait, NULL);
             if (rst_wait_ms > 0 && rst_wait_ms < wait_ms) {
                 wait_ms = rst_wait_ms;
+                if (wait_reason == JP_WAIT_REASON_NORMAL) {
+                    wait_reason = JP_WAIT_REASON_RST_SM;
+                }
             }
         }
 

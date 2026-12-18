@@ -151,9 +151,9 @@
         self.alpha = 0.65;
     } else {
         if (self.rule.min == 0) {
-            self.statusLabel.text = [NSString stringWithFormat:@"已在后台立即清理 · 今日 %ld 次%@", (long)today, nfTag];
+            self.statusLabel.text = [NSString stringWithFormat:@"后台立即清理%@ · 今日 %ld 次", nfTag, (long)today];
         } else {
-            self.statusLabel.text = [NSString stringWithFormat:@"已在后台 %ld 分钟清理 · 今日 %ld 次%@", (long)self.rule.min, (long)today, nfTag];
+            self.statusLabel.text = [NSString stringWithFormat:@"后台 %ld 分钟清理%@ · 今日 %ld 次", (long)self.rule.min, nfTag, (long)today];
         }
         self.statusLabel.textColor = (today > 0) ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
         self.alpha = 1.0;

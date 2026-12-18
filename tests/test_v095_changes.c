@@ -107,6 +107,8 @@ static mock_freeze_call_t g_mock_freeze_calls[MOCK_FREEZE_LOG_CAP];
 static int                g_mock_nfreeze_calls = 0;
 static int                g_mock_freeze_rc = 0;
 static int                g_mock_freeze_errno = 0;
+static int                g_mock_setprio_rc = 0;
+static int                g_mock_setprio_errno = 0;
 
 static void mock_clear_procs(void) {
     memset(g_mock_procs, 0, sizeof(g_mock_procs));
@@ -251,6 +253,10 @@ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
         return -1;
     }
     if (command == MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES) {
+        if (g_mock_setprio_rc != 0) {
+            errno = g_mock_setprio_errno ? g_mock_setprio_errno : EPERM;
+            return g_mock_setprio_rc;
+        }
         return 0;
     }
     errno = ENOSYS;
@@ -384,6 +390,15 @@ static void reset_env(void) {
 
     mock_clear_procs();
     mock_clear_freeze_calls();
+    g_mock_setprio_rc = 0;
+    g_mock_setprio_errno = 0;
+    g_set_fail_total = 0;
+    g_last_err_no = 0;
+    g_last_err_text[0] = '\0';
+    g_last_err_pid = 0;
+    g_last_err_target = 0;
+    g_last_err_time[0] = '\0';
+    g_pulse_stop_requested = 0;
     memset(&g_self, 0, sizeof(g_self));
     memset(g_bid_cache, 0, sizeof(g_bid_cache));
     g_bid_cache_head = 0;
@@ -523,6 +538,88 @@ static void test_item1_post_restore_yield(void) {
     pthread_join(th, NULL);
     CHECK(reader.saw_nonempty == 1, "concurrent worker reader observed queued app");
 
+    /* Build 46 P2-1: ctrl worker behavioral verification (yield=1 vs normal) */
+    {
+        char today[16] = {0};
+        pulse_get_local_date_str(today, sizeof(today));
+        struct timespec ts_now;
+        clock_gettime(CLOCK_MONOTONIC, &ts_now);
+
+        mock_set_proc(6101, 30, 0, "/var/containers/Bundle/Application/CTRL1/Ctrl.app/Ctrl",
+                      250, 1700000100, 10, 61001);
+        pthread_mutex_lock(&s_pulse_mutex);
+        pulse_app_state_t *cst = pulse_get_app_state("com.test.ctrl", today);
+        CHECK(cst != NULL, "P2-1 create ctrl app state");
+        if (cst) {
+            pulse_set_tracked_pid(cst, 6101);
+            cst->in_bg = 1;
+            cst->bg_start_mono = ts_now.tv_sec - 2;
+            cst->ctrl_day_count = 0;
+        }
+        g_pulse_ctrl_global_today_count = 0;
+        pthread_mutex_unlock(&s_pulse_mutex);
+
+        /* Subcase A: queue non-empty -> yields immediately with yield=1 and does NOT increment counts */
+        test_logs_reset();
+        g_pulse_queue[0].pid = 6200;
+        g_npulse_queue = 1;
+        pulse_queue_sync_nonempty();
+        pulse_ctrl_arg_t *carg1 = (pulse_ctrl_arg_t *)calloc(1, sizeof(*carg1));
+        CHECK(carg1 != NULL, "P2-1 alloc carg1");
+        if (carg1) {
+            snprintf(carg1->bid, sizeof(carg1->bid), "com.test.ctrl");
+            carg1->pid = 6101;
+            carg1->bg_lag = 0;
+            carg1->bg_lag_max = 0;
+            carg1->locked = 0;
+            atomic_store_explicit(&g_pulse_in_progress, 1, memory_order_release);
+            atomic_store_explicit(&g_pulse_current_pid, 6101, memory_order_release);
+            atomic_store_explicit(&g_pulse_thread_running, 1, memory_order_release);
+            pulse_ctrl_worker_thread(carg1);
+            CHECK(test_logs_count_substr("PULSE_SKIP_CTRL app=com.test.ctrl pid=6101") == 1 &&
+                  test_logs_count_substr("locked=0 yield=1") == 1,
+                  "P2-1 yielded ctrl logs yield=1");
+            pthread_mutex_lock(&s_pulse_mutex);
+            pulse_app_state_t *chk1 = pulse_get_app_state("com.test.ctrl", today);
+            CHECK(chk1 != NULL && chk1->ctrl_day_count == 0 &&
+                  g_pulse_ctrl_global_today_count == 0,
+                  "P2-1 yielded ctrl does NOT increment per-app or global ctrl counts");
+            pthread_mutex_unlock(&s_pulse_mutex);
+            CHECK(atomic_load_explicit(&g_pulse_in_progress, memory_order_acquire) == 0 &&
+                  atomic_load_explicit(&g_pulse_thread_running, memory_order_acquire) == 0,
+                  "P2-1 yielded ctrl clears worker atomic state");
+        }
+
+        /* Subcase B: non-yield exit -> preserves original log format without yield=1 and increments counts */
+        test_logs_reset();
+        g_npulse_queue = 0;
+        pulse_queue_sync_nonempty();
+        g_pulse_stop_requested = 1;
+        pulse_ctrl_arg_t *carg2 = (pulse_ctrl_arg_t *)calloc(1, sizeof(*carg2));
+        CHECK(carg2 != NULL, "P2-1 alloc carg2");
+        if (carg2) {
+            snprintf(carg2->bid, sizeof(carg2->bid), "com.test.ctrl");
+            carg2->pid = 6101;
+            carg2->bg_lag = 0;
+            carg2->bg_lag_max = 0;
+            carg2->locked = 0;
+            atomic_store_explicit(&g_pulse_in_progress, 1, memory_order_release);
+            atomic_store_explicit(&g_pulse_current_pid, 6101, memory_order_release);
+            atomic_store_explicit(&g_pulse_thread_running, 1, memory_order_release);
+            pulse_ctrl_worker_thread(carg2);
+            CHECK(test_logs_count_substr("PULSE_SKIP_CTRL app=com.test.ctrl pid=6101") == 1 &&
+                  test_logs_count_substr("yield=1") == 0,
+                  "P2-1 non-yield ctrl omits yield=1");
+            pthread_mutex_lock(&s_pulse_mutex);
+            pulse_app_state_t *chk2 = pulse_get_app_state("com.test.ctrl", today);
+            CHECK(chk2 != NULL && chk2->ctrl_day_count == 1 &&
+                  g_pulse_ctrl_global_today_count == 1,
+                  "P2-1 non-yield ctrl increments per-app and global ctrl counts");
+            pthread_mutex_unlock(&s_pulse_mutex);
+        }
+        g_pulse_stop_requested = 0;
+    }
+
     /* Source anchors in pulse_worker_thread */
     char *jsrc = read_repo_file("src/jetpilotd.c");
     CHECK(jsrc != NULL, "read src/jetpilotd.c for Item 1 anchors");
@@ -543,6 +640,10 @@ static void test_item1_post_restore_yield(void) {
                   "ctrl worker calls queue-yield helper");
             CHECK(range_has(cb, ce, "g_pulse_queue_nonempty"),
                   "ctrl worker reads atomic queue flag");
+            CHECK(range_has(cb, ce, "ctrl_yielded = 1;"),
+                  "ctrl worker tracks yield flag");
+            CHECK(range_has(cb, ce, "yield=1"),
+                  "ctrl worker logs yield=1 on queue preemption");
             CHECK(range_has(cb, ce, "if (real_sec >= 60) break;"),
                   "ctrl worker preserves 60s cutoff");
         }
@@ -747,20 +848,20 @@ static void test_item3_restart_sm_wait(void) {
           "3a: IDLE returns 0 / force=0");
 
     ts = (struct timespec){ 1000, 500000000L }; /* 0.5s */
-    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_PID, &t0, &ts, &force) == 1500 && force == 0,
-          "3a: WAIT_PID at 0.5s waits 1500ms, force=0");
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_PID, &t0, &ts, &force) == 3500 && force == 0,
+          "3a/P2-3: WAIT_PID at 0.5s waits 3500ms, force=0");
 
-    ts = (struct timespec){ 1001, 800000000L }; /* 1.8s -> floored to 500ms */
+    ts = (struct timespec){ 1003, 800000000L }; /* 3.8s -> floored to 500ms */
     CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_PID, &t0, &ts, &force) == 500 && force == 0,
-          "3a: WAIT_PID near 2s floors wait at 500ms");
+          "3a/P2-3: WAIT_PID near 4s floors wait at 500ms");
 
-    ts = (struct timespec){ 1002, 100000000L }; /* 2.1s */
-    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_PID, &t0, &ts, &force) == 2000 && force == 1,
-          "3a: WAIT_PID >= 2s sets force_slow=1 and caps wait at 2000ms");
+    ts = (struct timespec){ 1004, 100000000L }; /* 4.1s */
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_PID, &t0, &ts, &force) == 4000 && force == 1,
+          "3a/P2-3: WAIT_PID >= 4s sets force_slow=1 and caps wait at 4000ms");
 
-    ts = (struct timespec){ 1002, 0 }; /* 2.0s into WAIT_SETTLE */
-    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_SETTLE, &t0, &ts, &force) == 8200 && force == 0,
-          "3a: WAIT_SETTLE at 2s sleeps 8200ms directly to 10.2s");
+    ts = (struct timespec){ 1004, 0 }; /* 4.0s into WAIT_SETTLE */
+    CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_SETTLE, &t0, &ts, &force) == 6200 && force == 0,
+          "3a: WAIT_SETTLE at 4s sleeps 6200ms directly to 10.2s");
 
     ts = (struct timespec){ 1009, 900000000L }; /* 9.9s -> floored to 500ms */
     CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_SETTLE, &t0, &ts, &force) == 500 && force == 0,
@@ -769,6 +870,19 @@ static void test_item3_restart_sm_wait(void) {
     ts = (struct timespec){ 1010, 0 }; /* 10.0s */
     CHECK(jp_restart_sm_wait_ms(RST_STATE_WAIT_SETTLE, &t0, &ts, &force) == 1000 && force == 1,
           "3a: WAIT_SETTLE >= 10s sets force_slow=1");
+
+    /* Build 46 P2-3: RST SM wait reason must NOT advance locked backoff passes */
+    for (int p = 0; p <= 4; p++) {
+        CHECK(jp_locked_backoff_next_passes(p, 1, JP_WAIT_REASON_RST_SM) == p,
+              "P2-3: JP_WAIT_REASON_RST_SM preserves g_locked_passes");
+    }
+    CHECK(jp_calc_resume_wait_ms(50000, 49000, 60000,
+                                 JP_WAIT_REASON_RST_SM, JP_WAIT_REASON_NORMAL) == 60000,
+          "P2-3: transitioning RST_SM -> NORMAL resumes full normal wait");
+    memset(&g_self, 0, sizeof(g_self));
+    self_classify_wakeup(0, 0, 0, JP_WAIT_REASON_RST_SM, 1);
+    CHECK(g_self.wk_timeout_slow == 1 && g_self.wk_gate_250 == 0 && g_self.wk_gate_5s == 0,
+          "P2-3: JP_WAIT_REASON_RST_SM classifies as timeout_slow without polluting gate counters");
 
     printf("[3] Item 3a restart SM settle wait & slow trigger OK\n");
 }
@@ -1021,9 +1135,14 @@ static void test_optb_bgkill_nofreeze(void) {
     CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.9a applied flags=0 to 7003");
     /* Simulate Alipay exited and PID 7003 was reused by runningboardd (even with same start_sec!) */
     mock_set_proc(7003, 180, 0, sys_daemon, 20, 1700003000, 222, 90003);
+    test_logs_reset();
+    g_loglevel = JP_LOG_WARN;
     bgkill_nofreeze_restore_all("shutdown");
     CHECK(g_mock_nfreeze_calls == 1,
           "4.9a PID reused by system daemon REFUSES to call cmd 18 flags=1");
+    CHECK(test_logs_count_substr("nofreeze_restore_skip reason=identity pid=7003") == 1,
+          "4.9a P2-2 PID reuse skip emits at JP_WARN");
+    g_loglevel = JP_LOG_INFO;
 
     /* Case B: Same binary path, DIFFERENT start_sec / uniqueid (app relaunched on same PID) */
     mock_clear_freeze_calls();
@@ -1034,9 +1153,14 @@ static void test_optb_bgkill_nofreeze(void) {
     bgkill_round(list, 1);
     CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.9b applied flags=0 to 7004");
     mock_set_proc(7004, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 100, 1700004999, 444, 90099);
+    test_logs_reset();
+    g_loglevel = JP_LOG_WARN;
     bgkill_nofreeze_restore_all("shutdown");
     CHECK(g_mock_nfreeze_calls == 1,
           "4.9b changed start_sec/uniqueid REFUSES to call cmd 18 flags=1");
+    CHECK(test_logs_count_substr("nofreeze_restore_skip reason=identity pid=7004") == 1,
+          "4.9b P2-2 changed start_sec/uniqueid emits at JP_WARN");
+    g_loglevel = JP_LOG_INFO;
 
     /* Case C: PID reused by a different user App bundle */
     mock_clear_freeze_calls();
@@ -1047,11 +1171,45 @@ static void test_optb_bgkill_nofreeze(void) {
     bgkill_round(list, 1);
     CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.9c applied flags=0 to 7005");
     mock_set_proc(7005, 30, JP_MEMSTAT_SUSPENDED, other_bin, 100, 1700005000, 555, 90005);
+    test_logs_reset();
+    g_loglevel = JP_LOG_WARN;
     bgkill_nofreeze_restore_all("shutdown");
     CHECK(g_mock_nfreeze_calls == 1,
           "4.9c PID reused by other app bundle REFUSES to call cmd 18 flags=1");
+    CHECK(test_logs_count_substr("nofreeze_restore_skip reason=identity pid=7005") == 1,
+          "4.9c P2-2 other app bundle reuse emits at JP_WARN");
+    g_loglevel = JP_LOG_INFO;
 
-    /* Case D: Valid live process on clean shutdown DOES restore flags=1 */
+    /* Case C2 (P2-2): Dead process (ESRCH) stays silent at JP_INFO, logs reason=esrch at JP_DEBUG */
+    mock_clear_freeze_calls();
+    mock_clear_procs();
+    mock_set_proc(7007, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 100, 1700007000, 777, 90007);
+    list[0].pid = 7007;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.9c2 applied flags=0 to 7007");
+    mock_clear_procs(); /* simulate 7007 dead -> proc_pidpath sets ESRCH */
+    test_logs_reset();
+    g_loglevel = JP_LOG_INFO;
+    bgkill_nofreeze_restore_all("shutdown");
+    CHECK(g_mock_nfreeze_calls == 1 &&
+          test_logs_count_substr("nofreeze_restore_skip") == 0,
+          "4.9c2 P2-2 dead PID (ESRCH) stays silent at JP_INFO");
+
+    mock_clear_freeze_calls();
+    mock_set_proc(7008, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 100, 1700008000, 888, 90008);
+    list[0].pid = 7008;
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    mock_clear_procs();
+    test_logs_reset();
+    g_loglevel = JP_LOG_DEBUG;
+    bgkill_nofreeze_restore_all("shutdown");
+    CHECK(test_logs_count_substr("nofreeze_restore_skip reason=esrch pid=7008") == 1,
+          "4.9c2 P2-2 dead PID (ESRCH) logs reason=esrch at JP_DEBUG");
+    g_loglevel = JP_LOG_INFO;
+
+    /* Case D: Valid live process on clean shutdown DOES restore flags=1 and logs rc=0 */
     mock_clear_freeze_calls();
     mock_clear_procs();
     mock_set_proc(7006, 30, JP_MEMSTAT_SUSPENDED, alipay_bin, 100, 1700006000, 666, 90006);
@@ -1059,11 +1217,33 @@ static void test_optb_bgkill_nofreeze(void) {
     s_round_epoch++;
     bgkill_round(list, 1);
     CHECK(g_mock_nfreeze_calls == 1 && g_mock_freeze_calls[0].flags == 0, "4.9d applied flags=0 to 7006");
+    test_logs_reset();
     bgkill_nofreeze_restore_all("shutdown");
     CHECK(g_mock_nfreeze_calls == 2 &&
           g_mock_freeze_calls[1].pid == 7006 &&
           g_mock_freeze_calls[1].flags == 1,
           "4.9d verified live process restores flags=1 on shutdown");
+    CHECK(test_logs_count_substr("nofreeze_restore pid=7006 bid=com.alipay.iphoneclient trigger=shutdown rc=0") == 1 &&
+          test_logs_count_substr("errno=") == 0,
+          "4.9d P2-2 restore success keeps rc=0 format");
+
+    /* Case E (P2-2): Restore syscall failure logs rc=-1 errno=%d at JP_WARN */
+    mock_clear_freeze_calls();
+    s_round_epoch++;
+    bgkill_round(list, 1);
+    CHECK(g_mock_nfreeze_calls == 1, "4.9e re-applied flags=0 to 7006");
+    test_logs_reset();
+    g_loglevel = JP_LOG_WARN;
+    g_mock_freeze_rc = -1;
+    g_mock_freeze_errno = EPERM;
+    bgkill_nofreeze_restore_all("cfg_change");
+    char expected_fail_log[160];
+    snprintf(expected_fail_log, sizeof(expected_fail_log),
+             "nofreeze_restore pid=7006 bid=com.alipay.iphoneclient trigger=cfg_change rc=-1 errno=%d",
+             EPERM);
+    CHECK(test_logs_count_substr(expected_fail_log) == 1,
+          "4.9e P2-2 restore failure logs rc=-1 errno=%d at JP_WARN");
+    g_loglevel = JP_LOG_INFO;
 
     /* 4.10 Kernel failure logs once without spamming steady rounds */
     mock_clear_freeze_calls();
@@ -1098,8 +1278,20 @@ static void test_v095_source_anchors(void) {
               "daemon restores nofreeze on clean shutdown");
         CHECK(strstr(js, "jp_lock_change_needs_slow(") != NULL,
               "daemon wires jp_lock_change_needs_slow");
-        CHECK(strstr(js, "jp_restart_sm_wait_ms(") != NULL,
-              "daemon wires jp_restart_sm_wait_ms");
+        CHECK(strstr(js, "jp_restart_sm_wait_ms(") != NULL &&
+              strstr(js, "JP_WAIT_REASON_RST_SM") != NULL,
+              "daemon wires jp_restart_sm_wait_ms and JP_WAIT_REASON_RST_SM");
+        const char *rb = NULL, *re = NULL;
+        CHECK(fn_slice(js, "static void bgkill_nofreeze_restore_idx(int idx, const char *reason)", &rb, &re),
+              "slice bgkill_nofreeze_restore_idx");
+        if (rb && re) {
+            CHECK(range_has(rb, re, "JPLOG(JP_DEBUG, \"%-6s nofreeze_restore_skip reason=esrch") &&
+                  range_has(rb, re, "JPLOG(JP_WARN, \"%-6s nofreeze_restore_skip reason=identity") &&
+                  range_has(rb, re, "JPLOG(JP_WARN, \"%-6s nofreeze_restore_skip reason=path") &&
+                  range_has(rb, re, "JPLOG(JP_WARN, \"%-6s nofreeze_restore_skip reason=bid") &&
+                  range_has(rb, re, "rc=-1 errno=%d"),
+                  "bgkill_nofreeze_restore_idx uses JP_WARN on reuse/failure and JP_DEBUG on ESRCH");
+        }
         CHECK(strstr(mh, "BOOL noFreeze;") != NULL,
               "JPModels.h declares JPBgKillRule.noFreeze");
         CHECK(strstr(mm, "isEqualToString:@\"nofreeze\"") != NULL &&
@@ -1111,11 +1303,97 @@ static void test_v095_source_anchors(void) {
               strstr(bm, "noFreezeSwitchToggled:") != NULL &&
               strstr(bm, "· 禁冻结") != NULL &&
               strstr(bm, "(self.rule.isEnabled && self.rule.noFreeze)") != NULL &&
-              strstr(bm, "未启用 · 今日 %ld 次%@") == NULL,
-              "JPBgKillTabVC.m wires nofreeze switch UI and hides badge when rule disabled");
+              strstr(bm, "未启用 · 今日 %ld 次%@") == NULL &&
+              strstr(bm, "后台立即清理%@ · 今日 %ld 次") != NULL &&
+              strstr(bm, "后台 %ld 分钟清理%@ · 今日 %ld 次") != NULL &&
+              strstr(bm, "已在后台 %ld 分钟清理 · 今日 %ld 次%@") == NULL,
+              "JPBgKillTabVC.m places nofreeze badge before today count and hides when disabled");
     }
     free(js); free(mh); free(mm); free(bh); free(bm);
-    printf("[5] v0.9.5 daemon & App source anchors OK\n");
+    printf("[5] v0.9.5-v0.9.6 daemon & App source anchors OK\n");
+}
+
+/* [6] v0.9.6 M2: set_priority() distinguishes ESRCH vs EPERM */
+static void test_v096_m2_set_priority(void) {
+    reset_env();
+
+    /* 6.1 ESRCH: returns -1 with errno=ESRCH, does NOT increment g_set_fail_total or g_last_err_* */
+    g_mock_setprio_rc = -1;
+    g_mock_setprio_errno = ESRCH;
+    int rc = set_priority(8800, 36);
+    CHECK(rc == -1 && errno == ESRCH, "M2 ESRCH preserves rc=-1 and errno=ESRCH");
+    CHECK(g_set_fail_total == 0 && g_last_err_no == 0 && g_last_err_pid == 0,
+          "M2 ESRCH does not increment g_set_fail_total or populate g_last_err_*");
+
+    /* 6.2 EPERM: increments g_set_fail_total and records g_last_err_* */
+    g_mock_setprio_rc = -1;
+    g_mock_setprio_errno = EPERM;
+    rc = set_priority(8801, 36);
+    CHECK(rc == -1 && errno == EPERM, "M2 EPERM preserves rc=-1 and errno=EPERM");
+    CHECK(g_set_fail_total == 1 && g_last_err_no == EPERM &&
+          g_last_err_pid == 8801 && g_last_err_target == 36,
+          "M2 EPERM increments g_set_fail_total and records last error details");
+
+    /* 6.3 Subsequent ESRCH does NOT increment total or overwrite prior EPERM details */
+    g_mock_setprio_rc = -1;
+    g_mock_setprio_errno = ESRCH;
+    rc = set_priority(8802, 33);
+    CHECK(rc == -1 && errno == ESRCH, "M2 subsequent ESRCH returns -1/ESRCH");
+    CHECK(g_set_fail_total == 1 && g_last_err_no == EPERM &&
+          g_last_err_pid == 8801 && g_last_err_target == 36,
+          "M2 subsequent ESRCH leaves g_set_fail_total and prior EPERM untouched");
+
+    /* 6.4 Slow-round caller skips JP_ERR FAIL log on ESRCH and logs JP_ERR on EPERM */
+    const char *wx_dir = "/var/containers/Bundle/Application/WX88/WeChat.app";
+    const char *wx_bin = "/var/containers/Bundle/Application/WX88/WeChat.app/WeChat";
+    seed_bid_cache(wx_dir, "com.tencent.xin");
+    g_nprotect = 1;
+    snprintf(g_protect[0].frag, sizeof(g_protect[0].frag), "bid:com.tencent.xin");
+    g_protect[0].target = 36;
+    g_protect[0].is_bid = 1;
+    g_protect[0].main_only = 0;
+
+    const char *wx_bid = "com.tencent.xin";
+    protected_entry_t plist[4];
+    protected_entry_t dlist[4];
+    int nplist = 0, ndlist = 0, protected_now = 0, slow_actions = 0, skip_flag = 0;
+    int32_t cur = 20;
+
+    test_logs_reset();
+    g_loglevel = JP_LOG_INFO;
+    g_mock_setprio_rc = -1;
+    g_mock_setprio_errno = ESRCH;
+    jp_slow_apply_cfg_rules(1, 8803, &cur, 0, wx_bin, &wx_bid, NULL,
+                            &protected_now, plist, &nplist, dlist, &ndlist,
+                            &slow_actions, &skip_flag);
+    CHECK(test_logs_count_substr("FAIL errno=") == 0 && g_set_fail_total == 1,
+          "M2 slow-round RAISE ESRCH emits no JP_ERR FAIL at JP_INFO");
+
+    test_logs_reset();
+    g_loglevel = JP_LOG_DEBUG;
+    cur = 20;
+    wx_bid = "com.tencent.xin";
+    jp_slow_apply_cfg_rules(1, 8803, &cur, 0, wx_bin, &wx_bid, NULL,
+                            &protected_now, plist, &nplist, dlist, &ndlist,
+                            &slow_actions, &skip_flag);
+    CHECK(test_logs_count_substr("skip=esrch") == 1 && test_logs_count_substr("FAIL errno=") == 0,
+          "M2 slow-round RAISE ESRCH emits skip=esrch at JP_DEBUG");
+
+    test_logs_reset();
+    g_loglevel = JP_LOG_INFO;
+    g_mock_setprio_rc = -1;
+    g_mock_setprio_errno = EPERM;
+    cur = 20;
+    wx_bid = "com.tencent.xin";
+    jp_slow_apply_cfg_rules(1, 8804, &cur, 0, wx_bin, &wx_bid, NULL,
+                            &protected_now, plist, &nplist, dlist, &ndlist,
+                            &slow_actions, &skip_flag);
+    char exp_eperm[64];
+    snprintf(exp_eperm, sizeof(exp_eperm), "FAIL errno=%d", EPERM);
+    CHECK(test_logs_count_substr(exp_eperm) == 1 && g_set_fail_total == 2,
+          "M2 slow-round RAISE EPERM emits JP_ERR FAIL and increments g_set_fail_total");
+
+    printf("[6] v0.9.6 M2 set_priority ESRCH vs EPERM OK\n");
 }
 
 int main(void) {
@@ -1124,6 +1402,7 @@ int main(void) {
     test_item3_restart_sm_wait();
     test_optb_bgkill_nofreeze();
     test_v095_source_anchors();
+    test_v096_m2_set_priority();
 
     unlink(CONFIG_PATH);
     unlink(BGKILL_CONFIG_PATH);
