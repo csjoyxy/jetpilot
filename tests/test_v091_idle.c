@@ -404,6 +404,8 @@ static void test_f2_missing_config_preserve_and_logs(void) {
                   "F2 main() uses run_cfg_rules so preserved rules & mempressure_round stay active");
             CHECK(strstr(m, "g_locked_passes = jp_locked_backoff_next_passes(g_locked_passes, g_locked, wait_reason);") != NULL,
                   "F3 main() advances g_locked_passes via jp_locked_backoff_next_passes");
+            CHECK(strstr(m, "jp_e2_round_is_idle(") != NULL,
+                  "Build 48 main() computes E2 idle via jp_e2_round_is_idle");
         }
         free(jsrc);
     }
@@ -494,7 +496,65 @@ static void test_f3_locked_backoff(void) {
     CHECK(jp_locked_backoff_next_passes(3, 0, JP_WAIT_REASON_NORMAL) == 0,
           "F3 unlocked resets passes to 0");
 
-    printf("[3] F3 locked backoff + 5 resets + gate priority OK\n");
+    /* v0.9.6 Build 48: E2 locked-screen routine reassert must NOT collapse g_slow_period to 30s,
+     * while screen-on, non-APPMON, new-proc/config changes, and fast fallback (-1) stay non-idle. */
+    CHECK(jp_e2_round_is_idle(0, 1, 5, 0, 1, 1, 1, 1, 1, 0, 0) == 1,
+          "B48 !run_cfg_rules always idle");
+    /* Screen-on (locked=0): unchanged — any fast or slow action resets backoff */
+    CHECK(jp_e2_round_is_idle(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1) == 1,
+          "B48 unlocked fast idle=0 actions -> idle");
+    CHECK(jp_e2_round_is_idle(1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1) == 0,
+          "B48 unlocked fast reassert -> non-idle (resets to 5s/30s)");
+    CHECK(jp_e2_round_is_idle(1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1) == 0,
+          "B48 unlocked slow reassert -> non-idle (resets to 5s/30s)");
+    /* Locked + APPMON: routine reassert on tracked PIDs stays idle so g_slow_period holds 240s */
+    CHECK(jp_e2_round_is_idle(1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1) == 1,
+          "B48 locked+APPMON fast reassert -> idle (keeps 240s slow period)");
+    CHECK(jp_e2_round_is_idle(1, 1, 2, 0, 0, 0, 0, 0, 0, 1, 1) == 1,
+          "B48 locked+APPMON slow routine reassert (no new proc/cfg) -> idle");
+    /* Locked + APPMON exceptions that MUST still reset to 30s */
+    CHECK(jp_e2_round_is_idle(1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 1) == 0,
+          "B48 locked+APPMON fast downgrade (-1) -> non-idle");
+    CHECK(jp_e2_round_is_idle(1, 1, 0, 0, 1, 0, 0, 0, 0, 1, 1) == 0,
+          "B48 locked+APPMON slow config_changed -> non-idle");
+    CHECK(jp_e2_round_is_idle(1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1) == 0,
+          "B48 locked+APPMON slow diag_changed -> non-idle");
+    CHECK(jp_e2_round_is_idle(1, 1, 0, 0, 0, 0, 1, 0, 0, 1, 1) == 0,
+          "B48 locked+APPMON slow bands_req -> non-idle");
+    CHECK(jp_e2_round_is_idle(1, 1, 0, 0, 0, 0, 0, 1, 0, 1, 1) == 0,
+          "B48 locked+APPMON slow protected_changed -> non-idle");
+    CHECK(jp_e2_round_is_idle(1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1) == 0,
+          "B48 locked+APPMON slow applied_created -> non-idle");
+    /* Locked without APPMON: preserves legacy non-idle behavior */
+    CHECK(jp_e2_round_is_idle(1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0) == 0 &&
+          jp_e2_round_is_idle(1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0) == 0,
+          "B48 locked without APPMON preserves legacy non-idle on reassert");
+
+    /* Multi-round E2 simulation: locked miwatch reassert burst holds g_slow_period at SLOW_MAX_SECS=240,
+     * while screen-on reassert immediately drops g_slow_period to SLOW_BASE_SECS=30. */
+    {
+        int idle_rounds = 3;
+        int slow_period = SLOW_MAX_SECS;
+        for (int r = 0; r < 20; r++) {
+            int is_slow = (r % 4 == 0);
+            int is_idle = jp_e2_round_is_idle(1, is_slow, is_slow ? 1 : 0, is_slow ? 0 : 1,
+                                              0, 0, 0, 0, 0, 1, 1);
+            if (is_idle) {
+                if (idle_rounds < 8) idle_rounds++;
+                int sp = SLOW_BASE_SECS << idle_rounds;
+                slow_period = (sp > SLOW_MAX_SECS) ? SLOW_MAX_SECS : sp;
+            } else {
+                idle_rounds = 0;
+                slow_period = SLOW_BASE_SECS;
+            }
+            CHECK(slow_period == SLOW_MAX_SECS,
+                  "B48 locked high-freq reasserts never drop slow_period below SLOW_MAX_SECS");
+        }
+        int unlock_idle = jp_e2_round_is_idle(1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1);
+        CHECK(unlock_idle == 0, "B48 screen-on fast reassert immediately marks non-idle");
+    }
+
+    printf("[3] F3 locked backoff + 5 resets + gate priority + B48 E2 idle OK\n");
 }
 
 /* [4] SELF: wakeup buckets, DIAG_OFF independence, pulse_calc_cpu_ms, TSan concurrency */
@@ -589,6 +649,54 @@ static void test_self_accounting_and_tsan(void) {
           g_self.n_cfg_parse == 0 && g_self.n_slow_round == 0 && g_self.n_fast_round == 0 &&
           atomic_load(&g_self.pulse_worker_ms) == 0,
           "SELF resets all counters after hourly emit");
+
+    /* v0.9.6 Build 48 (P3): SELF locked_min carry-over across delayed overnight hour rollovers.
+     * Reproduces daemon.log L3973..L3992 (01:00:26 -> 02:00:54 -> 03:08:18 -> 04:21:52 ->
+     * 05:00:43 -> 06:12:05 -> 07:00:52) under continuous lock: all 6 hours must report locked_min=60. */
+    {
+        test_logs_reset();
+        g_locked = 1;
+        time_t t = 10000;
+        self_init(1, t, 1); /* h=1 starts at 01:00:26 */
+        const int deltas_sec[6] = { 3628, 4044, 4414, 2331, 4282, 2927 };
+        const int next_hrs[6]   = { 2, 3, 4, 5, 6, 7 };
+        for (int k = 0; k < 6; k++) {
+            t += deltas_sec[k];
+            CHECK(self_hourly_check(next_hrs[k], t) == 1, "B48 P3 overnight rollover emits SELF");
+            char sline[1024] = {0};
+            CHECK(test_logs_find_last("SELF ", sline, sizeof(sline)), "B48 P3 capture SELF line");
+            char expect[64];
+            snprintf(expect, sizeof(expect), "SELF h=%d locked_min=60 ", k + 1);
+            CHECK(strstr(sline, expect) != NULL, "B48 P3 continuous overnight hour keeps locked_min=60");
+        }
+        /* Mixed case: late flush (73m locked, carries 13m into h=8), then unlocked 20m and locked 27m -> 40m */
+        t += 73 * 60;
+        CHECK(self_hourly_check(8, t) == 1, "B48 P3 late flush h=7 emits");
+        self_lock_sync(1, t);
+        self_lock_sync(0, t + 27 * 60); /* +27m locked in h=8 */
+        g_locked = 0;
+        t += 47 * 60;                   /* +20m unlocked in h=8 (total 60m from 08:00) */
+        CHECK(self_hourly_check(9, t) == 1, "B48 P3 mixed h=8 emits");
+        char mline[1024] = {0};
+        CHECK(test_logs_find_last("SELF ", mline, sizeof(mline)), "B48 P3 capture mixed h=8");
+        CHECK(strstr(mline, "SELF h=8 locked_min=40 ") != NULL,
+              "B48 P3 late-flush carry + partial lock yields exact locked_min=40");
+
+        /* Multi-hour skip (h=2 -> h=5, 3h sleep): must NOT leak excess into h=5 */
+        test_logs_reset();
+        g_locked = 1;
+        t = 50000;
+        self_init(1, t, 2);
+        t += 3 * 3600 + 900; /* 3h15m later -> h=5 */
+        CHECK(self_hourly_check(5, t) == 1, "B48 P3 skipped-hour emits h=2");
+        CHECK(g_self.locked_accum_sec == 0,
+              "B48 P3 skipped-hour sleep discards excess carry to avoid inflating h=5");
+        /* 25h wraparound (h=5 -> next day h=6, >=7200s): must NOT carry */
+        t += 25 * 3600;
+        CHECK(self_hourly_check(6, t) == 1, "B48 P3 25h wrap emits h=5");
+        CHECK(g_self.locked_accum_sec == 0,
+              "B48 P3 >=7200s wraparound discards stale excess carry");
+    }
 
     /* Concurrent worker atomic updates vs main self_hourly_check under TSan */
     test_logs_reset();

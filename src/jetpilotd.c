@@ -3091,6 +3091,36 @@ static int jp_locked_backoff_should_reset(int has_actions, int has_appmon_event,
             config_changed || handle_bands_req) ? 1 : 0;
 }
 
+/* v0.9.6 Build 48: E2 空转判定收口。
+ * 亮屏态或无 APPMON 时保持原有语义不变（任一重断言动作立即回落 5s/30s）；
+ * 锁屏且 APPMON 启用时，对已建档进程的常规重断言（如 BLE 保活 App 后台反复掉档）
+ * 不再把全表慢扫周期从 240s 压回 30s：仅新进程发现、受保护数变化、配置/诊断变更、
+ * bands.req 或快轮异常降级（fast_round_actions < 0）才回落 30s。
+ * 保活抬档仍由快轮 O(N) 及时重断言，bgkill/restart 到期发现仍受 SLOW_MAX_SECS=240s 封顶约束。 */
+static int jp_e2_round_is_idle(int run_cfg_rules, int slow_round_now,
+                               int slow_actions, int fast_round_actions,
+                               int config_changed, int diag_changed,
+                               int handle_bands_req,
+                               int protected_changed, int applied_created,
+                               int locked_now, int appmon_active) {
+    if (!run_cfg_rules) return 1;
+    if (slow_round_now) {
+        if (config_changed || diag_changed || handle_bands_req ||
+            protected_changed || applied_created) {
+            return 0;
+        }
+        if (slow_actions != 0 && !(locked_now && appmon_active)) {
+            return 0;
+        }
+        return 1;
+    }
+    if (fast_round_actions < 0) return 0; /* E4 异常降级未 prune，保持非空转 */
+    if (fast_round_actions > 0 && !(locked_now && appmon_active)) {
+        return 0;
+    }
+    return 1;
+}
+
 static int jp_locked_backoff_next_passes(int cur_passes, int locked_now, int wait_reason) {
     if (!locked_now) return 0;
     if (wait_reason != JP_WAIT_REASON_NORMAL) return cur_passes;
@@ -5543,7 +5573,7 @@ static void self_lock_sync(int locked_now, time_t now_mono) {
     }
 }
 
-static uint32_t self_take_locked_min(int locked_now, time_t now_mono) {
+static uint32_t self_take_locked_min(int locked_now, time_t now_mono, int consecutive_hour) {
     self_lock_sync(locked_now, now_mono);
     if (g_self.locked_active) {
         if (now_mono > g_self.locked_since_mono) {
@@ -5551,9 +5581,17 @@ static uint32_t self_take_locked_min(int locked_now, time_t now_mono) {
         }
         g_self.locked_since_mono = now_mono;
     }
-    uint64_t mins = (g_self.locked_accum_sec + 30ULL) / 60ULL;
+    uint64_t total_sec = g_self.locked_accum_sec;
+    uint64_t mins = (total_sec + 30ULL) / 60ULL;
     if (mins > 60ULL) mins = 60ULL;
-    g_self.locked_accum_sec = 0;
+    /* v0.9.6 Build 48 (P3): 跨单整点深睡延迟冲刷（如 03:08 -> 04:21）时，超出 3600s 的
+     * 锁屏秒数实际落入 cur_hour 头部，结转给下一整点统计；跨多整点深睡或 >=7200s 回绕
+     * 不结转，避免污染后续亮屏小时（只动 SELF 展示统计，不影响任何调度）。 */
+    if (consecutive_hour && total_sec > 3600ULL && total_sec < 7200ULL) {
+        g_self.locked_accum_sec = total_sec - 3600ULL;
+    } else {
+        g_self.locked_accum_sec = 0;
+    }
     return (uint32_t)mins;
 }
 
@@ -5596,6 +5634,7 @@ static int self_hourly_check(int cur_hour, time_t now_mono) {
     }
     int emit_hour = g_self.last_emit_hour;
     g_self.last_emit_hour = cur_hour;
+    int consecutive_hour = (cur_hour == (emit_hour + 1) % 24);
 
     uint64_t cpu_ms = 0;
     uint64_t d_idle_wk = 0;
@@ -5621,7 +5660,7 @@ static int self_hourly_check(int cur_hour, time_t now_mono) {
         g_self.last_energy  = ri.ri_billed_energy;
     }
 
-    uint32_t locked_min = self_take_locked_min(jp_locked_now(), now_mono);
+    uint32_t locked_min = self_take_locked_min(jp_locked_now(), now_mono, consecutive_hour);
     uint32_t wk_fast = g_self.wk_timeout_fast;
     uint32_t wk_slow = g_self.wk_timeout_slow;
     uint32_t wk_g250 = g_self.wk_gate_250;
@@ -11286,21 +11325,18 @@ int main(int argc, char *argv[]) {
 
         /* ---- E2: 自适应退避（快/慢轮都统计；锁屏 10/10/60/120/180s 独立，不参与退避） ---- */
         {
-            int idle;
-            if (!run_cfg_rules) {
-                idle = 1;
-            } else if (slow_round_now) {
-                /* 慢轮空转：无动作 + config/diag 未变 + 无 bands.req +
-                 * 无新受保护进程（protected_now 与上轮同、无新建 applied 条目） */
-                idle = (slow_actions == 0 && !config_changed && !diag_changed && !handle_bands_req &&
-                        protected_now == g_last_protected_now &&
-                        g_applied_creates == creates_before);
+            int protected_changed = 0;
+            int applied_created = 0;
+            if (run_cfg_rules && slow_round_now) {
+                protected_changed = (protected_now != g_last_protected_now);
+                applied_created = (g_applied_creates != creates_before);
                 g_last_protected_now = protected_now;
-            } else {
-                /* 快轮半组判定：config/bands/锁屏变化已在慢轮判定中拦截；
-                 * fast_round 返回 -1（异常降级未 prune）视为非空转 */
-                idle = (fast_round_actions == 0);
             }
+            int idle = jp_e2_round_is_idle(run_cfg_rules, slow_round_now,
+                                           slow_actions, fast_round_actions,
+                                           config_changed, diag_changed, handle_bands_req,
+                                           protected_changed, applied_created,
+                                           jp_locked_now(), g_appmon_active);
             if (idle) {
                 if (g_idle_rounds < 8) g_idle_rounds++;   /* 封顶防移位溢出 */
                 int iv = BACKOFF_BASE_SECS << g_idle_rounds;
