@@ -396,7 +396,7 @@ static void test_f2_missing_config_preserve_and_logs(void) {
               strstr(m, "sleep(5)") == NULL,
               "F2 main() no longer sleeps in a 5s hot loop on missing config");
         if (m) {
-            const char *p_self = strstr(m, "self_hourly_check(diag_tm.tm_hour, now_mono_start);");
+            const char *p_self = strstr(m, "self_hourly_check(diag_t, &diag_tm, now_mono_start);");
             const char *p_slow = strstr(m, "g_self.n_slow_round++;");
             CHECK(p_self != NULL && p_slow != NULL && p_self < p_slow,
                   "SELF hourly check runs before g_self.n_slow_round++");
@@ -574,6 +574,19 @@ static void *tsan_worker_fn(void *arg) {
     return NULL;
 }
 
+static time_t make_local_wall(int year, int mon, int mday, int hour, int min, int sec) {
+    struct tm t;
+    memset(&t, 0, sizeof(t));
+    t.tm_year = year - 1900;
+    t.tm_mon  = mon - 1;
+    t.tm_mday = mday;
+    t.tm_hour = hour;
+    t.tm_min  = min;
+    t.tm_sec  = sec;
+    t.tm_isdst = -1;
+    return mktime(&t);
+}
+
 static uint64_t parse_u64_field(const char *line, const char *key) {
     const char *p = strstr(line, key);
     if (!p) return UINT64_MAX;
@@ -581,7 +594,20 @@ static uint64_t parse_u64_field(const char *line, const char *key) {
     return strtoull(p, NULL, 10);
 }
 
+static uint64_t last_self_locked_min(int expected_hour) {
+    char sline[1024] = {0};
+    if (!test_logs_find_last("SELF ", sline, sizeof(sline))) return UINT64_MAX;
+    char hkey[32];
+    snprintf(hkey, sizeof(hkey), "SELF h=%d ", expected_hour);
+    if (strstr(sline, hkey) == NULL) return UINT64_MAX;
+    return parse_u64_field(sline, "locked_min=");
+}
+
 static void test_self_accounting_and_tsan(void) {
+    const time_t day0 = make_local_wall(2026, 12, 22, 0, 0, 0);
+
+    /* [4.1] Base regression: 2 locked segments (20m + 17m = 37m), 7 wakeup buckets,
+     * DIAG_OFF independent SELF emit, rusage deltas, full counter reset. */
     test_logs_reset();
     g_loglevel = JP_LOG_INFO;
     atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
@@ -594,14 +620,17 @@ static void test_self_accounting_and_tsan(void) {
     g_mock_rusage.ri_interrupt_wkups = 20ULL;
     g_mock_rusage.ri_billed_energy = 500ULL;
 
+    time_t w14 = day0 + 14 * 3600;
+    time_t m0 = 1000;
     g_locked = 1;
-    self_init(1, 1000, 14);
+    self_init(1, m0, w14, NULL);
 
-    /* Accumulate 37 minutes locked across two segments inside the hour */
-    self_lock_sync(1, 1000);
-    self_lock_sync(0, 1000 + 20 * 60);  /* +20m locked */
-    self_lock_sync(1, 1000 + 25 * 60);
-    g_locked = 1;
+    /* Accumulate 37 minutes locked across two segments inside h=14: [14:00,14:20) + [14:25,14:42) */
+    self_lock_sync(1, m0, w14);
+    self_lock_sync(0, m0 + 20 * 60, w14 + 20 * 60);  /* +20m locked */
+    self_lock_sync(1, m0 + 25 * 60, w14 + 25 * 60);
+    self_lock_sync(0, m0 + 42 * 60, w14 + 42 * 60);  /* +17m locked */
+    g_locked = 0;
 
     /* Classify all 7 wakeup buckets */
     self_classify_wakeup(0, 0, 0, JP_WAIT_REASON_NORMAL, 0); /* wk_fast = 1 */
@@ -627,12 +656,12 @@ static void test_self_accounting_and_tsan(void) {
     g_mock_rusage.ri_billed_energy = 588ULL;
 
     /* Same hour must NOT emit */
-    CHECK(self_hourly_check(14, 1000 + 42 * 60) == 0, "SELF same hour emits nothing");
+    CHECK(self_hourly_check(w14 + 42 * 60, NULL, m0 + 42 * 60) == 0, "SELF same hour emits nothing");
     CHECK(test_logs_count_substr("SELF ") == 0, "SELF no line on same hour");
 
     /* Hour changes 14 -> 15 while DIAG_OFF: MUST emit 1 SELF line */
     CHECK(diag_level_now() == DIAG_OFF, "SELF tested under diag_level_now()==DIAG_OFF");
-    CHECK(self_hourly_check(15, 1000 + 42 * 60) == 1, "SELF emits on hour rollover under DIAG_OFF");
+    CHECK(self_hourly_check(w14 + 3600, NULL, m0 + 3600) == 1, "SELF emits on hour rollover under DIAG_OFF");
     char line[1024] = {0};
     CHECK(test_logs_find_last("SELF ", line, sizeof(line)), "SELF line captured");
     CHECK(strstr(line, "SELF h=14 locked_min=37 ") != NULL, "SELF h=14 locked_min=37 matches");
@@ -650,67 +679,324 @@ static void test_self_accounting_and_tsan(void) {
           atomic_load(&g_self.pulse_worker_ms) == 0,
           "SELF resets all counters after hourly emit");
 
-    /* v0.9.6 Build 48 (P3): SELF locked_min carry-over across delayed overnight hour rollovers.
-     * Reproduces daemon.log L3973..L3992 (01:00:26 -> 02:00:54 -> 03:08:18 -> 04:21:52 ->
-     * 05:00:43 -> 06:12:05 -> 07:00:52) under continuous lock: all 6 hours must report locked_min=60. */
+    /* [4.2] Build 48 real overnight log exact reproduction (2026-12-21/22):
+     * 00:00:02 start unlocked, lock at 00:12:02 (12m screen-on), then continuous locked flushes at
+     * 01:13:22, 02:27:45, 03:10:33, 04:29:31, 05:00:15, 06:25:09, 07:01:29.
+     * Expected: h=0 locked_min=48, h=1..h=6 all locked_min=60, sum=408 (true=408m, err=0<=1). */
     {
         test_logs_reset();
-        g_locked = 1;
-        time_t t = 10000;
-        self_init(1, t, 1); /* h=1 starts at 01:00:26 */
-        const int deltas_sec[6] = { 3628, 4044, 4414, 2331, 4282, 2927 };
-        const int next_hrs[6]   = { 2, 3, 4, 5, 6, 7 };
-        for (int k = 0; k < 6; k++) {
-            t += deltas_sec[k];
-            CHECK(self_hourly_check(next_hrs[k], t) == 1, "B48 P3 overnight rollover emits SELF");
-            char sline[1024] = {0};
-            CHECK(test_logs_find_last("SELF ", sline, sizeof(sline)), "B48 P3 capture SELF line");
-            char expect[64];
-            snprintf(expect, sizeof(expect), "SELF h=%d locked_min=60 ", k + 1);
-            CHECK(strstr(sline, expect) != NULL, "B48 P3 continuous overnight hour keeps locked_min=60");
-        }
-        /* Mixed case: late flush (73m locked, carries 13m into h=8), then unlocked 20m and locked 27m -> 40m */
-        t += 73 * 60;
-        CHECK(self_hourly_check(8, t) == 1, "B48 P3 late flush h=7 emits");
-        self_lock_sync(1, t);
-        self_lock_sync(0, t + 27 * 60); /* +27m locked in h=8 */
+        time_t w_start = day0 + 2;              /* 00:00:02 */
+        time_t m_base  = 10000;
         g_locked = 0;
-        t += 47 * 60;                   /* +20m unlocked in h=8 (total 60m from 08:00) */
-        CHECK(self_hourly_check(9, t) == 1, "B48 P3 mixed h=8 emits");
-        char mline[1024] = {0};
-        CHECK(test_logs_find_last("SELF ", mline, sizeof(mline)), "B48 P3 capture mixed h=8");
-        CHECK(strstr(mline, "SELF h=8 locked_min=40 ") != NULL,
-              "B48 P3 late-flush carry + partial lock yields exact locked_min=40");
+        self_init(0, m_base, w_start, NULL);
 
-        /* Multi-hour skip (h=2 -> h=5, 3h sleep): must NOT leak excess into h=5 */
+        time_t w_lock = day0 + 12 * 60 + 2;     /* 00:12:02 */
+        g_locked = 1;
+        self_lock_sync(1, m_base + (w_lock - w_start), w_lock);
+
+        const int flush_sec[7] = {
+            1 * 3600 + 13 * 60 + 22,  /* 01:13:22 -> emits h=0 */
+            2 * 3600 + 27 * 60 + 45,  /* 02:27:45 -> emits h=1 */
+            3 * 3600 + 10 * 60 + 33,  /* 03:10:33 -> emits h=2 */
+            4 * 3600 + 29 * 60 + 31,  /* 04:29:31 -> emits h=3 */
+            5 * 3600 +  0 * 60 + 15,  /* 05:00:15 -> emits h=4 */
+            6 * 3600 + 25 * 60 +  9,  /* 06:25:09 -> emits h=5 */
+            7 * 3600 +  1 * 60 + 29,  /* 07:01:29 -> emits h=6 */
+        };
+        const uint64_t expect_min[7] = { 48, 60, 60, 60, 60, 60, 60 };
+        uint64_t sum_min = 0;
+        for (int k = 0; k < 7; k++) {
+            time_t wf = day0 + flush_sec[k];
+            time_t mf = m_base + (wf - w_start);
+            CHECK(self_hourly_check(wf, NULL, mf) == 1, "B49 overnight flush emits SELF");
+            uint64_t got = last_self_locked_min(k);
+            CHECK(got == expect_min[k], "B49 overnight locked_min matches exact hour boundary");
+            if (got != UINT64_MAX) sum_min += got;
+        }
+        /* True locked duration in [00:00, 07:00) is 00:12:02..07:00:00 = 407m58s -> 408m */
+        uint64_t true_min = 408;
+        uint64_t diff = (sum_min >= true_min) ? (sum_min - true_min) : (true_min - sum_min);
+        CHECK(sum_min == 408 && diff <= 1, "B49 overnight 7h locked_min sum matches true 408m within 1m");
+        printf("  [4.2] overnight B48 repro: h0..h6 sum=%llu (true=%llu, err=%llu)\n",
+               (unsigned long long)sum_min, (unsigned long long)true_min, (unsigned long long)diff);
+    }
+
+    /* [4.3] Cross-hour mixed screen on/off (unlock after top of hour before slow flush):
+     * 09:30 lock -> 10:10 unlock (self_lock_sync(0) before self_hourly_check) -> 10:10 flush ->
+     * 10:40 lock -> 11:05 flush -> 11:05..11:25 locked then unlock -> 12:00:10 flush.
+     * Expected: h=9=30, h=10=30, h=11=25, sum=85 == true 85m. */
+    {
+        test_logs_reset();
+        time_t w0 = day0 + 9 * 3600;            /* 09:00:00 */
+        time_t m_base = 20000;
+        g_locked = 0;
+        self_init(0, m_base, w0, NULL);
+
+        /* 09:30:00 lock */
+        time_t w1 = day0 + 9 * 3600 + 30 * 60;
+        g_locked = 1;
+        self_lock_sync(1, m_base + (w1 - w0), w1);
+
+        /* 10:10:00 unlock BEFORE hourly check */
+        time_t w2 = day0 + 10 * 3600 + 10 * 60;
+        g_locked = 0;
+        self_lock_sync(0, m_base + (w2 - w0), w2);
+        CHECK(self_hourly_check(w2, NULL, m_base + (w2 - w0)) == 1, "B49 mixed h=9 emits at 10:10");
+        uint64_t m9 = last_self_locked_min(9);
+        CHECK(m9 == 30, "B49 mixed h=9 locked_min=30");
+
+        /* 10:40:00 lock -> 11:05:00 slow flush while still locked */
+        time_t w3 = day0 + 10 * 3600 + 40 * 60;
+        g_locked = 1;
+        self_lock_sync(1, m_base + (w3 - w0), w3);
+        time_t w4 = day0 + 11 * 3600 + 5 * 60;
+        CHECK(self_hourly_check(w4, NULL, m_base + (w4 - w0)) == 1, "B49 mixed h=10 emits at 11:05");
+        uint64_t m10 = last_self_locked_min(10);
+        CHECK(m10 == 30, "B49 mixed h=10 locked_min=30 (10m carry + 20m)");
+
+        /* 11:05..11:25 locked, unlock at 11:25, slow flush at 12:00:10 */
+        time_t w5 = day0 + 11 * 3600 + 25 * 60;
+        g_locked = 0;
+        self_lock_sync(0, m_base + (w5 - w0), w5);
+        time_t w6 = day0 + 12 * 3600 + 10;
+        CHECK(self_hourly_check(w6, NULL, m_base + (w6 - w0)) == 1, "B49 mixed h=11 emits at 12:00:10");
+        uint64_t m11 = last_self_locked_min(11);
+        CHECK(m11 == 25, "B49 mixed h=11 locked_min=25 (5m carry + 20m)");
+
+        uint64_t sum_min = m9 + m10 + m11;
+        uint64_t true_min = 85;
+        uint64_t diff = (sum_min >= true_min) ? (sum_min - true_min) : (true_min - sum_min);
+        CHECK(sum_min == 85 && diff <= 1, "B49 mixed 3h sum=85 matches true 85m");
+        printf("  [4.3] cross-hour mixed: h9=%llu h10=%llu h11=%llu sum=%llu (true=%llu, err=%llu)\n",
+               (unsigned long long)m9, (unsigned long long)m10, (unsigned long long)m11,
+               (unsigned long long)sum_min, (unsigned long long)true_min, (unsigned long long)diff);
+    }
+
+    /* [4.4] Multiple lock/unlock cycles after top of hour before slow flush:
+     * 09:59:55->10:00:05 (5s in h=9 + 5s in h=10) & 10:00:10->10:02:10 (120s in h=10),
+     * slow flush at 10:03:50: h=9 must NOT swallow h=10's 125s; h=10 carries exact 125s (2m). */
+    {
+        test_logs_reset();
+        time_t w0 = day0 + 9 * 3600;            /* 09:00:00 */
+        time_t m_base = 30000;
+        g_locked = 0;
+        self_init(0, m_base, w0, NULL);
+
+        time_t w_a0 = day0 + 9 * 3600 + 59 * 60 + 55; /* 09:59:55 */
+        time_t w_a1 = day0 + 10 * 3600 + 5;           /* 10:00:05 */
+        time_t w_b0 = day0 + 10 * 3600 + 10;          /* 10:00:10 */
+        time_t w_b1 = day0 + 10 * 3600 + 2 * 60 + 10; /* 10:02:10 */
+        time_t w_fl = day0 + 10 * 3600 + 3 * 60 + 50; /* 10:03:50 */
+        time_t w_11 = day0 + 11 * 3600 + 5;           /* 11:00:05 */
+
+        g_locked = 1;
+        self_lock_sync(1, m_base + (w_a0 - w0), w_a0);
+        g_locked = 0;
+        self_lock_sync(0, m_base + (w_a1 - w0), w_a1);
+        g_locked = 1;
+        self_lock_sync(1, m_base + (w_b0 - w0), w_b0);
+        g_locked = 0;
+        self_lock_sync(0, m_base + (w_b1 - w0), w_b1);
+
+        CHECK(g_self.locked_accum_sec == 5 && g_self.locked_carry_sec == 125,
+              "B49 multi-toggle pre-flush splits exact 5s in h=9 and 125s in h=10 carry");
+        CHECK(self_hourly_check(w_fl, NULL, m_base + (w_fl - w0)) == 1, "B49 multi-toggle h=9 emits");
+        uint64_t m9 = last_self_locked_min(9);
+        CHECK(m9 == 0 && g_self.locked_accum_sec == 125,
+              "B49 multi-toggle h=9 locked_min=0 and carries 125s to h=10");
+
+        CHECK(self_hourly_check(w_11, NULL, m_base + (w_11 - w0)) == 1, "B49 multi-toggle h=10 emits");
+        uint64_t m10 = last_self_locked_min(10);
+        CHECK(m10 == 2, "B49 multi-toggle h=10 locked_min=2 (125s)");
+        uint64_t sum_min = m9 + m10;
+        uint64_t true_min = 2; /* 130s = 2.17m -> 2m */
+        uint64_t diff = (sum_min >= true_min) ? (sum_min - true_min) : (true_min - sum_min);
+        CHECK(diff <= 1, "B49 multi-toggle 2h sum within 1m of true 130s");
+        printf("  [4.4] multi-toggle pre-flush: h9=%llu h10=%llu carry_sec=125 sum=%llu (true=%llu, err=%llu)\n",
+               (unsigned long long)m9, (unsigned long long)m10,
+               (unsigned long long)sum_min, (unsigned long long)true_min, (unsigned long long)diff);
+    }
+
+    /* [4.5] Midnight crossing (23 -> 0) + mid-hour start (14:40 -> 15:10):
+     * 23:50 -> 00:15 locked: h=23=10, h=0 carries 15m (900s).
+     * 14:40 self_init(1) -> 15:10 flush: h=14=20, h=15 carries 10m (600s). */
+    {
+        test_logs_reset();
+        time_t w_23 = day0 - 3600;              /* 2026-12-21 23:00:00 */
+        time_t w_2350 = day0 - 10 * 60;         /* 2026-12-21 23:50:00 */
+        time_t w_0015 = day0 + 15 * 60;         /* 2026-12-22 00:15:00 */
+        time_t w_0100 = day0 + 3600;            /* 2026-12-22 01:00:00 */
+        time_t m_base = 40000;
+
+        g_locked = 0;
+        self_init(0, m_base, w_23, NULL);
+        g_locked = 1;
+        self_lock_sync(1, m_base + (w_2350 - w_23), w_2350);
+        g_locked = 0;
+        self_lock_sync(0, m_base + (w_0015 - w_23), w_0015);
+        CHECK(self_hourly_check(w_0015, NULL, m_base + (w_0015 - w_23)) == 1, "B49 midnight h=23 emits");
+        uint64_t m23 = last_self_locked_min(23);
+        CHECK(m23 == 10 && g_self.locked_accum_sec == 900,
+              "B49 midnight h=23 locked_min=10 and h=0 carries 900s (15m)");
+        CHECK(self_hourly_check(w_0100, NULL, m_base + (w_0100 - w_23)) == 1, "B49 midnight h=0 emits");
+        uint64_t m0h = last_self_locked_min(0);
+        CHECK(m0h == 15 && (m23 + m0h) == 25, "B49 midnight h=0 locked_min=15 and sum=25m");
+
+        /* Mid-hour start 14:40 -> 15:10 */
+        test_logs_reset();
+        time_t w_1440 = day0 + 14 * 3600 + 40 * 60;
+        time_t w_1510 = day0 + 15 * 3600 + 10 * 60;
+        time_t w_1600 = day0 + 16 * 3600;
+        g_locked = 1;
+        self_init(1, 50000, w_1440, NULL);
+        g_locked = 0;
+        self_lock_sync(0, 50000 + (w_1510 - w_1440), w_1510);
+        CHECK(self_hourly_check(w_1510, NULL, 50000 + (w_1510 - w_1440)) == 1, "B49 mid-hour h=14 emits");
+        uint64_t m14 = last_self_locked_min(14);
+        CHECK(m14 == 20 && g_self.locked_accum_sec == 600,
+              "B49 mid-hour h=14 locked_min=20 and h=15 carries 600s (10m)");
+        CHECK(self_hourly_check(w_1600, NULL, 50000 + (w_1600 - w_1440)) == 1, "B49 mid-hour h=15 emits");
+        uint64_t m15 = last_self_locked_min(15);
+        CHECK(m15 == 10 && (m14 + m15) == 30, "B49 mid-hour h=15 locked_min=10 and sum=30m");
+        printf("  [4.5] midnight(h23=%llu,h0=%llu,sum=%llu/25) + mid-hour(h14=%llu,h15=%llu,sum=%llu/30)\n",
+               (unsigned long long)m23, (unsigned long long)m0h, (unsigned long long)(m23 + m0h),
+               (unsigned long long)m14, (unsigned long long)m15, (unsigned long long)(m14 + m15));
+    }
+
+    /* [4.6] Multi-hour deep sleep (02:00 -> 05:15) + 25h wraparound (05:00 day1 -> 06:00 day2):
+     * 02:00 -> 05:15: h=2=60, h=5 carries only 900s (15m):
+     *   - branch A: unlock at 05:15 -> 06:00 reports h=5=15;
+     *   - branch B: stay locked at 05:15 -> 06:00 reports h=5=60;
+     * 05:00 day1 -> 06:00 day2 (25h exact): h=5=60, h=6 carry=0s. */
+    {
+        /* Branch A: unlock at 05:15 */
+        test_logs_reset();
+        time_t w_0200 = day0 + 2 * 3600;
+        time_t w_0515 = day0 + 5 * 3600 + 15 * 60;
+        time_t w_0600 = day0 + 6 * 3600;
+        time_t m_base = 60000;
+        g_locked = 1;
+        self_init(1, m_base, w_0200, NULL);
+        CHECK(self_hourly_check(w_0515, NULL, m_base + (w_0515 - w_0200)) == 1,
+              "B49 multi-hour sleep emits h=2");
+        uint64_t m2a = last_self_locked_min(2);
+        CHECK(m2a == 60 && g_self.locked_accum_sec == 900,
+              "B49 multi-hour sleep h=2=60 and h=5 carries exact 900s (15m)");
+        g_locked = 0;
+        self_lock_sync(0, m_base + (w_0515 - w_0200), w_0515);
+        CHECK(self_hourly_check(w_0600, NULL, m_base + (w_0600 - w_0200)) == 1,
+              "B49 multi-hour sleep unlock branch emits h=5");
+        uint64_t m5_unlock = last_self_locked_min(5);
+        CHECK(m5_unlock == 15, "B49 multi-hour sleep unlock at 05:15 -> h=5 locked_min=15");
+
+        /* Branch B: stay locked until 06:00 */
         test_logs_reset();
         g_locked = 1;
-        t = 50000;
-        self_init(1, t, 2);
-        t += 3 * 3600 + 900; /* 3h15m later -> h=5 */
-        CHECK(self_hourly_check(5, t) == 1, "B48 P3 skipped-hour emits h=2");
-        CHECK(g_self.locked_accum_sec == 0,
-              "B48 P3 skipped-hour sleep discards excess carry to avoid inflating h=5");
-        /* 25h wraparound (h=5 -> next day h=6, >=7200s): must NOT carry */
-        t += 25 * 3600;
-        CHECK(self_hourly_check(6, t) == 1, "B48 P3 25h wrap emits h=5");
-        CHECK(g_self.locked_accum_sec == 0,
-              "B48 P3 >=7200s wraparound discards stale excess carry");
+        self_init(1, m_base, w_0200, NULL);
+        CHECK(self_hourly_check(w_0515, NULL, m_base + (w_0515 - w_0200)) == 1,
+              "B49 multi-hour sleep (stay locked) emits h=2");
+        CHECK(g_self.locked_accum_sec == 900, "B49 multi-hour sleep (stay locked) carries 900s");
+        CHECK(self_hourly_check(w_0600, NULL, m_base + (w_0600 - w_0200)) == 1,
+              "B49 multi-hour sleep (stay locked) emits h=5");
+        uint64_t m5_locked = last_self_locked_min(5);
+        CHECK(m5_locked == 60, "B49 multi-hour sleep stay locked to 06:00 -> h=5 locked_min=60");
+
+        /* 25h wraparound: 05:00 day1 -> 06:00 day2 */
+        test_logs_reset();
+        time_t w_d1_05 = day0 + 5 * 3600;
+        time_t w_d2_06 = w_d1_05 + 25 * 3600;
+        g_locked = 1;
+        self_init(1, 70000, w_d1_05, NULL);
+        CHECK(self_hourly_check(w_d2_06, NULL, 70000 + 25 * 3600) == 1, "B49 25h wrap emits h=5");
+        uint64_t m5_25h = last_self_locked_min(5);
+        CHECK(m5_25h == 60 && g_self.locked_accum_sec == 0,
+              "B49 25h wrap h=5=60 and h=6 carry=0s");
+        printf("  [4.6] multi-hour(h2=%llu, h5_unlock=%llu, h5_locked=%llu) + 25h(h5=%llu, carry=%llu)\n",
+               (unsigned long long)m2a, (unsigned long long)m5_unlock, (unsigned long long)m5_locked,
+               (unsigned long long)m5_25h, (unsigned long long)g_self.locked_accum_sec);
+    }
+
+    /* [4.7] Wall clock jumps & abnormal protections:
+     * (a) +5h forward wall jump after 20m lock (10:00 -> 15:20): h=10=20, h=15 carry=0
+     * (b) -2h backward wall jump after 20m lock (10:00 -> 08:20): h=10=20, h=8 carry=0
+     * (c) -10s NTP rollback after 10:00:02 -> 09:59:52: self_hourly_check returns 0
+     * (d) monotonic clock backwards (now_mono < locked_since_mono): no underflow, 0s
+     * (e) +2s mono-vs-wall skew at 02:59:59 flush: stays inside h=2 (3599s->60m), zero spill to h=3 */
+    {
+        /* (a) +5h forward jump */
+        test_logs_reset();
+        time_t w_1000 = day0 + 10 * 3600;
+        time_t w_1520 = day0 + 15 * 3600 + 20 * 60;
+        g_locked = 1;
+        self_init(1, 80000, w_1000, NULL);
+        CHECK(self_hourly_check(w_1520, NULL, 80000 + 1200) == 1, "B49 +5h wall jump emits h=10");
+        uint64_t m10_fwd = last_self_locked_min(10);
+        CHECK(m10_fwd == 20 && g_self.locked_accum_sec == 0,
+              "B49 +5h wall jump h=10=20 and h=15 carry=0");
+
+        /* (b) -2h backward jump */
+        test_logs_reset();
+        time_t w_0820 = day0 + 8 * 3600 + 20 * 60;
+        g_locked = 1;
+        self_init(1, 82000, w_1000, NULL);
+        CHECK(self_hourly_check(w_0820, NULL, 82000 + 1200) == 1, "B49 -2h wall jump emits h=10");
+        uint64_t m10_bwd = last_self_locked_min(10);
+        CHECK(m10_bwd == 20 && g_self.locked_accum_sec == 0,
+              "B49 -2h wall jump h=10=20 and h=8 carry=0");
+
+        /* (c) -10s NTP rollback after 10:00:02 -> 09:59:52 */
+        test_logs_reset();
+        time_t w_100002 = day0 + 10 * 3600 + 2;
+        time_t w_095952 = day0 + 9 * 3600 + 59 * 60 + 52;
+        g_locked = 0;
+        self_init(0, 84000, w_100002, NULL);
+        int ntp_rc = self_hourly_check(w_095952, NULL, 84005);
+        CHECK(ntp_rc == 0 && test_logs_count_substr("SELF ") == 0,
+              "B49 -10s NTP rollback across hour boundary suppresses false emit");
+
+        /* (d) monotonic clock backwards */
+        test_logs_reset();
+        g_locked = 1;
+        self_init(1, 86000, w_1000, NULL);
+        self_lock_sync(0, 85900, w_1000 + 10);
+        CHECK(g_self.locked_accum_sec == 0 && g_self.locked_carry_sec == 0,
+              "B49 monotonic clock backwards yields 0s with no underflow");
+
+        /* (e) +2s mono skew relative to wall at 02:59:59 */
+        test_logs_reset();
+        time_t w_0200 = day0 + 2 * 3600;
+        time_t w_025959 = day0 + 2 * 3600 + 59 * 60 + 59;
+        time_t w_030005 = day0 + 3 * 3600 + 5;
+        g_locked = 1;
+        self_init(1, 88000, w_0200, NULL);
+        /* mono elapsed = 3601s (+2s skew vs 3599s wall); unlock flushes at 02:59:59 */
+        g_locked = 0;
+        self_lock_sync(0, 88000 + 3601, w_025959);
+        CHECK(g_self.locked_accum_sec == 3599 && g_self.carry_hour_inited == 0 &&
+              g_self.locked_carry_sec == 0,
+              "B49 +2s mono skew at 02:59:59 stays in h=2 (3599s) without spilling into 03:00");
+        CHECK(self_hourly_check(w_030005, NULL, 88000 + 3607) == 1,
+              "B49 +2s mono skew emits h=2 at 03:00:05");
+        uint64_t m2_skew = last_self_locked_min(2);
+        CHECK(m2_skew == 60 && g_self.locked_accum_sec == 0,
+              "B49 +2s mono skew reports h=2=60 and zero carry into h=3");
+        printf("  [4.7] edge guards: +5h(h10=%llu,c=0) -2h(h10=%llu,c=0) ntp_rc=%d mono_bwd=0 skew(h2=%llu,c=0)\n",
+               (unsigned long long)m10_fwd, (unsigned long long)m10_bwd, ntp_rc,
+               (unsigned long long)m2_skew);
     }
 
     /* Concurrent worker atomic updates vs main self_hourly_check under TSan */
     test_logs_reset();
     g_locked = 0;
-    self_init(0, 2000, 0);
+    time_t w_tsan = day0;
+    self_init(0, 2000, w_tsan, NULL);
     pthread_t th[4];
     tsan_worker_arg_t arg = { .iterations = 5000, .expected_ms_per_iter = 3 };
     for (int i = 0; i < 4; i++) {
         pthread_create(&th[i], NULL, tsan_worker_fn, &arg);
     }
-    int cur_h = 0;
     for (int step = 0; step < 50; step++) {
-        cur_h = (cur_h + 1) % 24;
-        self_hourly_check(cur_h, 2000 + step);
+        self_hourly_check(w_tsan + (time_t)(step + 1) * 3600, NULL, 2000 + step);
         usleep(100);
     }
     for (int i = 0; i < 4; i++) {
@@ -732,7 +1018,7 @@ static void test_self_accounting_and_tsan(void) {
     CHECK(sum_pulse_ms == 4ULL * 5000ULL * 3ULL, "SELF TSan atomic pulse_worker_ms sum exact");
     CHECK(sum_get_list == 4ULL * 5000ULL, "SELF TSan atomic n_get_list sum exact");
 
-    printf("[4] SELF hourly accounting + DIAG_OFF + TSan concurrency OK\n");
+    printf("[4] SELF hourly accounting + DIAG_OFF + B49 boundary split + TSan concurrency OK\n");
 }
 
 int main(void) {

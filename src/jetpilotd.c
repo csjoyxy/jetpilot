@@ -242,7 +242,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.9.6"
+#define JP_VERSION   "0.9.7"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -1777,7 +1777,13 @@ typedef struct {
 
     int      locked_active;
     time_t   locked_since_mono;
+    time_t   locked_since_wall;
     uint64_t locked_accum_sec;
+    uint64_t locked_carry_sec;
+    time_t   emit_hour_start_wall;
+    int      emit_hour_wall_inited;
+    time_t   carry_hour_start_wall;
+    int      carry_hour_inited;
 
     int      rusage_inited;
     uint64_t last_cpu_raw;
@@ -5558,49 +5564,149 @@ static int pulse_sample_slot_match(int real_sec, int target_sec) {
     return (real_sec >= target_sec && real_sec <= target_sec + 2);
 }
 
-static void self_lock_sync(int locked_now, time_t now_mono) {
+static time_t self_local_hour_start_from_tm(time_t wall, const struct tm *tm_local) {
+    int sec_in_hour = tm_local->tm_min * 60 + tm_local->tm_sec;
+    if (sec_in_hour < 0) sec_in_hour = 0;
+    if (sec_in_hour > 3599) sec_in_hour = 3599;
+    return wall - (time_t)sec_in_hour;
+}
+
+static time_t self_local_hour_start(time_t wall) {
+    struct tm tm_local;
+    if (localtime_r(&wall, &tm_local) != NULL) {
+        return self_local_hour_start_from_tm(wall, &tm_local);
+    }
+    time_t rem = wall % 3600;
+    if (rem < 0) rem += 3600;
+    return wall - rem;
+}
+
+static uint64_t self_interval_overlap_sec(int64_t a0, int64_t a1, int64_t b0, int64_t b1) {
+    if (a1 <= a0 || b1 <= b0) return 0;
+    int64_t lo = (a0 > b0) ? a0 : b0;
+    int64_t hi = (a1 < b1) ? a1 : b1;
+    if (hi <= lo) return 0;
+    return (uint64_t)(hi - lo);
+}
+
+static void self_add_clamped_sec(uint64_t *dst, uint64_t add) {
+    if (!dst || add == 0) return;
+    if (*dst >= 3600ULL) {
+        *dst = 3600ULL;
+        return;
+    }
+    uint64_t room = 3600ULL - *dst;
+    *dst += (add > room) ? room : add;
+}
+
+static void self_accum_locked_segment(time_t seg_start_wall, int64_t dur_sec, time_t now_wall) {
+    if (dur_sec <= 0) return;
+    if (dur_sec > 365LL * 86400LL) dur_sec = 365LL * 86400LL;
+    if (!g_self.emit_hour_wall_inited) {
+        self_add_clamped_sec(&g_self.locked_accum_sec, (uint64_t)dur_sec);
+        return;
+    }
+    int64_t expected_end = (int64_t)seg_start_wall + dur_sec;
+    int64_t skew = (int64_t)now_wall - expected_end;
+    int64_t a0, a1;
+    if (skew >= -60LL && skew <= 60LL) {
+        a1 = (int64_t)now_wall;
+        a0 = a1 - dur_sec;
+    } else {
+        a0 = (int64_t)seg_start_wall;
+        a1 = a0 + dur_sec;
+    }
+
+    int64_t e0 = (int64_t)g_self.emit_hour_start_wall;
+    int64_t e1 = e0 + 3600LL;
+    self_add_clamped_sec(&g_self.locked_accum_sec,
+                         self_interval_overlap_sec(a0, a1, e0, e1));
+
+    if (a1 > e1) {
+        time_t end_hour_start = self_local_hour_start((time_t)a1);
+        if ((int64_t)end_hour_start > e0) {
+            uint64_t in_end = self_interval_overlap_sec(
+                a0, a1, (int64_t)end_hour_start, (int64_t)end_hour_start + 3600LL);
+            if (g_self.carry_hour_inited && g_self.carry_hour_start_wall == end_hour_start) {
+                self_add_clamped_sec(&g_self.locked_carry_sec, in_end);
+            } else if (!g_self.carry_hour_inited || end_hour_start > g_self.carry_hour_start_wall) {
+                g_self.carry_hour_inited = 1;
+                g_self.carry_hour_start_wall = end_hour_start;
+                g_self.locked_carry_sec = (in_end > 3600ULL) ? 3600ULL : in_end;
+            }
+        }
+    }
+}
+
+static void self_lock_sync(int locked_now, time_t now_mono, time_t now_wall) {
     if (locked_now) {
         if (!g_self.locked_active) {
             g_self.locked_active = 1;
             g_self.locked_since_mono = now_mono;
+            g_self.locked_since_wall = now_wall;
         }
     } else if (g_self.locked_active) {
         if (now_mono > g_self.locked_since_mono) {
-            g_self.locked_accum_sec += (uint64_t)(now_mono - g_self.locked_since_mono);
+            self_accum_locked_segment(g_self.locked_since_wall,
+                                      (int64_t)(now_mono - g_self.locked_since_mono),
+                                      now_wall);
         }
         g_self.locked_active = 0;
         g_self.locked_since_mono = 0;
+        g_self.locked_since_wall = 0;
     }
 }
 
-static uint32_t self_take_locked_min(int locked_now, time_t now_mono, int consecutive_hour) {
-    self_lock_sync(locked_now, now_mono);
+static uint32_t self_take_locked_min(int locked_now, time_t now_mono,
+                                     time_t now_wall, time_t cur_hour_start_wall) {
+    self_lock_sync(locked_now, now_mono, now_wall);
     if (g_self.locked_active) {
         if (now_mono > g_self.locked_since_mono) {
-            g_self.locked_accum_sec += (uint64_t)(now_mono - g_self.locked_since_mono);
+            self_accum_locked_segment(g_self.locked_since_wall,
+                                      (int64_t)(now_mono - g_self.locked_since_mono),
+                                      now_wall);
         }
         g_self.locked_since_mono = now_mono;
+        g_self.locked_since_wall = now_wall;
     }
-    uint64_t total_sec = g_self.locked_accum_sec;
-    uint64_t mins = (total_sec + 30ULL) / 60ULL;
+    uint64_t emit_sec = g_self.locked_accum_sec;
+    if (emit_sec > 3600ULL) emit_sec = 3600ULL;
+    uint64_t mins = (emit_sec + 30ULL) / 60ULL;
     if (mins > 60ULL) mins = 60ULL;
-    /* v0.9.6 Build 48 (P3): 跨单整点深睡延迟冲刷（如 03:08 -> 04:21）时，超出 3600s 的
-     * 锁屏秒数实际落入 cur_hour 头部，结转给下一整点统计；跨多整点深睡或 >=7200s 回绕
-     * 不结转，避免污染后续亮屏小时（只动 SELF 展示统计，不影响任何调度）。 */
-    if (consecutive_hour && total_sec > 3600ULL && total_sec < 7200ULL) {
-        g_self.locked_accum_sec = total_sec - 3600ULL;
+
+    /* v0.9.7 Build 49: 按本地整点边界精确切分后的结转桶仅承接落入 cur_hour_start_wall 的锁屏秒数 */
+    if (g_self.carry_hour_inited &&
+        cur_hour_start_wall > g_self.emit_hour_start_wall &&
+        g_self.carry_hour_start_wall == cur_hour_start_wall) {
+        g_self.locked_accum_sec = (g_self.locked_carry_sec > 3600ULL)
+                                  ? 3600ULL : g_self.locked_carry_sec;
     } else {
         g_self.locked_accum_sec = 0;
     }
+    g_self.locked_carry_sec = 0;
+    g_self.carry_hour_start_wall = 0;
+    g_self.carry_hour_inited = 0;
     return (uint32_t)mins;
 }
 
-static void self_init(int locked_now, time_t now_mono, int cur_hour) {
+static void self_init(int locked_now, time_t now_mono, time_t now_wall, const struct tm *now_tm) {
+    struct tm local_tm;
+    if (!now_tm) {
+        if (localtime_r(&now_wall, &local_tm) != NULL) {
+            now_tm = &local_tm;
+        }
+    }
     memset(&g_self, 0, sizeof(g_self));
-    g_self.last_emit_hour = cur_hour;
+    if (now_tm) {
+        g_self.last_emit_hour = now_tm->tm_hour;
+        g_self.emit_hour_start_wall = self_local_hour_start_from_tm(now_wall, now_tm);
+        g_self.emit_hour_wall_inited = 1;
+    } else {
+        g_self.last_emit_hour = -1;
+    }
     atomic_init(&g_self.n_get_list, 0);
     atomic_init(&g_self.pulse_worker_ms, 0);
-    self_lock_sync(locked_now, now_mono);
+    self_lock_sync(locked_now, now_mono, now_wall);
 
     struct rusage_info_v4 ri;
     memset(&ri, 0, sizeof(ri));
@@ -5624,17 +5730,32 @@ static void self_classify_wakeup(int lock_woke, int appmon_woke, int cfg_missing
     else g_self.wk_timeout_fast++;
 }
 
-static int self_hourly_check(int cur_hour, time_t now_mono) {
-    if (g_self.last_emit_hour < 0) {
+static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t now_mono) {
+    struct tm local_tm;
+    if (!now_tm) {
+        if (localtime_r(&now_wall, &local_tm) == NULL) {
+            return 0;
+        }
+        now_tm = &local_tm;
+    }
+    int cur_hour = now_tm->tm_hour;
+    time_t cur_hour_start_wall = self_local_hour_start_from_tm(now_wall, now_tm);
+    if (g_self.last_emit_hour < 0 || !g_self.emit_hour_wall_inited) {
         g_self.last_emit_hour = cur_hour;
+        g_self.emit_hour_start_wall = cur_hour_start_wall;
+        g_self.emit_hour_wall_inited = 1;
         return 0;
     }
-    if (g_self.last_emit_hour == cur_hour) {
+    if (cur_hour_start_wall == g_self.emit_hour_start_wall) {
+        return 0;
+    }
+    /* NTP 跨整点微小回拨抑制（<=60s）：避免刚过整点后微小回拨提前误发空小时 */
+    if (cur_hour_start_wall < g_self.emit_hour_start_wall &&
+        now_wall < g_self.emit_hour_start_wall &&
+        (int64_t)g_self.emit_hour_start_wall - (int64_t)now_wall <= 60LL) {
         return 0;
     }
     int emit_hour = g_self.last_emit_hour;
-    g_self.last_emit_hour = cur_hour;
-    int consecutive_hour = (cur_hour == (emit_hour + 1) % 24);
 
     uint64_t cpu_ms = 0;
     uint64_t d_idle_wk = 0;
@@ -5660,7 +5781,10 @@ static int self_hourly_check(int cur_hour, time_t now_mono) {
         g_self.last_energy  = ri.ri_billed_energy;
     }
 
-    uint32_t locked_min = self_take_locked_min(jp_locked_now(), now_mono, consecutive_hour);
+    uint32_t locked_min = self_take_locked_min(jp_locked_now(), now_mono, now_wall, cur_hour_start_wall);
+    g_self.last_emit_hour = cur_hour;
+    g_self.emit_hour_start_wall = cur_hour_start_wall;
+    g_self.emit_hour_wall_inited = 1;
     uint32_t wk_fast = g_self.wk_timeout_fast;
     uint32_t wk_slow = g_self.wk_timeout_slow;
     uint32_t wk_g250 = g_self.wk_gate_250;
@@ -10953,7 +11077,7 @@ int main(int argc, char *argv[]) {
         time_t init_t = time(NULL);
         struct tm init_tm;
         localtime_r(&init_t, &init_tm);
-        self_init(jp_locked_now(), mono_now(), init_tm.tm_hour);
+        self_init(jp_locked_now(), mono_now(), init_t, &init_tm);
     }
 
     /* E4: 启动探测定向查询命令，决定快轮初始模式（三级兜底见 fast_scan_probe） */
@@ -11097,7 +11221,7 @@ int main(int argc, char *argv[]) {
             int appmon_woke = 0;
             int lock_woke = 0;
             wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke);
-            self_lock_sync(jp_locked_now(), mono_now());
+            self_lock_sync(jp_locked_now(), mono_now(), time(NULL));
             have_pending_wake = 1;
             prev_lock_woke = lock_woke;
             prev_appmon_woke = appmon_woke;
@@ -11173,7 +11297,7 @@ int main(int argc, char *argv[]) {
             if (emit_stats) {
                 diag_stats_emit();
             }
-            (void)self_hourly_check(diag_tm.tm_hour, now_mono_start);
+            (void)self_hourly_check(diag_t, &diag_tm, now_mono_start);
         }
         g_self.n_slow_round++;
         {
@@ -11396,7 +11520,7 @@ int main(int argc, char *argv[]) {
         int lock_woke = 0;
         next_timer_due_ms = mono_ms_now() + (int64_t)wait_ms;
         wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke);
-        self_lock_sync(jp_locked_now(), mono_now());
+        self_lock_sync(jp_locked_now(), mono_now(), time(NULL));
         have_pending_wake = 1;
         prev_lock_woke = lock_woke;
         prev_appmon_woke = appmon_woke;
