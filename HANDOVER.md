@@ -10,17 +10,19 @@
 - **核心能力**：Jetsam 档位保护/降级（`protect [mainonly=1]` / `demote`）、后台温和内存释放（`pulse`）、超内存自动重启静默重拉（`restart`）、后台定时清理（`bgkill`，支持全局 `kill_frozen=0|1` 与逐规则 `nofreeze=0|1`）、`BKSApplicationStateMonitor` 零轮询前后台监听（`APPMON`）、默认关闭的 `CoreLocation` 重大位置变更静默自启（`SLC`），以及 `diag` / `loglevel debug` 24 小时内存侧自动回落。
 - **App 模块布局（`src/app/`）**：`main.m`、`JPModels.{h,m}`、`JPDaemonManager.{h,m}`、`JPSLCManager.{h,m}`、`JPSharedViews.{h,m}`、`JPMainTabVC.{h,m}`、`JPRestartPulseTabVC.{h,m}`、`JPBgKillTabVC.{h,m}`。
 - **当前状态**：
-  - 线上最新正式 Tag：**`v0.9.5`**（`763f317`，`main` / `origin/main`；Build `45`，已完成 18.10 小时连续过夜 + 日间实测及支付宝 `nofreeze_restore` / UI 验证并于 2026-12-18 正式发布）。
-  - 当前开发预览分支：**`review/v0.9.6`**（基于 `origin/main` / `763f317` 切出，用于轻量小修迭代，待真机验收后决定合入 `main`）。
-- **最后活动时间**：2026-12-18（`v0.9.5` Build `45` 正式发版，并切出 `review/v0.9.6` 启动轻量小修）。
+  - 线上最新正式 Tag：**`v0.9.7`**（`bb39443`，`main` / `origin/main`；Build `49`，2026-12-23 正式发布）。
+  - 当前处于 **`v0.9.7`（Build `49`）稳跑观察期**，无进行中的守护逻辑改单。
+- **最后活动时间**：2026-12-23（`v0.9.7` Build `49` 正式发版；`docs/v0.9.7-sync` 同步交接与版本文档）。
 
 ---
 
 ## 2. 仓库状态
 
-- **当前分支**：`review/v0.9.6`（基于 `origin/main` / `763f317` 切出）
+- **主线指针**：`main` & `origin/main` @ `bb39443`（`tag: v0.9.7`，Build `49`；本次文档同步在 `docs/v0.9.7-sync` 完成）
 - **历史关键分支 / Tag 指针**：
-  - `main` & `origin/main` & Tag **`v0.9.5`**：`763f317`（Build `45`；含 Build `44–45` 完整特性、加固与回归套件）
+  - `main` & `origin/main` & Tag **`v0.9.7`**：`bb39443`（Build `49`；`SELF locked_min` 本地整点精确切分与边界回归测试）
+  - Tag `v0.9.6`：`6472315`（Build `48`；含 Build `46–48` 锁屏慢扫收口、规则卡片双行换行与 5 项轻量修复）
+  - Tag `v0.9.5`：`763f317`（Build `45`；含 Build `44–45` 完整特性、加固与回归套件）
   - Tag `v0.9.4`：`37a17ea`（Build `43`；含 Build `41–43` 完整特性与回归套件）
   - Tag `v0.9.3`：`f8e0016`（Build `40`）
   - Tag `v0.9.2`：`77b333f`（含 Build `37` 代码 `f19f212` 与 `docs/bench-design.md`）
@@ -73,16 +75,20 @@
      - `pulse_ctrl_worker_thread()` 新增 `jp_pulse_ctrl_should_yield()` 队列非空提前交出 worker。
    - **Build `45` 真机验收结果（iPhone 11 / iOS 16.4.1，`2026-12-17 23:59:17 → 2026-12-18 18:05:11`，18.10h + 支付宝专项验证）**：
      - `nofreeze` 同 PID 刷屏彻底消除（8 个独立 PID 各恰 1 次 `rc=0`，0 重复）；过夜 6h `energy=0`、`wk_g250=0`；`PULSE_LATE=0`、`PULSE_GONE=0`、`ABORT=0`；亮屏 `RST relaunch` 3 次均 13–14s 定型；支付宝 `nofreeze_restore` 恢复闭环与禁用态 UI 隐藏标签均实测通过。
+8. **锁屏慢扫收口、规则卡片双行换行与 5 项轻量修复（`v0.9.6` `6472315`，Build `46→48`，已发正式版）**
+   - **Build `46`（`b0e5722`）**：对照组提前让出 `PULSE_SKIP_CTRL` 标 `yield=1` 且不递增日配额；`bgkill_nofreeze_restore_idx()` PID 复用拦截升 `JP_WARN`、`ESRCH` 留 `JP_DEBUG`、失败统一 `rc=-1 errno=%d`；`RST_STATE_WAIT_PID` 强制慢扫阈值放宽至 4s 且等待期不误推进 `g_locked_passes`；UI「· 禁冻结」标签防截断；`M2` `set_priority()` 区分 `ESRCH`（不累计 `g_set_fail_total`）与 `EPERM`。
+   - **Build `47`（`1259409`）**：`JPBgKillTabVC` 与 `JPRestartPulseTabVC` 规则卡片副标题支持双行换行显示，避免长规则信息截断。
+   - **Build `48`（`6472315`）**：`jp_e2_round_is_idle()` 收口锁屏且 APPMON 启用时对已建档进程的常规重断言不再把全表慢扫压回 30s；`SELF locked_min` 增加跨单整点初步结转。
+   - **实机观察记要**：锁屏低功耗达标；`com.xiaomi.miwatch.pro` 活跃夜场景尚未获独立对照样本（留作后续观察项）；同时实机过夜日志（2026-12-21/22）暴露混合亮灭屏跨整点后 `locked_min` 存在 2–10 分钟残余误差（如纯锁屏 `h=2=58`、`h=4=50`），已于 `v0.9.7` 根治。
+9. **`SELF locked_min` 本地整点精确切分（`v0.9.7` `bb39443`，Build `49`，已发正式版）**
+   - 精修 `SELF locked_min` 统计口径（`src/jetpilotd.c` + `tests/test_v091_idle.c`）：`jp_self_stats_t` 新增本地整点基准 `emit_hour_start_wall` 与单槽结转桶 `carry_hour_start_wall` / `locked_carry_sec`，按 `CLOCK_MONOTONIC` 定段长并在本地 `:00:00` 边界精确切分归属（含 `|skew|<=60s` 边界防越界、`>60s` 墙钟大跳变保护及 `<=60s` 跨整点 NTP 回拨抑制），纯展示统计、零调度干预改动；新增 7 组跨整点/过夜复现/边界回归单测（ASan/UBSan + TSan）。
+   - **Build `49` 真机过夜验收实证**（iPhone 11 / iOS 16.4.1，`2026-12-23 00:04:38 → 08:26:23`，约 8.4h）：0 `WARN`/`ERR`/`ABORT`/`PULSE_LATE`/熔断/`set_fail`；`h=0`（00:04 启动含约 1 分钟亮屏）报 `54`，纯锁屏 `h=1..h=6`（`wk_lock=0`，含 `04:40:51 → 05:01:01` 前长后短冲刷）**全部精确输出 `locked_min=60`**，6 小时纯锁屏合计 `slow=18`、`fast=13`、`cpu_ms=302 ms`（约 `50 ms/h`）、`energy=0`；`h=7` 报 `57`。
 
 ---
 
-## 4. 进行中（`review/v0.9.6` / Build `46` 轻量小修）
+## 4. 进行中
 
-1. **P2-1 对照组提前让出标记与防配额污染**：`pulse_ctrl_worker_thread()` 命中 `jp_pulse_ctrl_should_yield()` 提前退出时，`PULSE_SKIP_CTRL` 行尾附 `yield=1` 且不递增 `ctrl_day_count` / `g_pulse_ctrl_global_today_count`，正常跑满 60s 格式不变，并补单测。
-2. **P2-2 `nofreeze_restore` 护栏日志分级与字段统一**：`bgkill_nofreeze_restore_idx()` 中 PID 复用拦截（身份/路径/bid 不符）升为 `JP_WARN`，进程已死 `ESRCH` 保持 `JP_DEBUG`；失败日志统一 `rc=-1 errno=%d`，成功保持 `rc=0`。
-3. **P2-3 `RST_STATE_WAIT_PID` 慢扫放宽**：将 `WAIT_PID` 强制全表慢扫阈值由 2s 放宽至 3–4s，且等待期不误推进 `g_locked_passes` 锁屏退避计数。
-4. **UI「· 禁冻结」标签防截断**：调整 `JPBgKillTabVC.m` 规则列表卡片副标题文案顺序或缩写，确保禁冻结标签在长文案截断前可见，保持禁用态隐藏不变。
-5. **M2 `set_priority()` 区分 `ESRCH` 与 `EPERM`**：进程瞬时退出（`ESRCH`）不累计 `g_set_fail_total`、不触发 App 红字告警；`EPERM` 及其他错误保持现有计数。
+- **当前无进行中的守护逻辑/功能改单，处于 `v0.9.7`（Build `49`）稳跑观察期**（本分支 `docs/v0.9.7-sync` 仅做文档同步）。
 
 ---
 
@@ -111,9 +117,10 @@
 - ~~`protect bid:` 未区分主进程与 `/PlugIns/` 扩展~~（已于 `v0.9.4` Build 41 新增 `mainonly=1`）
 - ~~守护进程重启偶发 `DUP_INSTANCE`~~（已于 `v0.9.4` Build 41 增加 `flock` 300ms 短退避重试）
 
-### 后续待办
-- 第 4 Tab「版本对比（性能体检）」：按 `docs/bench-design.md` 分步落地（先采集与单测，再接 `JPBenchTabVC.{h,m}`）。
-- 其余低优技术债：见 `docs/ROADMAP.md`（`M2` `set_priority` 区分 `EPERM`、`L2–L4`、CI 脚本加固等）。
+### 已知观察项与后续待办
+- 观察项：`com.xiaomi.miwatch.pro` 活跃夜场景尚未获独立对照样本，留作 `v0.9.7` 稳跑期间继续观察。
+- 第 4 Tab「应用版本对比（性能体检）」：按 `docs/bench-design.md` 分步落地（先守护进程只读采集与单测，再接 `JPBenchTabVC.{h,m}`）。
+- 其余未闭环低优技术债：见 `docs/ROADMAP.md`（`L2–L4`、`scripts/verify-artifacts.py` 签名与清单校验加固等）。
 
 ### 不能碰的工程红线
 
@@ -122,7 +129,7 @@
 - **`APPMON` 订阅约束**：规则为空时必须传空 `CFArray` `@[]`，禁传 `NULL`；不订阅 `restart.txt` 独有慢规则防键盘频繁唤醒。
 - **`jp_kill_allowed_with_state()` 本体不改**：`tests/test_invariants_prop.c` 穷举校验其 `BAND_FREEZER (75)` 掩码语义；`bgkill` 的 `kill_frozen` 门控必须加在其外层 `bgkill_round()` 调用处。
 - **版本号三处同步**：`src/app/Info.plist` 的 `CFBundleShortVersionString`、`CFBundleVersion`（正整数递增）、`src/jetpilotd.c` 的 `#define JP_VERSION` 与 `tests/test_v089_safety_batch1.c` 静态断言必须一致（`scripts/check-release.sh` + CI 强校验）。
-- **源码静态断言锚点**：`tests/test_v088_batch1.c`、`tests/test_v089_safety_batch1.c`、`tests/test_v089_build34.c`、`tests/test_v091_idle.c`、`tests/test_v093_fallback.c`、`tests/test_v094_changes.c`、`tests/test_v094_build43.c`、`tests/test_v095_changes.c` 包含精确源码切片断言（含 `tracked_pid` 赋值计数 `pulse=1(helper内)/0(外), rst=3, bgk=4, unk=0`、`jp_prekill_verify(main_pid, main_path)` 距 `kill(main_pid, SIGKILL)` ≤ 30 行、`unresponsive = 0` 恰 4 处、`jp_locked_backoff_next_passes(g_locked_passes, g_locked, wait_reason)` 字面）；新字段严禁命名为 `tracked_pid`。
+- **源码静态断言锚点**：`tests/test_v088_batch1.c`、`tests/test_v089_safety_batch1.c`、`tests/test_v089_build34.c`、`tests/test_v091_idle.c`、`tests/test_v093_fallback.c`、`tests/test_v094_changes.c`、`tests/test_v094_build43.c`、`tests/test_v095_changes.c` 包含精确源码切片断言（含 `tracked_pid` 赋值计数 `pulse=1(helper内)/0(外), rst=3, bgk=4, unk=0`、`jp_prekill_verify(main_pid, main_path)` 距 `kill(main_pid, SIGKILL)` ≤ 30 行、`unresponsive = 0` 恰 4 处、`jp_locked_backoff_next_passes(g_locked_passes, g_locked, wait_reason)` 与 `self_hourly_check(diag_t, &diag_tm, now_mono_start);` 字面）；新字段严禁命名为 `tracked_pid`。
 - **禁用词零命中**：`src/` 不得出现 `scripts/check-release.sh` 拦截的历史禁用标识符。
 
 ---
@@ -173,11 +180,6 @@ gh workflow run build-jetpilot.yml -R csjoyxy/jetpilot --ref <分支名>
 
 ## 9. 下一步
 
-1. **在 `review/v0.9.6`（Build `46`）落地 5 项轻量小修并过全套门禁**：
-   - P2-1 对照组让出 `yield=1` 标记 + 跳过 `ctrl_day_count` 累加与单测；
-   - P2-2 `bgkill_nofreeze_restore_idx()` PID 复用拦截升 `JP_WARN`、`ESRCH` 留 `JP_DEBUG`、失败统一 `rc=-1 errno=%d`；
-   - P2-3 `RST_STATE_WAIT_PID` 慢扫放宽至 3–4s 且不误推进 `g_locked_passes`；
-   - `JPBgKillTabVC.m` 卡片副标题缩短/调序，防「· 禁冻结」截断（禁用态仍隐藏）；
-   - M2 `set_priority()` 区分 `ESRCH`（不计 `g_set_fail_total`）与 `EPERM`。
-2. **真机验收 `review/v0.9.6`（Build `46`）**：重点核对对照组竞争场景 `yield=1`、Tab 3 卡片「· 禁冻结」不截断、以及 `RST_STATE_WAIT_PID` / `set_priority` 无回归，通过后再合入 `main` 并打 `v0.9.6` 正式 Tag。
-3. **后续规划**：第 4 Tab「版本对比（性能体检）」（见 `docs/bench-design.md`）与其他低优技术债（`docs/ROADMAP.md`）。
+1. **稳跑观察**：持续观察 `v0.9.7`（Build `49`）日间与过夜稳定性、`SELF` 指标及 `com.xiaomi.miwatch.pro` 活跃夜对照样本；
+2. **第 4 Tab「应用版本对比（性能体检）」**：按 `docs/bench-design.md` 分步落地（先守护进程只读采集与单测，再接 `JPBenchTabVC.{h,m}`）；
+3. **低优技术债**：按需清理 `docs/ROADMAP.md` 中残余低优项（`L2–L4`、`scripts/verify-artifacts.py` 签名与清单校验加固等）。
