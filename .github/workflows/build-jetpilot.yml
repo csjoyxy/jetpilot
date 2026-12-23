@@ -99,6 +99,10 @@ jobs:
           /tmp/jp_test_bin/e1e4
 
           gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 \
+            -Wall -Wextra -Werror tests/test_v088_batch1.c -o /tmp/jp_test_bin/v088_asan
+          /tmp/jp_test_bin/v088_asan
+
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 \
             -Wall -Wextra -Werror tests/test_v087_appmon.c -o /tmp/jp_test_bin/v087_asan -lpthread
           /tmp/jp_test_bin/v087_asan
 
