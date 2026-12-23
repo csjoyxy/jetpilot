@@ -1,32 +1,34 @@
 #!/usr/bin/env python3
 # Note on E1 预审 L7 / 复审 L5: 确认已由 382763c 覆盖及环境适配设计，无需额外代码变更。
 """
-verify-artifacts.py: Post-package signature and entitlements verification for JetPilot.
+verify-artifacts.py: Post-package signature, Info.plist, Mach-O target, and entitlements verification for JetPilot.
 
 Verifies:
-1. Embedded entitlements extracted via `ldid -e` match source plists exactly
-   (src/entitlements-app.plist and src/entitlements-daemon.plist).
-2. Daemon embedded entitlements contain com.apple.frontboard.launchapplications.
-3. Code signature integrity:
+1. Packaged Payload/JetPilot.app/Info.plist exists, parses cleanly, satisfies hard field assertions,
+   matches src/jetpilotd.c JP_VERSION, and matches src/app/Info.plist (with controlled JPGitCommit rules).
+2. Mach-O target assertions for both jetpilotd and JetPilot:
+   - ARM64 (cputype == 0x0100000C)
+   - LC_BUILD_VERSION present with platform == 2 (iOS) and minos == 15.0.0
+3. Embedded entitlements extracted via `ldid -e` (or SuperBlob slot 5 fallback):
+   - Match source plists (src/entitlements-app.plist and src/entitlements-daemon.plist) exactly
+   - Enforce hard security invariants (platform-application == true, no get-task-allow,
+     daemon FrontBoard + AssertionD entitlements, app persona-mgmt + application-identifier)
+4. Code signature integrity:
    - Validates Mach-O header and LC_CODE_SIGNATURE
    - Validates SuperBlob and CodeDirectory structures
    - Verifies all code page hashes (SHA-256 / SHA-1) against binary pages
    - Verifies special slot hashes (entitlements blob slot -5)
-   - Runs `codesign --verify` if codesign tool is present
-4. Diagnostic logging into CI output:
-   - CDHash (20-byte candidate and 32-byte full)
-   - Hash type
-   - Embedded entitlements
-   - cputype / cpusubtype
-   - Binary file size and code page count
-   - otool -hv (Mach header)
-   - otool -l (LC_BUILD_VERSION: minos, sdk, tool)
+   - Runs `codesign --verify` if codesign tool is present (non-blocking WARN; see F5 note)
+5. Diagnostic logging into CI output:
+   - CDHash (20-byte candidate and 32-byte full), hash type, embedded entitlements,
+     cputype/cpusubtype, binary size & page count, otool -hv / otool -l.
 """
 
 import argparse
 import hashlib
 import os
 import plistlib
+import re
 import shutil
 import struct
 import subprocess
@@ -42,6 +44,27 @@ EXTRA_SEARCH_PATHS = [
     "/opt/homebrew/bin",
     "/usr/bin",
 ]
+
+EXPECTED_CPUTYPE_ARM64 = 0x0100000C
+EXPECTED_PLATFORM_IOS = 2
+EXPECTED_MINOS = "15.0.0"
+
+PLATFORM_NAMES = {
+    1: "macOS",
+    2: "iOS",
+    3: "tvOS",
+    4: "watchOS",
+    5: "bridgeOS",
+    6: "Mac Catalyst",
+    7: "iOS Simulator",
+    8: "tvOS Simulator",
+    9: "watchOS Simulator",
+}
+
+
+def format_platform(platform_id: int) -> str:
+    name = PLATFORM_NAMES.get(platform_id, "Unknown")
+    return f"{name} ({platform_id})"
 
 
 class CorruptTipaError(Exception):
@@ -91,11 +114,25 @@ def parse_macho(data: bytes, file_path: str):
 
     for _ in range(ncmds):
         if offset + 8 > len(data):
-            break
+            raise ValueError(
+                f"Mach-O load command header out of bounds at offset {offset} (size {len(data)}) in {file_path}"
+            )
         cmd, cmdsize = struct.unpack("<II", data[offset : offset + 8])
+        if cmdsize < 8 or offset + cmdsize > len(data):
+            raise ValueError(
+                f"Invalid Mach-O load command size {cmdsize} at offset {offset} (size {len(data)}) in {file_path}"
+            )
         if cmd == 0x1D:  # LC_CODE_SIGNATURE
+            if cmdsize < 16:
+                raise ValueError(
+                    f"LC_CODE_SIGNATURE cmdsize too small: {cmdsize} (< 16) in {file_path}"
+                )
             _, _, cs_offset, cs_size = struct.unpack("<IIII", data[offset : offset + 16])
         elif cmd == 0x32:  # LC_BUILD_VERSION
+            if cmdsize < 24:
+                raise ValueError(
+                    f"LC_BUILD_VERSION cmdsize too small: {cmdsize} (< 24) in {file_path}"
+                )
             _, _, platform, minos, sdk, ntools = struct.unpack(
                 "<IIIIII", data[offset : offset + 24]
             )
@@ -123,7 +160,7 @@ def parse_macho(data: bytes, file_path: str):
     }
 
 
-def verify_code_signature(data: bytes, cs_offset: int, cs_size: int, bin_path: str, quiet: bool = False):
+def verify_code_signature(data: bytes, cs_offset: int, cs_size: int, bin_path: str):
     if not cs_offset or not cs_size:
         raise ValueError(f"Missing LC_CODE_SIGNATURE in {bin_path}")
 
@@ -135,6 +172,8 @@ def verify_code_signature(data: bytes, cs_offset: int, cs_size: int, bin_path: s
         raise ValueError(
             f"Invalid SuperBlob magic: 0x{cs_magic:08x} (expected 0xfade0cc0) in {bin_path}"
         )
+    if cs_offset + 12 + count * 8 > len(data):
+        raise ValueError(f"SuperBlob index table truncated (count={count}) in {bin_path}")
 
     slots_by_type = {}
     cds_to_verify = []  # list of (slot_type, blob_offset)
@@ -167,6 +206,9 @@ def verify_code_signature(data: bytes, cs_offset: int, cs_size: int, bin_path: s
         else:
             slot_name = f"Slot 0x{slot_type:04x}"
 
+        if cd_offset + 44 > len(data):
+            raise ValueError(f"CodeDirectory header truncated at slot 0x{slot_type:04x} in {bin_path}")
+
         (
             cd_magic,
             cd_len,
@@ -187,6 +229,10 @@ def verify_code_signature(data: bytes, cs_offset: int, cs_size: int, bin_path: s
         if cd_magic != 0xFADE0C02:
             raise ValueError(
                 f"Invalid CodeDirectory magic: 0x{cd_magic:08x} at slot 0x{slot_type:04x} in {bin_path}"
+            )
+        if cd_len < 44 or cd_offset + cd_len > len(data):
+            raise ValueError(
+                f"CodeDirectory length out of bounds ({cd_len}) at slot 0x{slot_type:04x} in {bin_path}"
             )
 
         if hash_type == 2:
@@ -219,7 +265,9 @@ def verify_code_signature(data: bytes, cs_offset: int, cs_size: int, bin_path: s
                 )
 
         # 2. Verify all special slots (1..n_special)
-        # 复审 L1: 特殊槽 -1 (Info.plist) 和 -3 (CodeResources) 内容在外部文件，不在 SuperBlob 里，跳过不判失败
+        # 复审 L1 & G3: CI 先对裸二进制执行 ldid -S... 再拷入 Info.plist，CodeDirectory 中无
+        # slot -1 (Info.plist) / -3 (CodeResources) 哈希，此处跳过外部槽；Info.plist 由
+        # verify_info_plist() 独立执行硬断言校验。
         special_slot_errors = []
         special_slots_checked = []
         special_slots_skipped = []
@@ -231,7 +279,13 @@ def verify_code_signature(data: bytes, cs_offset: int, cs_size: int, bin_path: s
 
             if s in slots_by_type:
                 s_off = slots_by_type[s]
+                if s_off + 8 > len(data):
+                    special_slot_errors.append(f"Special slot -{s} header out of bounds")
+                    continue
                 s_magic, s_len = struct.unpack(">II", data[s_off : s_off + 8])
+                if s_len < 8 or s_off + s_len > len(data):
+                    special_slot_errors.append(f"Special slot -{s} length out of bounds ({s_len})")
+                    continue
                 actual_s_hash = hasher(data[s_off : s_off + s_len]).digest()
                 if actual_s_hash != expected_ent_hash:
                     special_slot_errors.append(
@@ -271,21 +325,20 @@ def verify_code_signature(data: bytes, cs_offset: int, cs_size: int, bin_path: s
         }
         cd_results.append(cd_info)
 
-        if not quiet:
-            if cd_ok:
-                skip_msg = ""
-                if special_slots_skipped:
-                    skip_msg = f", skipped({','.join(special_slots_skipped)}: external)"
-                print(
-                    f"[OK] CodeDirectory {slot_name}: {hasher_name}, all {n_code} code page hashes verified "
-                    f"(limit {code_limit}B, special slots {special_slots_checked} verified{skip_msg})."
-                )
-            else:
-                print(f"[FAIL] CodeDirectory {slot_name} verification FAILED:")
-                for err in code_page_errors:
-                    print(f"  - Code Page Error: {err}")
-                for err in special_slot_errors:
-                    print(f"  - Special Slot Error: {err}")
+        if cd_ok:
+            skip_msg = ""
+            if special_slots_skipped:
+                skip_msg = f", skipped({','.join(special_slots_skipped)}: external)"
+            print(
+                f"[OK] CodeDirectory {slot_name}: {hasher_name}, all {n_code} code page hashes verified "
+                f"(limit {code_limit}B, special slots {special_slots_checked} verified{skip_msg})."
+            )
+        else:
+            print(f"[FAIL] CodeDirectory {slot_name} verification FAILED:")
+            for err in code_page_errors:
+                print(f"  - Code Page Error: {err}")
+            for err in special_slot_errors:
+                print(f"  - Special Slot Error: {err}")
 
     if not all_cds_ok:
         raise ValueError(f"One or more CodeDirectories failed integrity verification in {bin_path}")
@@ -309,6 +362,21 @@ def verify_code_signature(data: bytes, cs_offset: int, cs_size: int, bin_path: s
     }
 
 
+def _plist_equal(a, b) -> bool:
+    """Exact plist equality that distinguishes bool from int."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(_plist_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return False
+        return all(_plist_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def compare_entitlements(embedded_dict: dict, expected_dict: dict, name: str) -> list[str]:
     diffs = []
     all_keys = set(embedded_dict.keys()) | set(expected_dict.keys())
@@ -317,57 +385,147 @@ def compare_entitlements(embedded_dict: dict, expected_dict: dict, name: str) ->
             diffs.append(f"Missing key in embedded entitlements: {k}")
         elif k not in expected_dict:
             diffs.append(f"Unexpected extra key in embedded entitlements: {k}")
-        elif embedded_dict[k] != expected_dict[k]:
+        elif not _plist_equal(embedded_dict[k], expected_dict[k]):
             diffs.append(
                 f"Value mismatch for key '{k}': embedded={embedded_dict[k]!r}, expected={expected_dict[k]!r}"
             )
     return diffs
 
 
-DEFAULT_REF_URL = "https://github.com/csjoyxy/jetpilot/releases/download/v0.7.7/JetPilot.tipa"
-EXPECTED_REF_SIZE = 383565
+def extract_jp_version_from_source(jetpilotd_c_path: str) -> str:
+    with open(jetpilotd_c_path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    matches = re.findall(r'^[ \t]*#define[ \t]+JP_VERSION[ \t]+"([^"]+)"', text, flags=re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected exactly 1 JP_VERSION macro definition in {jetpilotd_c_path}, found {len(matches)}"
+        )
+    return matches[0]
 
 
-def fetch_reference_tipa(ref_path: str | None, ref_url: str | None) -> str | None:
-    if ref_path:
-        if os.path.isfile(ref_path):
-            return os.path.abspath(ref_path)
-        print(f"[WARN] Specified reference tipa not found: {ref_path}")
-        return None
+def verify_info_plist(
+    app_dir: str,
+    expected_info_plist_path: str,
+    jetpilotd_c_path: str | None,
+) -> tuple[bool, list[str]]:
+    print("============================================================")
+    print("=== Verifying Packaged Info.plist ===")
+    print("============================================================")
 
-    cache_path = os.path.join(tempfile.gettempdir(), "JetPilot_v0.7.7_ref.tipa")
-    if os.path.isfile(cache_path) and os.path.getsize(cache_path) == EXPECTED_REF_SIZE:
-        return cache_path
+    errors: list[str] = []
+    pkg_info_path = os.path.join(app_dir, "Info.plist")
 
-    url = ref_url or DEFAULT_REF_URL
-    print(f"[INFO] Fetching v0.7.7 reference package from: {url}")
-    curl_bin = find_tool("curl")
-    if curl_bin:
-        try:
-            res = subprocess.run(
-                [curl_bin, "-sSL", "-f", "-L", "--connect-timeout", "10", "-m", "60", url, "-o", cache_path],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0 and os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
-                print(f"[OK] Downloaded v0.7.7 reference package ({os.path.getsize(cache_path)} bytes).")
-                return cache_path
-        except Exception as e:
-            print(f"[WARN] curl failed: {e}")
+    if not os.path.isfile(pkg_info_path):
+        err = f"Missing packaged Info.plist at {pkg_info_path}"
+        errors.append(err)
+        print(f"[FAIL] {err}")
+        return False, errors
 
     try:
-        import urllib.request
-        req = urllib.request.Request(url, headers={"User-Agent": "JetPilot-CI-Verifier"})
-        with urllib.request.urlopen(req, timeout=15) as resp, open(cache_path, "wb") as out_f:
-            out_f.write(resp.read())
-        if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
-            print(f"[OK] Downloaded v0.7.7 reference package via urllib ({os.path.getsize(cache_path)} bytes).")
-            return cache_path
+        with open(pkg_info_path, "rb") as f:
+            pkg_plist = plistlib.load(f)
     except Exception as e:
-        print(f"[WARN] urllib fallback failed: {e}")
+        err = f"Failed to parse packaged Info.plist: {e}"
+        errors.append(err)
+        print(f"[FAIL] {err}")
+        return False, errors
 
-    print(f"[WARN] Could not obtain v0.7.7 reference package; proceeding with current build verification.")
-    return None
+    if not isinstance(pkg_plist, dict):
+        err = f"Packaged Info.plist root is not a dict (got {type(pkg_plist).__name__})"
+        errors.append(err)
+        print(f"[FAIL] {err}")
+        return False, errors
+
+    # 1. Hard assertions on required fields
+    if pkg_plist.get("CFBundleIdentifier") != "com.lili.jetpilot":
+        errors.append(
+            f"CFBundleIdentifier mismatch: got {pkg_plist.get('CFBundleIdentifier')!r}, expected 'com.lili.jetpilot'"
+        )
+    if pkg_plist.get("CFBundleExecutable") != "JetPilot":
+        errors.append(
+            f"CFBundleExecutable mismatch: got {pkg_plist.get('CFBundleExecutable')!r}, expected 'JetPilot'"
+        )
+    if pkg_plist.get("MinimumOSVersion") != "15.0":
+        errors.append(
+            f"MinimumOSVersion mismatch: got {pkg_plist.get('MinimumOSVersion')!r}, expected '15.0'"
+        )
+
+    bundle_ver = pkg_plist.get("CFBundleVersion")
+    if not isinstance(bundle_ver, str) or not re.fullmatch(r"[1-9][0-9]*", bundle_ver):
+        errors.append(
+            f"CFBundleVersion must be a positive integer string (got {bundle_ver!r})"
+        )
+
+    short_ver = pkg_plist.get("CFBundleShortVersionString")
+    if not isinstance(short_ver, str) or not short_ver:
+        errors.append(
+            f"CFBundleShortVersionString must be a non-empty string (got {short_ver!r})"
+        )
+    elif jetpilotd_c_path and os.path.isfile(jetpilotd_c_path):
+        try:
+            src_jp_ver = extract_jp_version_from_source(jetpilotd_c_path)
+            if short_ver != src_jp_ver:
+                errors.append(
+                    f"CFBundleShortVersionString ({short_ver!r}) != jetpilotd.c JP_VERSION ({src_jp_ver!r})"
+                )
+        except Exception as e:
+            errors.append(f"Failed verifying JP_VERSION against {jetpilotd_c_path}: {e}")
+
+    # 2. Key-by-key comparison against source src/app/Info.plist
+    if not expected_info_plist_path or not os.path.isfile(expected_info_plist_path):
+        errors.append(f"Expected source Info.plist not found: {expected_info_plist_path}")
+    else:
+        try:
+            with open(expected_info_plist_path, "rb") as f:
+                src_plist = plistlib.load(f)
+            if not isinstance(src_plist, dict):
+                errors.append(f"Source Info.plist root is not a dict: {expected_info_plist_path}")
+            else:
+                pkg_keys = set(pkg_plist.keys()) - {"JPGitCommit"}
+                src_keys = set(src_plist.keys()) - {"JPGitCommit"}
+                for k in sorted(pkg_keys | src_keys):
+                    if k not in pkg_plist:
+                        errors.append(f"Missing key in packaged Info.plist: {k}")
+                    elif k not in src_plist:
+                        errors.append(f"Unexpected extra key in packaged Info.plist: {k}")
+                    elif not _plist_equal(pkg_plist[k], src_plist[k]):
+                        errors.append(
+                            f"Info.plist value mismatch for '{k}': packaged={pkg_plist[k]!r}, source={src_plist[k]!r}"
+                        )
+
+                # JPGitCommit controlled comparison
+                src_commit = src_plist.get("JPGitCommit", "")
+                pkg_commit = pkg_plist.get("JPGitCommit")
+                if not isinstance(pkg_commit, str):
+                    errors.append(
+                        f"JPGitCommit in packaged Info.plist must be a string (got {pkg_commit!r})"
+                    )
+                elif isinstance(src_commit, str) and src_commit != "":
+                    if pkg_commit != src_commit:
+                        errors.append(
+                            f"JPGitCommit mismatch: packaged={pkg_commit!r}, source={src_commit!r}"
+                        )
+                else:
+                    if pkg_commit != "" and not re.fullmatch(r"[0-9a-fA-F]{7,40}", pkg_commit):
+                        errors.append(
+                            f"Invalid JPGitCommit in packaged Info.plist: {pkg_commit!r} (expected empty or 7-40 hex chars)"
+                        )
+        except Exception as e:
+            errors.append(f"Failed reading source Info.plist ({expected_info_plist_path}): {e}")
+
+    if errors:
+        for err in errors:
+            print(f"[FAIL] Info.plist: {err}")
+        print()
+        return False, errors
+
+    print(
+        f"[OK] Packaged Info.plist verified: {pkg_plist.get('CFBundleIdentifier')} "
+        f"v{short_ver} (Build {bundle_ver}), MinimumOSVersion={pkg_plist.get('MinimumOSVersion')}, "
+        f"JPGitCommit={pkg_plist.get('JPGitCommit')!r}"
+    )
+    print()
+    return True, []
 
 
 def extract_app_dir(tipa_path: str, extract_dir: str) -> str:
@@ -385,54 +543,6 @@ def extract_app_dir(tipa_path: str, extract_dir: str) -> str:
         else:
             raise CorruptTipaError(f"Payload/JetPilot.app not found inside {tipa_path}")
     return app_dir
-
-
-def print_comparison_table(ref_results: dict, cur_results: dict):
-    print("================================================================================")
-    print("=== Comparative Verification: v0.7.7 (Reference) vs Current Build ===")
-    print("================================================================================")
-    for bin_name in ["jetpilotd", "JetPilot"]:
-        ref = ref_results.get(bin_name)
-        cur = cur_results.get(bin_name)
-        if not ref or not cur:
-            continue
-        print(f"\n--- Target: {bin_name} ---")
-        row_fmt = "  {:<26} {:<24} {:<24}"
-        print(row_fmt.format("Field", "v0.7.7 (Reference)", "Current Build"))
-        print("  " + "-" * 74)
-        print(row_fmt.format("File Size", f"{ref['size']} bytes", f"{cur['size']} bytes"))
-        print(row_fmt.format("CPU Arch", f"{ref['cputype']}/{ref['cpusubtype']}", f"{cur['cputype']}/{cur['cpusubtype']}"))
-        print(row_fmt.format("LC_BUILD_VERSION (minos)", f"{ref['minos']} (sdk {ref['sdk']})", f"{cur['minos']} (sdk {cur['sdk']})"))
-        ref_n_code = ref['sig']['n_code'] if ref.get('sig') else "N/A"
-        cur_n_code = cur['sig']['n_code'] if cur.get('sig') else "N/A"
-        print(row_fmt.format("Code Pages", f"{ref_n_code} pages", f"{cur_n_code} pages"))
-
-        ref_cds = [f"0x{cd['slot_type']:04x} ({cd['hash_name']})" for cd in ref['sig']['cds']] if ref.get('sig') else []
-        cur_cds = [f"0x{cd['slot_type']:04x} ({cd['hash_name']})" for cd in cur['sig']['cds']] if cur.get('sig') else []
-        print(row_fmt.format("CodeDirectories", ", ".join(ref_cds), ", ".join(cur_cds)))
-
-        ref_cdhash = (ref['sig']['cdhash_20'][:16] + "...") if ref.get('sig') else "N/A"
-        cur_cdhash = (cur['sig']['cdhash_20'][:16] + "...") if cur.get('sig') else "N/A"
-        print(row_fmt.format("Primary CDHash", ref_cdhash, cur_cdhash))
-
-        # 复审 L2: 对照包使用自身 slot 5 权限，未比对
-        ref_src = ref.get('ent_source', 'slot 5')
-        cur_src = cur.get('ent_source', 'plist')
-        ref_ent = f"SKIPPED [未比对] ({ref_src})" if ref.get('ent_ok') else "Mismatch [FAIL]"
-        cur_ent = f"Matched [OK] ({cur_src})" if cur.get('ent_ok') else "Mismatch [FAIL]"
-        print(row_fmt.format("Entitlements vs Source", ref_ent, cur_ent))
-
-        if bin_name == "jetpilotd":
-            ref_fb = "true [OK]" if ref.get('frontboard_ok') else "missing [FAIL]"
-            cur_fb = "true [OK]" if cur.get('frontboard_ok') else "missing [FAIL]"
-            print(row_fmt.format("FrontBoard Entitlement", ref_fb, cur_fb))
-
-        ref_sig = "PASSED [OK]" if ref.get('sig_ok') else "FAILED [FAIL]"
-        cur_sig = "PASSED [OK]" if cur.get('sig_ok') else "FAILED [FAIL]"
-        print(row_fmt.format("Page Hash Integrity", ref_sig, cur_sig))
-
-        print(row_fmt.format("codesign --verify", ref.get('codesign_verdict', 'N/A'), cur.get('codesign_verdict', 'N/A')))
-    print("\n================================================================================\n")
 
 
 def write_verification_status(
@@ -484,14 +594,11 @@ def verify_binary(
     bin_path: str,
     expected_plist_path: str,
     is_daemon: bool,
-    quiet: bool = False,
-    is_reference: bool = False,
 ) -> tuple[bool, dict]:
     bin_name = os.path.basename(bin_path)
-    if not quiet:
-        print(f"============================================================")
-        print(f"=== Verifying Binary: {bin_name} ===")
-        print(f"============================================================")
+    print("============================================================")
+    print(f"=== Verifying Binary: {bin_name} ===")
+    print("============================================================")
 
     errors = []
     info = {
@@ -500,6 +607,7 @@ def verify_binary(
         "size": 0,
         "cputype": "Unknown",
         "cpusubtype": "Unknown",
+        "platform": "N/A",
         "minos": "N/A",
         "sdk": "N/A",
         "sig": None,
@@ -514,34 +622,61 @@ def verify_binary(
     if not os.path.isfile(bin_path):
         err = f"Binary not found at: {bin_path}"
         errors.append(err)
-        if not quiet:
-            print(f"[FAIL] {err}")
+        print(f"[FAIL] {err}")
         return False, info
-    if not is_reference and not os.path.isfile(expected_plist_path):
+    if not os.path.isfile(expected_plist_path):
         err = f"Expected entitlements file not found: {expected_plist_path}"
         errors.append(err)
-        if not quiet:
-            print(f"[FAIL] {err}")
+        print(f"[FAIL] {err}")
         return False, info
 
     with open(bin_path, "rb") as f:
         data = f.read()
     info["size"] = len(data)
 
-    # 1. Mach-O Structure
+    # 1. Mach-O Structure & Target Assertions (G4)
     try:
         macho = parse_macho(data, bin_path)
         info["cputype"] = macho["cputype_str"]
         info["cpusubtype"] = macho["cpusubtype_str"]
         if macho.get("build_version"):
-            info["minos"] = macho["build_version"].get("minos", "N/A")
-            info["sdk"] = macho["build_version"].get("sdk", "N/A")
+            bv = macho["build_version"]
+            info["platform"] = format_platform(bv["platform"])
+            info["minos"] = bv.get("minos", "N/A")
+            info["sdk"] = bv.get("sdk", "N/A")
     except Exception as e:
         err = f"Failed parsing Mach-O structure: {e}"
         errors.append(err)
-        if not quiet:
+        print(f"[FAIL] {err}")
+        return False, info
+
+    macho_errors = []
+    if macho["cputype"] != EXPECTED_CPUTYPE_ARM64:
+        macho_errors.append(
+            f"Unexpected Mach-O cputype: {macho['cputype_str']} (0x{macho['cputype']:08x}), expected ARM64 (0x{EXPECTED_CPUTYPE_ARM64:08x})"
+        )
+    bv = macho.get("build_version")
+    if bv is None:
+        macho_errors.append("Missing LC_BUILD_VERSION load command")
+    else:
+        if bv["platform"] != EXPECTED_PLATFORM_IOS:
+            macho_errors.append(
+                f"Unexpected LC_BUILD_VERSION platform: {format_platform(bv['platform'])}, expected {format_platform(EXPECTED_PLATFORM_IOS)}"
+            )
+        if bv["minos"] != EXPECTED_MINOS:
+            macho_errors.append(
+                f"Unexpected LC_BUILD_VERSION minos: {bv['minos']!r}, expected {EXPECTED_MINOS!r}"
+            )
+
+    if macho_errors:
+        errors.extend(macho_errors)
+        for err in macho_errors:
             print(f"[FAIL] {err}")
         return False, info
+    print(
+        f"[OK] Mach-O target verified: {macho['cputype_str']}, "
+        f"platform={format_platform(bv['platform'])}, minos={bv['minos']} (sdk {bv['sdk']})"
+    )
 
     # 2. Extract Embedded Entitlements via ldid -e or fallback to Mach-O SuperBlob slot 5
     ldid_bin = find_tool("ldid")
@@ -553,8 +688,7 @@ def verify_binary(
             embedded_raw = proc.stdout
             embedded_ent = plistlib.loads(embedded_raw)
         except Exception as e:
-            if not quiet:
-                print(f"[WARN] ldid -e failed: {e}; falling back to direct extraction")
+            print(f"[WARN] ldid -e failed: {e}; falling back to direct extraction")
 
     if embedded_ent is None and macho.get("cs_offset"):
         try:
@@ -562,88 +696,113 @@ def verify_binary(
             if cs_offset + 12 <= len(data):
                 cs_magic, cs_len, count = struct.unpack(">III", data[cs_offset : cs_offset + 12])
                 if cs_magic == 0xFADE0CC0:
+                    if cs_offset + 12 + count * 8 > len(data):
+                        raise ValueError(f"SuperBlob index table truncated (count={count})")
                     for i in range(count):
-                        slot_type, slot_off = struct.unpack(">II", data[cs_offset + 12 + i * 8 : cs_offset + 20 + i * 8])
+                        slot_type, slot_off = struct.unpack(
+                            ">II", data[cs_offset + 12 + i * 8 : cs_offset + 20 + i * 8]
+                        )
                         if slot_type == 5:
                             e_off = cs_offset + slot_off
+                            if e_off + 8 > len(data):
+                                raise ValueError(f"CSSLOT_ENTITLEMENTS header out of bounds at {e_off}")
                             emagic, elen = struct.unpack(">II", data[e_off : e_off + 8])
+                            if elen < 8 or e_off + elen > len(data):
+                                raise ValueError(
+                                    f"CSSLOT_ENTITLEMENTS length out of bounds: {elen} at {e_off} (size {len(data)})"
+                                )
                             embedded_raw = data[e_off + 8 : e_off + elen]
                             embedded_ent = plistlib.loads(embedded_raw)
                             break
         except Exception as e:
             err = f"Direct entitlements extraction failed: {e}"
             errors.append(err)
-            if not quiet:
-                print(f"[FAIL] {err}")
+            print(f"[FAIL] {err}")
             return False, info
 
-    if embedded_ent is None:
-        err = "Could not extract embedded entitlements (ldid missing and no CSSLOT_ENTITLEMENTS)"
+    if not isinstance(embedded_ent, dict):
+        err = "Could not extract embedded entitlements dict (ldid missing and no valid CSSLOT_ENTITLEMENTS)"
         errors.append(err)
-        if not quiet:
-            print(f"[FAIL] {err}")
+        print(f"[FAIL] {err}")
         return False, info
 
-    # 3. Compare with Expected Entitlements
-    if is_reference:
-        # 复审 L2: 对照包使用自身 slot 5 权限，不与当前仓库 plist 比较
-        info["ent_source"] = "slot 5"
-        info["ent_ok"] = True
-    else:
-        info["ent_source"] = os.path.basename(expected_plist_path)
-        try:
-            with open(expected_plist_path, "rb") as f:
-                expected_ent = plistlib.load(f)
-        except Exception as e:
-            err = f"Failed reading expected plist {expected_plist_path}: {e}"
-            errors.append(err)
-            if not quiet:
-                print(f"[FAIL] {err}")
-            return False, info
+    # 3. Compare with Expected Entitlements + Hard Security Invariants (G4)
+    info["ent_source"] = os.path.basename(expected_plist_path)
+    try:
+        with open(expected_plist_path, "rb") as f:
+            expected_ent = plistlib.load(f)
+    except Exception as e:
+        err = f"Failed reading expected plist {expected_plist_path}: {e}"
+        errors.append(err)
+        print(f"[FAIL] {err}")
+        return False, info
 
-        diffs = compare_entitlements(embedded_ent, expected_ent, bin_name)
-        if diffs:
-            errors.extend(diffs)
-            if not quiet:
-                print(f"[FAIL] Embedded entitlements mismatch against {os.path.basename(expected_plist_path)}:")
-                for d in diffs:
-                    print(f"  - {d}")
-            return False, info
-        info["ent_ok"] = True
-        if not quiet:
-            print(f"[OK] Embedded entitlements match {os.path.basename(expected_plist_path)} exactly.")
+    ent_errors = []
+    diffs = compare_entitlements(embedded_ent, expected_ent, bin_name)
+    if diffs:
+        ent_errors.extend(diffs)
+        print(f"[FAIL] Embedded entitlements mismatch against {os.path.basename(expected_plist_path)}:")
+        for d in diffs:
+            print(f"  - {d}")
 
-    # FrontBoard entitlement check for daemon
+    # Hard security invariants independent of source plist (prevents tampered source plist bypass)
+    invariant_errors = []
+    if embedded_ent.get("platform-application") is not True:
+        invariant_errors.append(
+            f"Missing required entitlement: platform-application must be true (got {embedded_ent.get('platform-application')!r})"
+        )
+    if "get-task-allow" in embedded_ent:
+        invariant_errors.append(
+            f"Forbidden entitlement present: get-task-allow={embedded_ent.get('get-task-allow')!r}"
+        )
+
     if is_daemon:
         fb_key = "com.apple.frontboard.launchapplications"
         fb_val = (embedded_ent.get(fb_key) is True)
         info["frontboard_ok"] = fb_val
         if not fb_val:
-            err = f"Daemon missing required entitlement: {fb_key}"
-            errors.append(err)
-            if not quiet:
-                print(f"[FAIL] {err}")
-            return False, info
-        if not quiet:
-            print(f"[OK] Daemon has required entitlement: {fb_key} == true")
+            invariant_errors.append(f"Daemon missing required entitlement: {fb_key} == true")
+        asm_key = "com.apple.assertiond.app-state-monitor"
+        if embedded_ent.get(asm_key) is not True:
+            invariant_errors.append(f"Daemon missing required entitlement: {asm_key} == true")
+    else:
+        pm_key = "com.apple.private.persona-mgmt"
+        if embedded_ent.get(pm_key) is not True:
+            invariant_errors.append(f"App missing required entitlement: {pm_key} == true")
+        if embedded_ent.get("application-identifier") != "com.lili.jetpilot":
+            invariant_errors.append(
+                f"App application-identifier mismatch: got {embedded_ent.get('application-identifier')!r}, expected 'com.lili.jetpilot'"
+            )
+
+    if invariant_errors:
+        ent_errors.extend(invariant_errors)
+        for err in invariant_errors:
+            print(f"[FAIL] Entitlement security invariant: {err}")
+
+    if ent_errors:
+        errors.extend(ent_errors)
+        return False, info
+
+    info["ent_ok"] = True
+    print(f"[OK] Embedded entitlements match {os.path.basename(expected_plist_path)} and pass hard security invariants.")
 
     # 4. Code Signature & Page Hashes
     try:
-        sig = verify_code_signature(data, macho["cs_offset"], macho["cs_size"], bin_path, quiet=quiet)
+        sig = verify_code_signature(data, macho["cs_offset"], macho["cs_size"], bin_path)
         info["sig"] = sig
         info["sig_ok"] = True
-        if not quiet:
-            print(
-                f"[OK] Signature integrity: {sig['cd_count']} CodeDirectory structure(s) verified."
-            )
+        print(
+            f"[OK] Signature integrity: {sig['cd_count']} CodeDirectory structure(s) verified."
+        )
     except Exception as e:
         err = f"Code signature verification failed: {e}"
         errors.append(err)
-        if not quiet:
-            print(f"[FAIL] {err}")
+        print(f"[FAIL] {err}")
         return False, info
 
-    # 5. External codesign --verify (if available) - NON-BLOCKING WARNING ONLY
+    # 5. External codesign --verify (if available) - F5: intentionally kept as NON-BLOCKING WARN
+    # CI ad-hoc/pseudo-signs TrollStore binaries with `ldid`, whose codesign --verify behavior
+    # on macOS CI needs live observation before deciding whether to tighten into hard FAIL.
     codesign_bin = find_tool("codesign")
     if codesign_bin:
         r_cs = subprocess.run(
@@ -655,68 +814,70 @@ def verify_binary(
             cs_out = (r_cs.stderr or r_cs.stdout or "").strip()
             first_line = cs_out.splitlines()[0] if cs_out else f"exit code {r_cs.returncode}"
             info["codesign_verdict"] = f"WARN: {first_line}"
-            if not quiet:
-                print(f"[WARN] codesign --verify reported failure (non-blocking):\n{cs_out}")
+            print(f"[WARN] codesign --verify reported failure (non-blocking):\n{cs_out}")
         else:
             info["codesign_verdict"] = "PASSED"
-            if not quiet:
-                print("[OK] codesign --verify verification passed.")
+            print("[OK] codesign --verify verification passed.")
     else:
         info["codesign_verdict"] = "SKIPPED (no codesign)"
-        if not quiet:
-            print("[INFO] codesign tool not found on this system; page hashes verified directly.")
+        print("[INFO] codesign tool not found on this system; page hashes verified directly.")
 
     # 6. Detailed Diagnostics to CI Log
-    if not quiet:
-        print("--- Diagnostic Information ---")
-        print(f"File Path:        {bin_path}")
-        print(f"File Size:        {len(data)} bytes")
-        print(f"Page Count:       {sig['n_code']} pages (page size {sig['page_size']} bytes, code limit {sig['code_limit']})")
-        print(f"CPU Type/Subtype: {macho['cputype_str']} / {macho['cpusubtype_str']}")
-        print(f"Hash Type:        {sig['hash_name']} (type={sig['hash_type']}, size={sig['hash_size']} bytes)")
-        print(f"Candidate CDHash: {sig['cdhash_20']}")
-        print(f"Full CDHash:      {sig['cdhash_full']}")
-        print("Embedded Entitlements (ldid -e):")
-        if embedded_raw:
-            print(embedded_raw.decode("utf-8", errors="replace").strip())
+    print("--- Diagnostic Information ---")
+    print(f"File Path:        {bin_path}")
+    print(f"File Size:        {len(data)} bytes")
+    print(f"Page Count:       {sig['n_code']} pages (page size {sig['page_size']} bytes, code limit {sig['code_limit']})")
+    print(f"CPU Type/Subtype: {macho['cputype_str']} / {macho['cpusubtype_str']}")
+    print(f"Hash Type:        {sig['hash_name']} (type={sig['hash_type']}, size={sig['hash_size']} bytes)")
+    print(f"Candidate CDHash: {sig['cdhash_20']}")
+    print(f"Full CDHash:      {sig['cdhash_full']}")
+    print("Embedded Entitlements (ldid -e):")
+    if embedded_raw:
+        print(embedded_raw.decode("utf-8", errors="replace").strip())
 
-        otool_bin = find_tool("otool")
-        if otool_bin:
-            r_hv = subprocess.run([otool_bin, "-hv", bin_path], capture_output=True, text=True)
-            print("otool -hv (Mach Header):")
-            print(r_hv.stdout.strip())
+    otool_bin = find_tool("otool")
+    if otool_bin:
+        r_hv = subprocess.run([otool_bin, "-hv", bin_path], capture_output=True, text=True)
+        print("otool -hv (Mach Header):")
+        print(r_hv.stdout.strip())
 
-            r_l = subprocess.run([otool_bin, "-l", bin_path], capture_output=True, text=True)
-            lines = r_l.stdout.splitlines()
-            found_lc = False
-            for i, line in enumerate(lines):
-                if "LC_BUILD_VERSION" in line:
-                    start_idx = max(0, i - 1) if lines[max(0, i - 1)].startswith("Load command") else i
-                    print("otool -l (LC_BUILD_VERSION):")
-                    print("\n".join(lines[start_idx : start_idx + 9]))
-                    found_lc = True
-                    break
-            if not found_lc and macho["build_version"]:
-                bv = macho["build_version"]
-                print(f"LC_BUILD_VERSION (parsed): minos={bv['minos']}, sdk={bv['sdk']}, platform={bv['platform']}")
-        elif macho["build_version"]:
+        r_l = subprocess.run([otool_bin, "-l", bin_path], capture_output=True, text=True)
+        lines = r_l.stdout.splitlines()
+        found_lc = False
+        for i, line in enumerate(lines):
+            if "LC_BUILD_VERSION" in line:
+                start_idx = max(0, i - 1) if lines[max(0, i - 1)].startswith("Load command") else i
+                print("otool -l (LC_BUILD_VERSION):")
+                print("\n".join(lines[start_idx : start_idx + 9]))
+                found_lc = True
+                break
+        if not found_lc and macho["build_version"]:
             bv = macho["build_version"]
-            print(f"LC_BUILD_VERSION (parsed): minos={bv['minos']}, sdk={bv['sdk']}, platform={bv['platform']}")
+            print(
+                f"LC_BUILD_VERSION (parsed): minos={bv['minos']}, sdk={bv['sdk']}, platform={format_platform(bv['platform'])}"
+            )
+    elif macho["build_version"]:
+        bv = macho["build_version"]
+        print(
+            f"LC_BUILD_VERSION (parsed): minos={bv['minos']}, sdk={bv['sdk']}, platform={format_platform(bv['platform'])}"
+        )
 
-        print()
+    print()
 
     info["overall_ok"] = True
     return True, info
 
 
 def verify_tipa_package(
-    tipa_path: str, app_plist: str, daemon_plist: str, is_reference: bool = False
+    tipa_path: str,
+    app_plist: str,
+    daemon_plist: str,
+    info_plist: str,
+    jetpilotd_c: str | None,
 ) -> tuple[bool, dict, list[str], list[str]]:
-    label = "v0.7.7 Reference Package" if is_reference else "Current Package"
-    if not is_reference:
-        print(f"============================================================")
-        print(f"=== Verifying {label}: {tipa_path} ===")
-        print(f"============================================================")
+    print("============================================================")
+    print(f"=== Verifying Package: {tipa_path} ===")
+    print("============================================================")
     temp_dir = tempfile.mkdtemp(prefix="jp_pkg_")
     results = {}
     failures = []
@@ -725,21 +886,26 @@ def verify_tipa_package(
         try:
             app_dir = extract_app_dir(tipa_path, temp_dir)
         except CorruptTipaError as e:
-            # BadZipFile / 缺 Payload：打印清晰的一行错误，按 UNVERIFIED 走既有
-            # 退出码约定（默认 exit 2；--allow-unverified 时 exit 0），无 traceback
+            # BadZipFile / 缺 Payload：打印清晰的一行错误，直接判 UNVERIFIED (exit 2)，无 traceback
             print(f"[FAIL] {e}")
             failures.append(str(e))
             results["jetpilotd"] = {}
             results["JetPilot"] = {}
             return False, results, failures, codesign_warnings
+
+        info_ok, info_errors = verify_info_plist(app_dir, info_plist, jetpilotd_c)
+        if not info_ok:
+            for err in info_errors:
+                failures.append(f"Info.plist: {err}")
+
         daemon_bin = os.path.join(app_dir, "jetpilotd")
         app_bin = os.path.join(app_dir, "JetPilot")
 
         daemon_ok, daemon_info = verify_binary(
-            daemon_bin, daemon_plist, is_daemon=True, quiet=is_reference, is_reference=is_reference
+            daemon_bin, daemon_plist, is_daemon=True
         )
         app_ok, app_info = verify_binary(
-            app_bin, app_plist, is_daemon=False, quiet=is_reference, is_reference=is_reference
+            app_bin, app_plist, is_daemon=False
         )
         results["jetpilotd"] = daemon_info
         results["JetPilot"] = app_info
@@ -756,7 +922,7 @@ def verify_tipa_package(
         if app_info.get("codesign_verdict", "").startswith("WARN:"):
             codesign_warnings.append(f"JetPilot: {app_info['codesign_verdict']}")
 
-        pkg_ok = daemon_ok and app_ok
+        pkg_ok = info_ok and daemon_ok and app_ok
         return pkg_ok, results, failures, codesign_warnings
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -764,7 +930,7 @@ def verify_tipa_package(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Verify signatures, page hashes, and entitlements of JetPilot package."
+        description="Verify Info.plist, Mach-O target, signatures, page hashes, and entitlements of JetPilot package."
     )
     parser.add_argument(
         "tipa_pos",
@@ -789,29 +955,14 @@ def main():
         help="Path to entitlements-daemon.plist",
     )
     parser.add_argument(
-        "--compare-tipa",
+        "--info-plist",
         default=None,
-        help="Path to reference tipa for comparative verification (default: v0.7.7)",
-    )
-    parser.add_argument(
-        "--compare-url",
-        default=None,
-        help="URL to fetch reference tipa from (default: GitHub Releases v0.7.7)",
-    )
-    parser.add_argument(
-        "--no-compare",
-        action="store_true",
-        help="Skip comparison with reference package",
+        help="Path to source Info.plist (default: <repo_root>/src/app/Info.plist)",
     )
     parser.add_argument(
         "--status-file",
         default=None,
         help="Path to write verification status file (default: <tipa_path>.verification)",
-    )
-    parser.add_argument(
-        "--allow-unverified",
-        action="store_true",
-        help="Do not exit with failure code if artifact is UNVERIFIED; mark status and exit 0",
     )
     args = parser.parse_args()
 
@@ -819,28 +970,16 @@ def main():
     tipa_path = args.tipa_opt or args.tipa_pos or os.path.join(repo_root, "src", "JetPilot.tipa")
     app_plist = args.app_plist or os.path.join(repo_root, "src", "entitlements-app.plist")
     daemon_plist = args.daemon_plist or os.path.join(repo_root, "src", "entitlements-daemon.plist")
+    info_plist = args.info_plist or os.path.join(repo_root, "src", "app", "Info.plist")
+    jetpilotd_c = os.path.join(repo_root, "src", "jetpilotd.c")
 
     if not os.path.isfile(tipa_path):
         print(f"[FAIL] tipa file not found: {tipa_path}")
         sys.exit(1)
 
     cur_ok, cur_results, failures, codesign_warnings = verify_tipa_package(
-        tipa_path, app_plist, daemon_plist, is_reference=False
+        tipa_path, app_plist, daemon_plist, info_plist, jetpilotd_c
     )
-
-    # Reference package comparison (v0.7.7)
-    if not args.no_compare:
-        ref_path = fetch_reference_tipa(args.compare_tipa, args.compare_url)
-        if ref_path and os.path.isfile(ref_path):
-            try:
-                ref_ok, ref_results, _, _ = verify_tipa_package(
-                    ref_path, app_plist, daemon_plist, is_reference=True
-                )
-                print_comparison_table(ref_results, cur_results)
-            except Exception as e:
-                print(f"[WARN] Error during reference comparison: {e}")
-        else:
-            print("[INFO] Comparison skipped: v0.7.7 reference package could not be fetched.")
 
     # Write verification status file
     status_file = args.status_file or (tipa_path + ".verification")
@@ -865,19 +1004,13 @@ def main():
             pass
 
     if not cur_ok:
-        if args.allow_unverified:
-            print("============================================================")
-            print("[WARN] Artifact verification completed with errors; package marked as UNVERIFIED (non-blocking).")
-            print("============================================================")
-            sys.exit(0)
-        else:
-            print("============================================================")
-            print("[FAIL] Package verification FAILED (package marked as UNVERIFIED).")
-            print("============================================================")
-            sys.exit(2)
+        print("============================================================")
+        print("[FAIL] Package verification FAILED (package marked as UNVERIFIED).")
+        print("============================================================")
+        sys.exit(2)
 
     print("============================================================")
-    print("[SUCCESS] All package signatures and entitlements PASSED.")
+    print("[SUCCESS] All package Info.plist, Mach-O target, signatures, and entitlements PASSED.")
     print("============================================================")
     sys.exit(0)
 

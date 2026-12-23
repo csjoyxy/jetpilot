@@ -7,8 +7,9 @@ set -euo pipefail
 # Requirements:
 # 1. Info.plist CFBundleShortVersionString == jetpilotd.c JP_VERSION; CFBundleVersion is positive integer.
 # 2. Source code (src/) must not contain: restart_spike, SBSLaunch, springboard.launchapplications, debug_fake, __ActivateSuspended.
-# 3. entitlements-daemon.plist contains com.apple.frontboard.launchapplications, and when artifacts are built,
-#    verifies embedded entitlements, code signatures, and page hashes of the packaged binaries.
+# 3. entitlements-daemon.plist and entitlements-app.plist are parsed via python3 plistlib
+#    with strict boolean/value checks and no get-task-allow; when artifacts are built,
+#    verifies Info.plist, Mach-O target, embedded entitlements, code signatures, and page hashes.
 # 4. Print count of JPLOG lines for each level (ERR/WARN/INFO/DEBUG) - diagnostic only.
 # (Note: E1 预审 L7 / 复审 L5 确认已由 382763c 覆盖及环境适配)
 #
@@ -85,15 +86,27 @@ else
     # Extract CFBundleShortVersionString and CFBundleVersion
     if command -v python3 >/dev/null 2>&1; then
         # P0-2: set -e 保护。python3 解析失败（损坏 plist 等）时置空，走下方 [FAIL] Version mismatch 的显式报错路径
-        short_ver=$(python3 -c "import plistlib; p=plistlib.load(open('$INFO_PLIST', 'rb')); print(p.get('CFBundleShortVersionString', ''))") || short_ver=""
-        bundle_ver=$(python3 -c "import plistlib; p=plistlib.load(open('$INFO_PLIST', 'rb')); print(p.get('CFBundleVersion', ''))") || bundle_ver=""
+        short_ver=$(python3 -c "import plistlib, sys; p=plistlib.load(open(sys.argv[1], 'rb')); print(p.get('CFBundleShortVersionString', ''))" "$INFO_PLIST") || short_ver=""
+        bundle_ver=$(python3 -c "import plistlib, sys; p=plistlib.load(open(sys.argv[1], 'rb')); print(p.get('CFBundleVersion', ''))" "$INFO_PLIST") || bundle_ver=""
     else
-        short_ver=$(sed -n 's/.*<key>CFBundleShortVersionString<\/key><string>\([^<]*\)<\/string>.*/\1/p' "$INFO_PLIST")
-        bundle_ver=$(sed -n 's/.*<key>CFBundleVersion<\/key><string>\([^<]*\)<\/string>.*/\1/p' "$INFO_PLIST")
+        short_ver=$(sed -n 's/^[[:space:]]*<key>CFBundleShortVersionString<\/key><string>\([^<]*\)<\/string>.*/\1/p' "$INFO_PLIST")
+        bundle_ver=$(sed -n 's/^[[:space:]]*<key>CFBundleVersion<\/key><string>\([^<]*\)<\/string>.*/\1/p' "$INFO_PLIST")
     fi
 
-    # Extract JP_VERSION from jetpilotd.c
-    jp_ver=$(sed -n 's/.*#define[[:space:]]*JP_VERSION[[:space:]]*"\([^"]*\)".*/\1/p' "$JETPILOTD_C")
+    # Extract JP_VERSION from jetpilotd.c (F2: line-start anchor + uniqueness assertion)
+    jp_ver_rc=0
+    jp_ver_cnt=$(grep -cE '^[[:space:]]*#define[[:space:]]+JP_VERSION[[:space:]]+"[^"]+"' "$JETPILOTD_C" 2>/dev/null) || jp_ver_rc=$?
+    if [ "$jp_ver_rc" -gt 1 ]; then
+        echo "[FAIL] Failed scanning JP_VERSION macro in $JETPILOTD_C (grep exit $jp_ver_rc)"
+        FAILED=1
+        jp_ver=""
+    elif [ "${jp_ver_cnt:-0}" -ne 1 ]; then
+        echo "[FAIL] Expected exactly 1 JP_VERSION macro definition in $JETPILOTD_C, found ${jp_ver_cnt:-0}"
+        FAILED=1
+        jp_ver=""
+    else
+        jp_ver=$(sed -n 's/^[[:space:]]*#define[[:space:]]\{1,\}JP_VERSION[[:space:]]\{1,\}"\([^"]*\)".*/\1/p' "$JETPILOTD_C")
+    fi
 
     echo "Info.plist CFBundleShortVersionString: $short_ver"
     echo "Info.plist CFBundleVersion:            $bundle_ver"
@@ -132,25 +145,106 @@ else
 fi
 
 # -----------------------------------------------------------------------------
-# Check 3: FrontBoard entitlement in entitlements-daemon.plist and built artifacts
+# Check 3: Entitlements plists (F3: python3 plistlib strict parse) & built artifacts
 # -----------------------------------------------------------------------------
-echo "--- Check 3: FrontBoard Entitlement & Artifact Entitlements ---"
-ENTITLEMENTS_FILE="$REPO_ROOT/src/entitlements-daemon.plist"
+echo "--- Check 3: Entitlements Plists & Artifact Verification ---"
+ENTITLEMENTS_DAEMON_FILE="$REPO_ROOT/src/entitlements-daemon.plist"
+ENTITLEMENTS_APP_FILE="$REPO_ROOT/src/entitlements-app.plist"
 
-if [ ! -f "$ENTITLEMENTS_FILE" ]; then
-    echo "[FAIL] Missing entitlements file at $ENTITLEMENTS_FILE"
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "[FAIL] python3 is required to parse entitlement plists safely (substring grep fallback removed)"
     FAILED=1
 else
-    if grep -q "com.apple.frontboard.launchapplications" "$ENTITLEMENTS_FILE" 2>/dev/null; then
-        echo "[OK] entitlements-daemon.plist contains com.apple.frontboard.launchapplications"
-    else
-        echo "[FAIL] entitlements-daemon.plist missing com.apple.frontboard.launchapplications"
-        FAILED=1
-    fi
-    if grep -q "com.apple.assertiond.app-state-monitor" "$ENTITLEMENTS_FILE" 2>/dev/null; then
-        echo "[OK] entitlements-daemon.plist contains com.apple.assertiond.app-state-monitor"
-    else
-        echo "[FAIL] entitlements-daemon.plist missing com.apple.assertiond.app-state-monitor"
+    # P0-2: set -e 下捕获退出码，不因单次校验失败中途裸退而漏掉后续诊断项
+    ent_rc=0
+    python3 -c '
+import os, plistlib, sys
+
+daemon_path, app_path = sys.argv[1], sys.argv[2]
+failed = False
+
+daemon_required_true = [
+    "platform-application",
+    "com.apple.private.security.no-sandbox",
+    "com.apple.private.memorystatus",
+    "com.apple.private.jetsam.modify-priority",
+    "com.apple.private.security.storage.AppBundles",
+    "com.apple.frontboard.launchapplications",
+    "com.apple.assertiond.app-state-monitor",
+    "com.apple.runningboard.process-state",
+    "com.apple.backboard.client",
+]
+
+app_required_true = [
+    "platform-application",
+    "com.apple.private.security.no-sandbox",
+    "com.apple.private.persona-mgmt",
+]
+
+def load_plist(path, label):
+    if not os.path.isfile(path):
+        print(f"[FAIL] Missing {label} at {path}")
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = plistlib.load(f)
+    except Exception as e:
+        print(f"[FAIL] Failed to parse {label} ({path}): {e}")
+        return None
+    if not isinstance(data, dict):
+        print(f"[FAIL] {label} root element is not a dict ({path})")
+        return None
+    return data
+
+# 3a-1: entitlements-daemon.plist
+daemon_pl = load_plist(daemon_path, "entitlements-daemon.plist")
+if daemon_pl is None:
+    failed = True
+else:
+    d_errs = []
+    for key in daemon_required_true:
+        if daemon_pl.get(key) is not True:
+            d_errs.append(f"key {key!r} must be boolean True (got {daemon_pl.get(key)!r})")
+    if "get-task-allow" in daemon_pl:
+        d_errs.append(f"forbidden key '\''get-task-allow'\'' present (value={daemon_pl.get('\''get-task-allow'\'')!r})")
+    if d_errs:
+        failed = True
+        for e in d_errs:
+            print(f"[FAIL] entitlements-daemon.plist: {e}")
+    else:
+        print(f"[OK] entitlements-daemon.plist verified ({len(daemon_required_true)} required <true/> keys, no get-task-allow)")
+
+# 3a-2: entitlements-app.plist
+app_pl = load_plist(app_path, "entitlements-app.plist")
+if app_pl is None:
+    failed = True
+else:
+    a_errs = []
+    for key in app_required_true:
+        if app_pl.get(key) is not True:
+            a_errs.append(f"key {key!r} must be boolean True (got {app_pl.get(key)!r})")
+    if app_pl.get("application-identifier") != "com.lili.jetpilot":
+        a_errs.append(
+            f"application-identifier must be '\''com.lili.jetpilot'\'' (got {app_pl.get('\''application-identifier'\'')!r})"
+        )
+    rw_key = "com.apple.security.exception.files.absolute-path.read-write"
+    rw_val = app_pl.get(rw_key)
+    if not isinstance(rw_val, list) or "/var/mobile/Library/JetPilot/" not in rw_val:
+        a_errs.append(
+            f"{rw_key} must be a list containing '\''/var/mobile/Library/JetPilot/'\'' (got {rw_val!r})"
+        )
+    if "get-task-allow" in app_pl:
+        a_errs.append(f"forbidden key '\''get-task-allow'\'' present (value={app_pl.get('\''get-task-allow'\'')!r})")
+    if a_errs:
+        failed = True
+        for e in a_errs:
+            print(f"[FAIL] entitlements-app.plist: {e}")
+    else:
+        print(f"[OK] entitlements-app.plist verified ({len(app_required_true)} required <true/> keys, application-identifier, read-write path, no get-task-allow)")
+
+sys.exit(1 if failed else 0)
+' "$ENTITLEMENTS_DAEMON_FILE" "$ENTITLEMENTS_APP_FILE" || ent_rc=$?
+    if [ "$ent_rc" -ne 0 ]; then
         FAILED=1
     fi
 fi
