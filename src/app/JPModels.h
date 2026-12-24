@@ -4,6 +4,7 @@
 
 #import <UIKit/UIKit.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include <time.h>
 
 extern NSString *const kDir;
@@ -15,6 +16,8 @@ extern NSString *const kStatus;
 extern NSString *const kPidFile;
 extern NSString *const kLogFile;
 extern NSString *const kLogOldFile;
+extern NSString *const kAppLogFile;
+extern NSString *const kAppLogOldFile;
 extern NSString *const kExportDir;
 
 extern NSString *const kMemPressureState;
@@ -88,6 +91,9 @@ extern NSString *BandDescription(NSInteger band);
 extern NSString *FormatShortTimestamp(NSString *raw);
 
 extern NSString *ErrnoName(int err);
+
+extern void JPAppLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+extern BOOL JPIsPidJetpilotdEx(pid_t pid, int *ppRcOut, int *ppErrnoOut);
 
 typedef NS_ENUM(NSInteger, JPRuleType) {
     JPRuleTypeProtect,

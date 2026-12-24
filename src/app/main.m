@@ -7,6 +7,12 @@
 #import "JPRestartPulseTabVC.h"
 #import "JPBgKillTabVC.h"
 #import "JPSLCManager.h"
+#include <errno.h>
+#include <signal.h>
+
+#ifndef JP_COMMIT
+#define JP_COMMIT "dev"
+#endif
 
 #pragma mark - App Delegate & Main
 
@@ -52,6 +58,29 @@
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
     BOOL launchedByLocation = (opts[UIApplicationLaunchOptionsLocationKey] != nil);
     BOOL isBackgroundLaunch = (app.applicationState == UIApplicationStateBackground);
+
+    NSBundle *mb = NSBundle.mainBundle;
+    NSString *ver = [mb objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"unknown";
+    NSString *build = [mb objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"0";
+    NSString *plistCommit = [mb objectForInfoDictionaryKey:@"JPGitCommit"];
+    NSString *commit = (plistCommit.length > 0) ? plistCommit : @JP_COMMIT;
+    NSString *iosVer = UIDevice.currentDevice.systemVersion ?: @"unknown";
+    JPAppLog(@"APP_START ver=%@ build=%@ commit=%@ ios=%@ bg_loc=%d",
+             ver, build, commit, iosVer, (launchedByLocation && isBackgroundLaunch) ? 1 : 0);
+
+    if (!(launchedByLocation && isBackgroundLaunch)) {
+        NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
+        pid_t pid = (pid_t)[pidStr intValue];
+        if (pid > 0) {
+            int ppRc = 0, ppErr = 0;
+            BOOL matched = JPIsPidJetpilotdEx(pid, &ppRc, &ppErr);
+            errno = 0;
+            int k0Rc = kill(pid, 0);
+            int k0Err = (k0Rc == 0) ? 0 : errno;
+            JPAppLog(@"DAEMON_OP op=probe_pid pid=%d pidpath_rc=%d pidpath_errno=%d match=%d kill0_rc=%d kill0_errno=%d",
+                     (int)pid, ppRc, ppErr, matched ? 1 : 0, k0Rc, k0Err);
+        }
+    }
 
     if (launchedByLocation) {
         [[JPSLCManager sharedManager] handleBackgroundLocationLaunch];

@@ -2132,6 +2132,7 @@
     }
     [self updateDiagLevelMenu];
     if (!ok) {
+        JPAppLog(@"CFG_SAVE fail file=diag.txt code=%ld", (long)err.code);
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"保存失败"
                                                                        message:[NSString stringWithFormat:@"测试模式保存失败：%@", err.localizedDescription ?: @"写入错误"]
                                                                 preferredStyle:UIAlertControllerStyleAlert];
@@ -2483,6 +2484,8 @@
 
     __weak typeof(self) weakSelf = self;
     [JPDaemonManager precheckDaemonAsyncWithCompletion:^(BOOL passed, int pre_rc, int pre_exit, int pre_sig, int pre_errno, NSString *pre_reason) {
+        JPAppLog(@"DAEMON_OP op=restart_precheck ok=%d rc=%d exit=%d sig=%d err=%d",
+                 passed ? 1 : 0, pre_rc, pre_exit, pre_sig, pre_errno);
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!passed) {
             NSLog(@"SPAWN_PRECHECK_FAIL rc=%d exit=%d sig=%d errno=%d", pre_rc, pre_exit, pre_sig, pre_errno);
@@ -2518,7 +2521,9 @@
             pid = 0;
         }
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            if (!JPWaitForDaemonExit(pid)) {
+            BOOL exited = JPWaitForDaemonExit(pid);
+            JPAppLog(@"DAEMON_OP op=restart_wait pid=%d exited=%d", (int)pid, exited ? 1 : 0);
+            if (!exited) {
                 [@"run" writeToFile:kFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     s_restartInProgress = NO;

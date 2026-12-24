@@ -1,5 +1,7 @@
 #import "JPModels.h"
+#include "jp_app_log.h"
 #include <errno.h>
+#include <stdarg.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -14,6 +16,8 @@ NSString *const kStatus     = @"/var/mobile/Library/JetPilot/status.txt";
 NSString *const kPidFile    = @"/var/mobile/Library/JetPilot/daemon.pid";
 NSString *const kLogFile    = @"/var/mobile/Library/JetPilot/daemon.log";
 NSString *const kLogOldFile = @"/var/mobile/Library/JetPilot/daemon.log.1";
+NSString *const kAppLogFile    = @"/var/mobile/Library/JetPilot/app.log";
+NSString *const kAppLogOldFile = @"/var/mobile/Library/JetPilot/app.log.1";
 NSString *const kExportDir  = @"/var/mobile/Library/JetPilot/export";
 
 NSString *const kMemPressureState     = @"/var/mobile/Library/JetPilot/mempressure_state.txt";
@@ -29,6 +33,35 @@ NSString *const kBgKillConfig         = @"/var/mobile/Library/JetPilot/bgkill.tx
 NSString *const kBandsReqPath    = @"/var/mobile/Library/JetPilot/bands.req";
 NSString *const kBandsReqTmpPath = @"/var/mobile/Library/JetPilot/bands.req.tmp";
 NSString *const kBandsPath       = @"/var/mobile/Library/JetPilot/bands.txt";
+
+void JPAppLog(NSString *fmt, ...) {
+    if (!fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    if (!msg) return;
+
+    static dispatch_queue_t s_appLogQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_appLogQueue = dispatch_queue_create("com.lili.jetpilot.applog", DISPATCH_QUEUE_SERIAL);
+    });
+
+    dispatch_sync(s_appLogQueue, ^{
+        [NSFileManager.defaultManager createDirectoryAtPath:kDir
+                                withIntermediateDirectories:YES
+                                                 attributes:nil
+                                                      error:nil];
+        const char *cmsg = msg.UTF8String;
+        if (cmsg) {
+            (void)jp_app_log_append_line(kAppLogFile.fileSystemRepresentation,
+                                         kAppLogOldFile.fileSystemRepresentation,
+                                         JP_APP_LOG_MAX_BYTES,
+                                         cmsg);
+        }
+    });
+}
 
 
 @implementation JPBandsProcess
@@ -100,14 +133,20 @@ NSString *const kBandsPath       = @"/var/mobile/Library/JetPilot/bands.txt";
 }
 
 + (void)requestSnapshotWithCompletion:(void (^)(JPBandsSnapshot *snapshot))completion {
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     NSString *token = [NSString stringWithFormat:@"%lld_%u",
         (long long)([[NSDate date] timeIntervalSince1970] * 1000.0),
         arc4random_uniform(100000)];
 
     NSError *err = nil;
+    NSInteger reqErr = 0;
     [token writeToFile:kBandsReqTmpPath atomically:YES encoding:NSUTF8StringEncoding error:&err];
     if (err == nil) {
-        rename([kBandsReqTmpPath UTF8String], [kBandsReqPath UTF8String]);
+        if (rename([kBandsReqTmpPath UTF8String], [kBandsReqPath UTF8String]) != 0) {
+            reqErr = (NSInteger)errno;
+        }
+    } else {
+        reqErr = err.code;
     }
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -125,6 +164,8 @@ NSString *const kBandsPath       = @"/var/mobile/Library/JetPilot/bands.txt";
                 }
             }
         }
+        long long waitMs = (long long)((CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
+        if (waitMs < 0) waitMs = 0;
         if (!result) {
             unlink([kBandsReqPath UTF8String]);
             unlink([kBandsReqTmpPath UTF8String]);
@@ -132,6 +173,9 @@ NSString *const kBandsPath       = @"/var/mobile/Library/JetPilot/bands.txt";
             result.reqToken = token;
             result.timedOut = YES;
             result.processes = @[];
+            JPAppLog(@"BANDS timeout wait_ms=%lld req_err=%ld", waitMs, (long)reqErr);
+        } else {
+            JPAppLog(@"BANDS ok wait_ms=%lld procs=%lu", waitMs, (unsigned long)result.processes.count);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) completion(result);
@@ -984,7 +1028,15 @@ const NSInteger kPulseMaxDelayS = 20;
         }
     }
 
-    return [outStr writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:error];
+    NSError *localErr = nil;
+    BOOL ok = [outStr writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&localErr];
+    if (!ok) {
+        int e = errno;
+        if (error) *error = localErr;
+        JPAppLog(@"CFG_SAVE fail file=%@ code=%ld errno=%d",
+                 path.lastPathComponent ?: @"pulse.txt", (long)localErr.code, e);
+    }
+    return ok;
 }
 
 @end
@@ -1325,14 +1377,24 @@ static BOOL JPIsKillFrozenRawLine(NSString *rawText) {
     }
 
     NSString *tmpPath = [path stringByAppendingString:@".tmp"];
-    BOOL written = [outStr writeToFile:tmpPath atomically:NO encoding:NSUTF8StringEncoding error:error];
-    if (!written) return NO;
+    NSError *localErr = nil;
+    BOOL written = [outStr writeToFile:tmpPath atomically:NO encoding:NSUTF8StringEncoding error:&localErr];
+    if (!written) {
+        int e = errno;
+        if (error) *error = localErr;
+        JPAppLog(@"CFG_SAVE fail file=%@ code=%ld errno=%d",
+                 path.lastPathComponent ?: @"bgkill.txt", (long)localErr.code, e);
+        return NO;
+    }
 
     if (rename(tmpPath.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+        int e = errno;
         if (error) {
-            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:e userInfo:nil];
         }
         unlink(tmpPath.fileSystemRepresentation);
+        JPAppLog(@"CFG_SAVE fail file=%@ code=%ld errno=%d",
+                 path.lastPathComponent ?: @"bgkill.txt", (long)e, e);
         return NO;
     }
 
@@ -1813,7 +1875,15 @@ const NSInteger kRestartLowThrWarnMB = 100;
         }
     }
 
-    return [outStr writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:error];
+    NSError *localErr = nil;
+    BOOL ok = [outStr writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&localErr];
+    if (!ok) {
+        int e = errno;
+        if (error) *error = localErr;
+        JPAppLog(@"CFG_SAVE fail file=%@ code=%ld errno=%d",
+                 path.lastPathComponent ?: @"restart.txt", (long)localErr.code, e);
+    }
+    return ok;
 }
 
 + (NSDictionary<NSString *, NSNumber *> *)loadAll7DayRestartCounts {

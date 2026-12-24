@@ -1273,6 +1273,9 @@ typedef struct {
     int      has_proc_start;/* v0.8.7: 1 = start_tvsec/usec 有效，供深睡醒后同实例核验 */
     uint64_t start_tvsec;
     uint64_t start_tvusec;
+    time_t   created_mono;      /* 建账时刻（CLOCK_MONOTONIC 秒，PROT_EXIT 计算 alive_s） */
+    int32_t  last_seen_band;    /* 最近一次观测档位 */
+    int      has_last_seen_band;
 } applied_t;
 static applied_t g_applied[MAX_APPLIED];
 static int g_napplied = 0;
@@ -1510,6 +1513,8 @@ static void applied_note_sys_band(applied_t *a, int32_t cur) {
  * 彻底杜绝夜间深睡 >4 分钟后 band_seen_mono 永久锁死过期。 */
 static void applied_observe_band(applied_t *a, int32_t cur) {
     if (!a) return;
+    a->last_seen_band = cur;
+    a->has_last_seen_band = 1;
     if (cur != a->band) {
         applied_note_sys_band(a, cur);
     } else {
@@ -1550,6 +1555,7 @@ static void applied_set_ex(pid_t pid, int32_t band, int32_t cur_before) {
         a->claim_origin = 0;
         a->has_identity = 0;   /* E1: 身份缓存由慢轮调用点随后填充 */
         a->has_proc_start = 0;
+        a->created_mono = now;
         applied_capture_proc_start(a);
         g_applied_creates++;   /* E2: 空转判定（仅计数，不改既有语义） */
     } else if (!a->has_proc_start) {
@@ -1557,6 +1563,8 @@ static void applied_set_ex(pid_t pid, int32_t band, int32_t cur_before) {
     }
     a->band = band;
     a->band_seen_mono = now;   /* T3-IMP 3.3: 归属判定新鲜度 */
+    a->last_seen_band = band;
+    a->has_last_seen_band = 1;
     a->seen = 1;
 }
 
@@ -1576,6 +1584,7 @@ static void applied_set(pid_t pid, int32_t band) {
         a->claim_origin = 0;
         a->has_identity = 0;   /* E1: 同上 */
         a->has_proc_start = 0;
+        a->created_mono = now;
         applied_capture_proc_start(a);
         g_applied_creates++;   /* E2: 同上 */
     } else if (!a->has_proc_start) {
@@ -1583,20 +1592,54 @@ static void applied_set(pid_t pid, int32_t band) {
     }
     a->band = band;
     a->band_seen_mono = now;
+    a->last_seen_band = band;
+    a->has_last_seen_band = 1;
     a->seen = 1;
 }
+
+/* 10 秒自杀豁免环（纯主线程、零锁）：避免 RST/BGK 主动 SIGKILL 误报为 PROT_EXIT */
+#define JP_SELF_KILL_CAP 16
+typedef struct {
+    pid_t  pid;
+    time_t kill_mono;
+} jp_self_kill_t;
+static jp_self_kill_t s_self_kills[JP_SELF_KILL_CAP];
+static unsigned       s_self_kill_head = 0;
+
+static void jp_note_self_kill(pid_t pid, time_t now_mono) {
+    if (pid <= 0) return;
+    s_self_kills[s_self_kill_head].pid = pid;
+    s_self_kills[s_self_kill_head].kill_mono = now_mono;
+    s_self_kill_head = (s_self_kill_head + 1U) % JP_SELF_KILL_CAP;
+}
+
+static int jp_was_self_killed_recently(pid_t pid, time_t now_mono) {
+    if (pid <= 0) return 0;
+    for (unsigned i = 0; i < JP_SELF_KILL_CAP; i++) {
+        if (s_self_kills[i].pid == pid &&
+            now_mono >= s_self_kills[i].kill_mono &&
+            (now_mono - s_self_kills[i].kill_mono) <= 10) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void jp_on_prot_exit(const applied_t *a, time_t now_m);
 
 /* 每轮结束清掉本轮没出现的 pid（进程已退出），防止 pid 复用误判。
  * ×N (end) 触发语义：沿用现有语义，applied_prune 每轮清理未出现 pid，
  * 若进程短暂一轮未进列表（如由于偶发枚举或过滤），也会提前触发 act_dedup_clear 冲刷输出 "(end)" 汇总。
  */
 static void applied_prune(void) {
+    time_t now_m = applied_mono_now();
     int j = 0;
     for (int i = 0; i < g_napplied; i++) {
         if (g_applied[i].seen) {
             g_applied[i].seen = 0;
             g_applied[j++] = g_applied[i];
         } else {
+            jp_on_prot_exit(&g_applied[i], now_m);
             act_dedup_clear(g_applied[i].pid);
         }
     }
@@ -1780,6 +1823,19 @@ typedef struct {
     uint32_t n_slow_round;
     uint32_t n_fast_round;
 
+    uint32_t sl_per;
+    uint32_t sl_apm;
+    uint32_t sl_lck;
+    uint32_t sl_bnd;
+    uint32_t sl_cfg;
+    uint32_t sl_rst;
+    uint64_t slow_ms;
+    uint32_t n_set_fail;
+    _Atomic uint32_t n_io_fail;        /* jp_atomic_commit 可在 pulse worker 被调用 */
+    _Atomic uint32_t n_apm_drop;       /* appmon 回调原子写入 */
+    uint32_t n_pidp_fail;
+    uint32_t n_prot_gone;
+
     _Atomic uint64_t pulse_worker_ms;  /* worker 写 (relaxed)，主循环每小时原子交换清零 */
 
     int      locked_active;
@@ -1792,6 +1848,10 @@ typedef struct {
     time_t   carry_hour_start_wall;
     int      carry_hour_inited;
 
+    time_t   last_clk_wall;
+    time_t   last_clk_mono;
+    int      clk_inited;
+
     int      rusage_inited;
     uint64_t last_cpu_raw;
     uint64_t last_idle_wk;
@@ -1802,6 +1862,41 @@ typedef struct {
 } jp_self_stats_t;
 
 static jp_self_stats_t g_self = { .last_emit_hour = -1 };
+
+/* 第 2 层 HEALTH 无锁 1/小时限频器（零新锁，支持主线程与 pulse worker 并发） */
+enum {
+    JP_HEALTH_APM_DROP = 0,
+    JP_HEALTH_IO_FAIL  = 1,
+    JP_HEALTH_E4_DOWN  = 2,
+    JP_HEALTH_CLK_JUMP = 3,
+    JP_HEALTH_CAT_N    = 4
+};
+static _Atomic int64_t  g_health_last_mono[JP_HEALTH_CAT_N] = {0};
+static _Atomic uint32_t g_apm_drop_unreported = 0;
+
+static time_t mono_now(void);
+
+static void jp_health_reset_all(void) {
+    for (int i = 0; i < JP_HEALTH_CAT_N; i++) {
+        atomic_store_explicit(&g_health_last_mono[i], 0, memory_order_relaxed);
+    }
+}
+
+static int jp_health_allow(int cat, time_t now_mono) {
+    if (cat < 0 || cat >= JP_HEALTH_CAT_N) return 0;
+    int64_t ts = (now_mono > 0) ? (int64_t)now_mono : 1LL;
+    int64_t last = atomic_load_explicit(&g_health_last_mono[cat], memory_order_relaxed);
+    for (;;) {
+        if (last != 0 && (ts - last) < 3600LL) {
+            return 0;
+        }
+        if (atomic_compare_exchange_strong_explicit(
+                &g_health_last_mono[cat], &last, ts,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            return 1;
+        }
+    }
+}
 
 /* 配置文件状态变更检查通用结构体 (供 config.txt、restart.txt、pulse.txt、diag.txt 共同复用) */
 typedef struct {
@@ -2152,6 +2247,7 @@ static int set_priority(pid_t pid, int32_t band) {
          * EPERM 及其他真实错误保持原计数与状态记录。 */
         if (saved_errno != ESRCH) {
             g_set_fail_total++;
+            g_self.n_set_fail++;
             g_last_err_no = saved_errno;
             {
                 /* 错误文本一并记录；管道符替换掉以免破坏字段分隔 */
@@ -2281,6 +2377,21 @@ static const char *proc_label_log(const char *path) {
 #define O_DIRECTORY 0
 #endif
 
+static const char *jp_basename(const char *path) {
+    if (!path || !path[0]) return "-";
+    const char *slash = strrchr(path, '/');
+    return (slash && slash[1]) ? (slash + 1) : path;
+}
+
+static void jp_note_io_fail(const char *step, const char *final_path, int saved_errno) {
+    atomic_fetch_add_explicit(&g_self.n_io_fail, 1, memory_order_relaxed);
+    if (jp_health_allow(JP_HEALTH_IO_FAIL, mono_now())) {
+        const char *fname = jp_basename(final_path);
+        JPLOG(JP_WARN, "HEALTH cat=io_fail step=%s file=%s errno=%d",
+              step ? step : "unknown", fname, saved_errno);
+    }
+}
+
 /* M1: 提交 tmp 内容到 final——fflush → ferror → fsync(数据) → fclose →
  * rename → fsync(CONFIG_DIR 目录)。rename 前数据已落盘、rename 后目录项
  * 已落盘，崩溃/掉电不会再出现「旧文件被空/截断文件替换」；任一步失败清
@@ -2288,23 +2399,38 @@ static const char *proc_label_log(const char *path) {
  * 目录 fsync 只对该目录做一次。 */
 static int jp_atomic_commit(FILE *f, const char *tmp_path, const char *final_path) {
     if (!f || !tmp_path || !final_path) {
+        int saved_errno = EINVAL;
         if (f) fclose(f);
         if (tmp_path) unlink(tmp_path);
+        jp_note_io_fail("arg", final_path, saved_errno);
+        errno = saved_errno;
         return -1;
     }
+    errno = 0;
     if (fflush(f) != 0 || ferror(f)) {
+        int saved_errno = errno ? errno : EIO;
         fclose(f);
         unlink(tmp_path);
+        jp_note_io_fail("flush", final_path, saved_errno);
+        errno = saved_errno;
         return -1;
     }
+    errno = 0;
     if (fsync(fileno(f)) != 0) {
+        int saved_errno = errno ? errno : EIO;
         fclose(f);
         unlink(tmp_path);
+        jp_note_io_fail("fsync", final_path, saved_errno);
+        errno = saved_errno;
         return -1;
     }
     fclose(f);
+    errno = 0;
     if (rename(tmp_path, final_path) != 0) {
+        int saved_errno = errno ? errno : EIO;
         unlink(tmp_path);
+        jp_note_io_fail("rename", final_path, saved_errno);
+        errno = saved_errno;
         return -1;
     }
     int dfd = open(CONFIG_DIR, O_RDONLY | O_DIRECTORY);
@@ -2442,6 +2568,21 @@ static void write_status(int protected_now, int demoted_pids,
 static _Atomic int g_locked = 0;
 static inline int jp_locked_now(void) {
     return atomic_load_explicit(&g_locked, memory_order_relaxed);
+}
+
+static void jp_on_prot_exit(const applied_t *a, time_t now_m) {
+    if (!a) return;
+    if (!a->has_identity || a->kind != 0 || strcmp(a->label, "main") != 0) return;
+    if (jp_was_self_killed_recently(a->pid, now_m)) return;
+    long alive_s = (a->created_mono > 0 && now_m >= a->created_mono)
+                   ? (long)(now_m - a->created_mono) : 0L;
+    int32_t last_b = a->has_last_seen_band ? a->last_seen_band : a->band;
+    const char *raw_id = (a->bid[0] != '\0') ? a->bid : a->frag;
+    char ebid[256];
+    jp_sanitize_pipe(ebid, sizeof(ebid), (raw_id && raw_id[0]) ? raw_id : "-");
+    g_self.n_prot_gone++;
+    JPLOG(JP_INFO, "PROT_EXIT bid=%s pid=%d alive_s=%ld last_band=%d target=%d locked=%d",
+          ebid, (int)a->pid, alive_s, (int)last_b, (int)a->target, jp_locked_now());
 }
 static int g_lock_token = -1;
 static int g_lock_fd = -1;
@@ -3188,6 +3329,24 @@ static int64_t mono_ms_now(void) {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
+static const char *jp_fast_mode_str(int mode) {
+    switch (mode) {
+    case FAST_MODE_PID1:     return "pid1";
+    case FAST_MODE_LISTSCAN: return "listscan";
+    case FAST_MODE_SLEEP:    return "sleep";
+    case FAST_MODE_LEGACY:   return "legacy";
+    default:                 return "unknown";
+    }
+}
+
+static void jp_health_note_e4_down(int from_mode, int to_mode, const char *reason) {
+    if (jp_health_allow(JP_HEALTH_E4_DOWN, mono_now())) {
+        JPLOG(JP_WARN, "HEALTH cat=e4_down from=%s to=%s reason=%s",
+              jp_fast_mode_str(from_mode), jp_fast_mode_str(to_mode),
+              reason ? reason : "unknown");
+    }
+}
+
 /* E4: 启动探测单 pid 定向档位查询可用性（GET_PRIORITY_LIST, pid>0），决定快轮初始模式。
  * 运行时注入开关（真机验证/降级演练用）：
  *   JP_E4_PROBE_FAIL=1  模拟单 pid 查询不可用 → 快轮降级 LISTSCAN（验证 0→1）
@@ -3283,7 +3442,9 @@ static int fast_round_pid1(void) {
             for (int k = 0; k < g_napplied; k++) g_applied[k].seen = 0;
             JPLOG(JP_WARN, "%-6s pid1_fail pid=%d errno=%d -> fast=list-scan fallback",
                    "E4", (int)a->pid, errno);
+            int prev_mode = g_fast_mode;
             g_fast_mode = FAST_MODE_LISTSCAN;
+            jp_health_note_e4_down(prev_mode, g_fast_mode, "pid1_fail");
             return -1;
         }
         a->seen = 1;
@@ -3305,7 +3466,9 @@ static int fast_round_listscan(void) {
     memorystatus_priority_entry_t *list = get_list(&count);
     if (!list) {
         JPLOG(JP_WARN, "%-6s list_fail -> fast=sleep-only (reassert by slow round)", "E4");
+        int prev_mode = g_fast_mode;
         g_fast_mode = FAST_MODE_SLEEP;
+        jp_health_note_e4_down(prev_mode, g_fast_mode, "list_fail");
         return 0;
     }
     int actions = 0;
@@ -5699,7 +5862,21 @@ static void self_accum_locked_segment(time_t seg_start_wall, int64_t dur_sec, ti
     }
 }
 
+static void self_check_clock_jump(time_t now_mono, time_t now_wall) {
+    if (g_self.clk_inited) {
+        int64_t jump = ((int64_t)now_wall - (int64_t)g_self.last_clk_wall) -
+                       ((int64_t)now_mono - (int64_t)g_self.last_clk_mono);
+        if ((jump > 60LL || jump < -60LL) && jp_health_allow(JP_HEALTH_CLK_JUMP, now_mono)) {
+            JPLOG(JP_WARN, "HEALTH cat=clk_jump delta_s=%lld", (long long)jump);
+        }
+    }
+    g_self.last_clk_wall = now_wall;
+    g_self.last_clk_mono = now_mono;
+    g_self.clk_inited = 1;
+}
+
 static void self_lock_sync(int locked_now, time_t now_mono, time_t now_wall) {
+    self_check_clock_jump(now_mono, now_wall);
     if (locked_now) {
         if (!g_self.locked_active) {
             g_self.locked_active = 1;
@@ -5767,6 +5944,11 @@ static void self_init(int locked_now, time_t now_mono, time_t now_wall, const st
     }
     atomic_init(&g_self.n_get_list, 0);
     atomic_init(&g_self.pulse_worker_ms, 0);
+    atomic_init(&g_self.n_io_fail, 0);
+    atomic_init(&g_self.n_apm_drop, 0);
+    g_self.last_clk_wall = now_wall;
+    g_self.last_clk_mono = now_mono;
+    g_self.clk_inited = 1;
     self_lock_sync(locked_now, now_mono, now_wall);
 
     struct rusage_info_v4 ri;
@@ -5791,7 +5973,19 @@ static void self_classify_wakeup(int lock_woke, int appmon_woke, int cfg_missing
     else g_self.wk_timeout_fast++;
 }
 
+static void self_classify_slow_reason(int handle_bands_req, int slow_cfg,
+                                      int rst_force_slow, int appmon_force_slow,
+                                      int slow_lock) {
+    if (handle_bands_req) g_self.sl_bnd++;
+    else if (slow_cfg) g_self.sl_cfg++;
+    else if (rst_force_slow) g_self.sl_rst++;
+    else if (appmon_force_slow) g_self.sl_apm++;
+    else if (slow_lock) g_self.sl_lck++;
+    else g_self.sl_per++;
+}
+
 static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t now_mono) {
+    self_check_clock_jump(now_mono, now_wall);
     struct tm local_tm;
     if (!now_tm) {
         if (localtime_r(&now_wall, &local_tm) == NULL) {
@@ -5822,9 +6016,11 @@ static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t no
     uint64_t d_idle_wk = 0;
     uint64_t d_intr_wk = 0;
     uint64_t d_energy = 0;
+    uint64_t fp_kb = 0;
     struct rusage_info_v4 ri;
     memset(&ri, 0, sizeof(ri));
     if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+        fp_kb = ri.ri_phys_footprint / 1024ULL;
         uint64_t cur_cpu = ri.ri_user_time + ri.ri_system_time;
         if (g_self.rusage_inited) {
             cpu_ms = pulse_calc_cpu_ms(g_self.last_cpu_raw, cur_cpu);
@@ -5846,19 +6042,31 @@ static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t no
     g_self.last_emit_hour = cur_hour;
     g_self.emit_hour_start_wall = cur_hour_start_wall;
     g_self.emit_hour_wall_inited = 1;
-    uint32_t wk_fast = g_self.wk_timeout_fast;
-    uint32_t wk_slow = g_self.wk_timeout_slow;
-    uint32_t wk_g250 = g_self.wk_gate_250;
-    uint32_t wk_g5   = g_self.wk_gate_5s;
-    uint32_t wk_app  = g_self.wk_appmon;
-    uint32_t wk_lock = g_self.wk_lock;
-    uint32_t wk_cfgm = g_self.wk_cfg_missing;
-    uint32_t n_get   = atomic_exchange_explicit(&g_self.n_get_list, 0, memory_order_relaxed);
-    uint32_t n_pidp  = g_self.n_pidpath;
-    uint32_t n_cfgp  = g_self.n_cfg_parse;
-    uint32_t n_slow  = g_self.n_slow_round;
-    uint32_t n_fast  = g_self.n_fast_round;
-    uint64_t pulse_ms = atomic_exchange_explicit(&g_self.pulse_worker_ms, 0, memory_order_relaxed);
+    uint32_t wk_fast   = g_self.wk_timeout_fast;
+    uint32_t wk_slow   = g_self.wk_timeout_slow;
+    uint32_t wk_g250   = g_self.wk_gate_250;
+    uint32_t wk_g5     = g_self.wk_gate_5s;
+    uint32_t wk_app    = g_self.wk_appmon;
+    uint32_t wk_lock   = g_self.wk_lock;
+    uint32_t wk_cfgm   = g_self.wk_cfg_missing;
+    uint32_t n_get     = atomic_exchange_explicit(&g_self.n_get_list, 0, memory_order_relaxed);
+    uint32_t n_pidp    = g_self.n_pidpath;
+    uint32_t n_cfgp    = g_self.n_cfg_parse;
+    uint32_t n_slow    = g_self.n_slow_round;
+    uint32_t n_fast    = g_self.n_fast_round;
+    uint64_t pulse_ms  = atomic_exchange_explicit(&g_self.pulse_worker_ms, 0, memory_order_relaxed);
+    uint32_t sl_per    = g_self.sl_per;
+    uint32_t sl_apm    = g_self.sl_apm;
+    uint32_t sl_lck    = g_self.sl_lck;
+    uint32_t sl_bnd    = g_self.sl_bnd;
+    uint32_t sl_cfg    = g_self.sl_cfg;
+    uint32_t sl_rst    = g_self.sl_rst;
+    uint64_t slow_ms   = g_self.slow_ms;
+    uint32_t set_fail  = g_self.n_set_fail;
+    uint32_t io_fail   = atomic_exchange_explicit(&g_self.n_io_fail, 0, memory_order_relaxed);
+    uint32_t apm_drop  = atomic_exchange_explicit(&g_self.n_apm_drop, 0, memory_order_relaxed);
+    uint32_t pidp_fail = g_self.n_pidp_fail;
+    uint32_t prot_gone = g_self.n_prot_gone;
 
     g_self.wk_timeout_fast = 0;
     g_self.wk_timeout_slow = 0;
@@ -5871,13 +6079,25 @@ static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t no
     g_self.n_cfg_parse     = 0;
     g_self.n_slow_round    = 0;
     g_self.n_fast_round    = 0;
+    g_self.sl_per          = 0;
+    g_self.sl_apm          = 0;
+    g_self.sl_lck          = 0;
+    g_self.sl_bnd          = 0;
+    g_self.sl_cfg          = 0;
+    g_self.sl_rst          = 0;
+    g_self.slow_ms         = 0;
+    g_self.n_set_fail      = 0;
+    g_self.n_pidp_fail     = 0;
+    g_self.n_prot_gone     = 0;
 
     /* 独立于 diag_level_now() 门控之外，始终走 JPLOG(JP_INFO) 输出 */
     JPLOG(JP_INFO,
           "SELF h=%d locked_min=%u wk_fast=%u wk_slow=%u wk_g250=%u wk_g5=%u "
           "wk_appmon=%u wk_lock=%u wk_cfgmiss=%u get_list=%u pidpath=%u "
           "cfg_parse=%u slow=%u fast=%u pulse_ms=%llu cpu_ms=%llu "
-          "idle_wk=%llu intr_wk=%llu energy=%llu",
+          "idle_wk=%llu intr_wk=%llu energy=%llu "
+          "fp_kb=%llu sl_per=%u sl_apm=%u sl_lck=%u sl_bnd=%u sl_cfg=%u sl_rst=%u "
+          "slow_ms=%llu set_fail=%u io_fail=%u apm_drop=%u pidp_fail=%u prot_gone=%u",
           emit_hour, locked_min,
           wk_fast, wk_slow, wk_g250, wk_g5,
           wk_app, wk_lock, wk_cfgm,
@@ -5887,7 +6107,11 @@ static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t no
           (unsigned long long)cpu_ms,
           (unsigned long long)d_idle_wk,
           (unsigned long long)d_intr_wk,
-          (unsigned long long)d_energy);
+          (unsigned long long)d_energy,
+          (unsigned long long)fp_kb,
+          sl_per, sl_apm, sl_lck, sl_bnd, sl_cfg, sl_rst,
+          (unsigned long long)slow_ms,
+          set_fail, io_fail, apm_drop, pidp_fail, prot_gone);
     return 1;
 }
 
@@ -8674,6 +8898,7 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
         int kill_errno = (krc == 0) ? 0 : errno;
         int today_n = 0;
         if (kill_errno == 0 || kill_errno == ESRCH) {
+            jp_note_self_kill(main_pid, now_mono);
             today_n = restart_state_record_restart(rule->bid, now_mono);
         } else {
             today_n = restart_state_get_today_count(rule->bid);
@@ -9706,6 +9931,7 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
         int krc = kill(main_pid, SIGKILL);
         int kill_errno = (krc == 0) ? 0 : errno;
         if (kill_errno == 0 || kill_errno == ESRCH) {
+            jp_note_self_kill(main_pid, now_mono);
             st->today_count++;
             snprintf(st->last_kill_hhmm, sizeof(st->last_kill_hhmm), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
             bgkill_nofreeze_clear_bid_pid(rule->bid, main_pid);
@@ -9939,16 +10165,9 @@ static int appmon_parse_info_dict(jp_objc_id info, char *bid_out, size_t bid_sz,
     return 0;
 }
 
-static void appmon_on_bks_info(jp_objc_id info) {
-    void *pool = s_appmon_poolPush ? s_appmon_poolPush() : NULL;
-    char bid[128];
-    pid_t pid = 0;
-    uint32_t state = 0;
-    int rc = appmon_parse_info_dict(info, bid, sizeof(bid), &pid, &state);
-    if (pool && s_appmon_poolPop) s_appmon_poolPop(pool);
-    if (rc != 0 || state == 0) return;
+static void appmon_enqueue_event(const char *bid, pid_t pid, uint32_t state, time_t ev_mono) {
+    if (!bid || bid[0] == '\0' || state == 0) return;
 
-    time_t ev_mono = mono_now();
     int need_write = 0;
 
     pthread_mutex_lock(&s_appmon_mutex);
@@ -9966,9 +10185,11 @@ static void appmon_on_bks_info(jp_objc_id info) {
         idx = (s_appmon_head + s_appmon_count) % APPMON_RING_CAP;
         s_appmon_count++;
     } else {
-        /* 环满时覆盖最老条目，确保最新前后台状态绝不丢失 */
+        /* 环满时覆盖最老条目，确保最新前后台状态绝不丢失；回调内绝不打日志 */
         idx = s_appmon_head;
         s_appmon_head = (s_appmon_head + 1U) % APPMON_RING_CAP;
+        atomic_fetch_add_explicit(&g_self.n_apm_drop, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_apm_drop_unreported, 1, memory_order_relaxed);
     }
     rst_str_copy(s_appmon_ring[idx].bid, sizeof(s_appmon_ring[idx].bid), bid);
     s_appmon_ring[idx].pid = pid;
@@ -9985,6 +10206,18 @@ static void appmon_on_bks_info(jp_objc_id info) {
         ssize_t wr = write(g_appmon_pipe[1], &ch, 1);
         (void)wr;
     }
+}
+
+static void appmon_on_bks_info(jp_objc_id info) {
+    void *pool = s_appmon_poolPush ? s_appmon_poolPush() : NULL;
+    char bid[128];
+    pid_t pid = 0;
+    uint32_t state = 0;
+    int rc = appmon_parse_info_dict(info, bid, sizeof(bid), &pid, &state);
+    if (pool && s_appmon_poolPop) s_appmon_poolPop(pool);
+    if (rc != 0 || state == 0) return;
+
+    appmon_enqueue_event(bid, pid, state, mono_now());
 }
 
 #ifdef __BLOCKS__
@@ -10602,6 +10835,11 @@ static int appmon_drain_events_ex(int *need_bg_scan_out, int *need_fast_reassert
     }
     pthread_mutex_unlock(&s_appmon_mutex);
 
+    uint32_t drops = atomic_exchange_explicit(&g_apm_drop_unreported, 0, memory_order_relaxed);
+    if (drops > 0 && jp_health_allow(JP_HEALTH_APM_DROP, mono_now())) {
+        JPLOG(JP_WARN, "HEALTH cat=apm_drop drops=%u cap=%d", drops, APPMON_RING_CAP);
+    }
+
     if (n == 0) return 0;
 
     char today_str[16] = {0};
@@ -11023,6 +11261,25 @@ static int jp_restart_sm_wait_ms(int sm_state, const struct timespec *t_launch,
     return 0;
 }
 
+static void jp_log_start_fingerprint(void) {
+    int n_pls_on = 0;
+    if (!g_pulse_cfg_file_absent) {
+        for (int i = 0; i < g_npulse_rules; i++) {
+            if (g_pulse_rules[i].enabled) n_pls_on++;
+        }
+    }
+    int n_bgk_on = 0;
+    if (!g_bgkill_cfg_file_absent && g_bgkill_master) {
+        for (int i = 0; i < g_nbgkill_rules; i++) {
+            if (g_bgkill_rules[i].enabled) n_bgk_on++;
+        }
+    }
+    JPLOG(JP_INFO, "%-6s v%s commit=%s pid=%d old_records=%d locked=%d appmon=%d fast_mode=%s rules=P%d/D%d/R%d/U%d/B%d",
+          "START", JP_VERSION, JP_COMMIT, (int)getpid(), g_nold_targets,
+          jp_locked_now(), g_appmon_active, jp_fast_mode_str(g_fast_mode),
+          g_nprotect, g_ndemote, g_nrestart_rules, n_pls_on, n_bgk_on);
+}
+
 int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         if (argv[i] && strcmp(argv[i], "--probe") == 0) {
@@ -11149,18 +11406,24 @@ int main(int argc, char *argv[]) {
     load_old_targets();  /* 启动时导入旧 status.txt 记录供首轮认领 */
     restart_state_load();  /* 启动时载入重启计数状态 (v0.7.7 C2) */
     pulse_startup_recovery();  /* 启动时脉冲状态恢复 (v0.7.8 C2-5) */
-    JPLOG(JP_INFO, "%-6s v%s commit=%s pid=%d old_records=%d locked=%d appmon=%d",
-           "START", JP_VERSION, JP_COMMIT, (int)getpid(), g_nold_targets, jp_locked_now(), g_appmon_active);
     mempressure_init();  /* 前台 App 内存压力触发初始化 (v0.7.0) */
+    /* E4: 启动探测定向查询命令，决定快轮初始模式（三级兜底见 fast_scan_probe） */
+    fast_scan_probe();
+    {
+        int init_cfg_chg = 0;
+        (void)load_config(&init_cfg_chg);
+        (void)diag_load_config();
+        restart_load_config();
+        pulse_load_config();
+        bgkill_load_config();
+    }
+    jp_log_start_fingerprint();
     {
         time_t init_t = time(NULL);
         struct tm init_tm;
         localtime_r(&init_t, &init_tm);
         self_init(jp_locked_now(), mono_now(), init_t, &init_tm);
     }
-
-    /* E4: 启动探测定向查询命令，决定快轮初始模式（三级兜底见 fast_scan_probe） */
-    fast_scan_probe();
 
     int lock_changed_prev = 0;  /* E1: 休眠期间锁屏状态是否变化（30s 节流触发慢轮） */
     time_t last_appmon_slow_mono = 0;
@@ -11255,12 +11518,13 @@ int main(int argc, char *argv[]) {
             (void)jp_restart_sm_wait_ms(g_rst_sm.state, &g_rst_sm.t_launch,
                                         &rst_ts_now, &rst_force_slow);
         }
+        int slow_legacy = (g_fast_mode == FAST_MODE_LEGACY);
+        int slow_due = (g_slow_due_mono == 0) || (now_mono_start >= g_slow_due_mono);
+        int slow_lock = jp_lock_change_needs_slow(lock_changed_prev, now_mono_start, last_slow_mono);
+        int slow_cfg = (config_changed || diag_changed);
         int slow_round_now =
-            (g_fast_mode == FAST_MODE_LEGACY) ||
-            (g_slow_due_mono == 0) ||
-            (now_mono_start >= g_slow_due_mono) ||
-            jp_lock_change_needs_slow(lock_changed_prev, now_mono_start, last_slow_mono) ||
-            config_changed || diag_changed || handle_bands_req ||
+            slow_legacy || slow_due || slow_lock ||
+            slow_cfg || handle_bands_req ||
             appmon_force_slow || rst_force_slow;
         if (have_pending_wake) {
             self_classify_wakeup(prev_lock_woke, prev_appmon_woke, prev_cfg_missing,
@@ -11353,8 +11617,10 @@ int main(int argc, char *argv[]) {
                         pulse_round(NULL, 0);
                         if (++g_fast_pulse_list_fail_streak >= 3 && !g_fast_mode_env_forced &&
                             g_fast_mode != FAST_MODE_LEGACY) {
+                            int prev_mode = g_fast_mode;
                             g_fast_mode = FAST_MODE_LEGACY;
                             JPLOG(JP_WARN, "%-6s fast_pulse_list_fail x3 -> legacy full-scan", "E4");
+                            jp_health_note_e4_down(prev_mode, g_fast_mode, "fast_pulse_list_fail");
                         }
                     }
                 }
@@ -11381,6 +11647,9 @@ int main(int argc, char *argv[]) {
             (void)self_hourly_check(diag_t, &diag_tm, now_mono_start);
         }
         g_self.n_slow_round++;
+        self_classify_slow_reason(handle_bands_req, slow_cfg, rst_force_slow,
+                                  appmon_force_slow, slow_lock);
+        int64_t slow_t0_ms = mono_ms_now();
         {
         int count = 0;
         memorystatus_priority_entry_t *list = get_list(&count);
@@ -11397,7 +11666,11 @@ int main(int argc, char *argv[]) {
 
                 char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
                 g_self.n_pidpath++;
-                if (proc_pidpath(pid, path, sizeof(path)) <= 0) continue;
+                errno = 0;
+                if (proc_pidpath(pid, path, sizeof(path)) <= 0) {
+                    if (errno != ESRCH) g_self.n_pidp_fail++;
+                    continue;
+                }
                 /* 只碰用户 App，绝不动系统进程 */
                 if (!strstr(path, "/var/containers/Bundle/Application/")) continue;
                 /* v0.8.6 C3: 同一次 proc_pidpath 结果填缓存（含 state） */
@@ -11498,9 +11771,15 @@ int main(int argc, char *argv[]) {
             mempressure_round(NULL, 0);
             /* E4 最坏兜底：慢轮也连续取不到全表（×3）→ 回退现状（每轮全表扫） */
             if (++g_slow_list_fail_streak >= 3 && g_fast_mode != FAST_MODE_LEGACY) {
+                int prev_mode = g_fast_mode;
                 g_fast_mode = FAST_MODE_LEGACY;
                 JPLOG(JP_WARN, "%-6s get_list_fail x3 -> legacy full-scan every round", "E4");
+                jp_health_note_e4_down(prev_mode, g_fast_mode, "get_list_fail");
             }
+        }
+        {
+            int64_t dt = mono_ms_now() - slow_t0_ms;
+            if (dt > 0) g_self.slow_ms += (uint64_t)dt;
         }
         }  /* end slow scan block */
         }  /* end if (slow_round_now) */

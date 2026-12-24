@@ -181,11 +181,18 @@ static CFAbsoluteTime s_sharedLastSpawnTime = 0;
             *lastSpawnTimeOut = nowSpawn;
         }
     }
+    JPAppLog(@"DAEMON_OP op=start rc=%d pid=%d", rc, (int)pid);
     return rc;
 }
 
 + (void)stopDaemon {
     s_sharedLastSpawnTime = 0;
+    NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
+    pid_t pid = (pid_t)[pidStr intValue];
+    int ppRc = 0, ppErr = 0;
+    BOOL matched = (pid > 0) ? JPIsPidJetpilotdEx(pid, &ppRc, &ppErr) : NO;
+    JPAppLog(@"DAEMON_OP op=stop pid=%d pidpath_rc=%d pidpath_errno=%d match=%d",
+             (int)pid, ppRc, ppErr, matched ? 1 : 0);
     [NSFileManager.defaultManager removeItemAtPath:kFlag error:nil];
 }
 
@@ -221,6 +228,9 @@ static CFAbsoluteTime s_sharedLastSpawnTime = 0;
         NSLog(@"SPAWN_PROBE persona_rc=%d persona_exit=%d persona_sig=%d persona_err=%d plain_rc=%d plain_exit=%d plain_sig=%d plain_err=%d persona_ent=%@",
               persona_rc, persona_exit, persona_sig, persona_err,
               plain_rc, plain_exit, plain_sig, plain_err, entStr);
+        JPAppLog(@"SPAWN_PROBE persona_rc=%d persona_exit=%d persona_sig=%d persona_err=%d plain_rc=%d plain_exit=%d plain_sig=%d plain_err=%d persona_ent=%@",
+                 persona_rc, persona_exit, persona_sig, persona_err,
+                 plain_rc, plain_exit, plain_sig, plain_err, entStr);
 
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!vc) return;
@@ -415,6 +425,8 @@ static CFAbsoluteTime s_sharedLastSpawnTime = 0;
 
     NSLog(@"SPAWN_FAIL rc=%d errno=%d bin=%s exists=%d mode=0%o size=%lld persona_ent=%d",
           rc, rc, cpath, (int)exists, (unsigned int)(mode & 07777), (long long)size, (int)(persona_ent ? 1 : 0));
+    JPAppLog(@"SPAWN_ERR rc=%d exists=%d mode=0%o size=%lld persona_ent=%d",
+             rc, (int)exists, (unsigned int)(mode & 07777), (long long)size, (int)(persona_ent ? 1 : 0));
 
     if (vc) {
         NSString *msg = [NSString stringWithFormat:

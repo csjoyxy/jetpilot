@@ -382,16 +382,27 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
 BOOL s_restartInProgress = NO;
 
-BOOL JPIsPidJetpilotd(pid_t pid) {
+BOOL JPIsPidJetpilotdEx(pid_t pid, int *ppRcOut, int *ppErrnoOut) {
+    if (ppRcOut) *ppRcOut = 0;
+    if (ppErrnoOut) *ppErrnoOut = 0;
     if (pid <= 0) return NO;
     char path[PROC_PIDPATHINFO_MAXSIZE];
     memset(path, 0, sizeof(path));
-    if (proc_pidpath(pid, path, sizeof(path)) <= 0) {
+    errno = 0;
+    int rc = proc_pidpath(pid, path, sizeof(path));
+    int e = (rc <= 0) ? errno : 0;
+    if (ppRcOut) *ppRcOut = rc;
+    if (ppErrnoOut) *ppErrnoOut = e;
+    if (rc <= 0) {
         return NO;
     }
     const char *slash = strrchr(path, '/');
     const char *name = slash ? slash + 1 : path;
     return (strcmp(name, "jetpilotd") == 0);
+}
+
+BOOL JPIsPidJetpilotd(pid_t pid) {
+    return JPIsPidJetpilotdEx(pid, NULL, NULL);
 }
 
 BOOL JPWaitForDaemonExit(pid_t pid) {
@@ -1116,6 +1127,7 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
                                             code:1001
                                         userInfo:@{NSLocalizedDescriptionKey: @"config.txt 读取失败，已禁止写入以保护原文件"}];
         }
+        JPAppLog(@"CFG_SAVE fail file=config.txt code=%ld", (long)1001);
         return NO;
     }
     NSMutableString *outStr = [NSMutableString string];
@@ -1153,6 +1165,8 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
     if (errorOut) *errorOut = err;
     if (ok) {
         [self showSaveNotice];
+    } else {
+        JPAppLog(@"CFG_SAVE fail file=config.txt code=%ld", (long)err.code);
     }
     return ok;
 }
@@ -1498,6 +1512,8 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
 
     __weak typeof(self) weakSelf = self;
     [JPDaemonManager precheckDaemonAsyncWithCompletion:^(BOOL passed, int pre_rc, int pre_exit, int pre_sig, int pre_errno, NSString *pre_reason) {
+        JPAppLog(@"DAEMON_OP op=restart_precheck ok=%d rc=%d exit=%d sig=%d err=%d",
+                 passed ? 1 : 0, pre_rc, pre_exit, pre_sig, pre_errno);
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!passed) {
             NSLog(@"SPAWN_PRECHECK_FAIL rc=%d exit=%d sig=%d errno=%d", pre_rc, pre_exit, pre_sig, pre_errno);
@@ -1533,7 +1549,9 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
             pid = 0;
         }
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            if (!JPWaitForDaemonExit(pid)) {
+            BOOL exited = JPWaitForDaemonExit(pid);
+            JPAppLog(@"DAEMON_OP op=restart_wait pid=%d exited=%d", (int)pid, exited ? 1 : 0);
+            if (!exited) {
                 [@"run" writeToFile:kFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     s_restartInProgress = NO;

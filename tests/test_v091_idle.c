@@ -56,6 +56,8 @@ static int jp_test_ferror(FILE *fp);
 #undef main
 #pragma GCC diagnostic pop
 
+#include "../src/app/jp_app_log.h"
+
 static FILE *jp_test_fopen(const char *path, const char *mode) {
     FILE *fp = jp_real_fopen(path, mode);
     if (path && strcmp(path, CONFIG_PATH) == 0 && mode && mode[0] == 'r') {
@@ -75,7 +77,7 @@ static int jp_test_ferror(FILE *fp) {
 }
 
 /* ---- Captured test log sink ---- */
-#define TEST_LOG_MAX 128
+#define TEST_LOG_MAX 256
 static char g_test_logs[TEST_LOG_MAX][1024];
 static int g_test_log_count = 0;
 
@@ -567,6 +569,10 @@ static void *tsan_worker_fn(void *arg) {
     tsan_worker_arg_t *w = (tsan_worker_arg_t *)arg;
     for (int i = 0; i < w->iterations; i++) {
         atomic_fetch_add_explicit(&g_self.pulse_worker_ms, w->expected_ms_per_iter, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_self.n_io_fail, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_self.n_apm_drop, 2, memory_order_relaxed);
+        (void)jp_health_allow(JP_HEALTH_IO_FAIL, (time_t)(10000 + i));
+        (void)jp_health_allow(JP_HEALTH_APM_DROP, (time_t)(10000 + i));
         int cnt = 0;
         memorystatus_priority_entry_t *lst = get_list(&cnt);
         if (lst) free(lst);
@@ -647,13 +653,32 @@ static void test_self_accounting_and_tsan(void) {
     g_self.n_slow_round = 11;
     g_self.n_fast_round = 22;
     atomic_fetch_add_explicit(&g_self.pulse_worker_ms, 456, memory_order_relaxed);
+    /* Classify all 6 slow-round reason buckets: sum == 11 == n_slow_round */
+    self_classify_slow_reason(1, 1, 1, 1, 1); /* sl_bnd = 1 */
+    self_classify_slow_reason(0, 1, 1, 1, 1); /* sl_cfg = 1 */
+    self_classify_slow_reason(0, 1, 0, 0, 0); /* sl_cfg = 2 */
+    self_classify_slow_reason(0, 0, 1, 1, 1); /* sl_rst = 1 */
+    self_classify_slow_reason(0, 0, 1, 0, 0); /* sl_rst = 2 */
+    self_classify_slow_reason(0, 0, 0, 1, 1); /* sl_apm = 1 */
+    self_classify_slow_reason(0, 0, 0, 1, 0); /* sl_apm = 2 */
+    self_classify_slow_reason(0, 0, 0, 0, 1); /* sl_lck = 1 */
+    self_classify_slow_reason(0, 0, 0, 0, 0); /* sl_per = 1 */
+    self_classify_slow_reason(0, 0, 0, 0, 0); /* sl_per = 2 */
+    self_classify_slow_reason(0, 0, 0, 0, 0); /* sl_per = 3 */
+    g_self.slow_ms = 789;
+    g_self.n_set_fail = 1;
+    atomic_fetch_add_explicit(&g_self.n_io_fail, 2, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_self.n_apm_drop, 3, memory_order_relaxed);
+    g_self.n_pidp_fail = 4;
+    g_self.n_prot_gone = 5;
 
-    /* Advance mock rusage (+42ms cpu, +15 idle_wk, +3 intr_wk, +88 energy) */
+    /* Advance mock rusage (+42ms cpu, +15 idle_wk, +3 intr_wk, +88 energy, fp=2400KB) */
     g_mock_rusage.ri_user_time = 40000000ULL;
     g_mock_rusage.ri_system_time = 17000000ULL;
     g_mock_rusage.ri_pkg_idle_wkups = 115ULL;
     g_mock_rusage.ri_interrupt_wkups = 23ULL;
     g_mock_rusage.ri_billed_energy = 588ULL;
+    g_mock_rusage.ri_phys_footprint = 2400ULL * 1024ULL;
 
     /* Same hour must NOT emit */
     CHECK(self_hourly_check(w14 + 42 * 60, NULL, m0 + 42 * 60) == 0, "SELF same hour emits nothing");
@@ -664,11 +689,21 @@ static void test_self_accounting_and_tsan(void) {
     CHECK(self_hourly_check(w14 + 3600, NULL, m0 + 3600) == 1, "SELF emits on hour rollover under DIAG_OFF");
     char line[1024] = {0};
     CHECK(test_logs_find_last("SELF ", line, sizeof(line)), "SELF line captured");
+    printf("  [4.1] SELF sample: %s\n", line);
     CHECK(strstr(line, "SELF h=14 locked_min=37 ") != NULL, "SELF h=14 locked_min=37 matches");
     CHECK(strstr(line, "wk_fast=1 wk_slow=1 wk_g250=1 wk_g5=1 wk_appmon=1 wk_lock=1 wk_cfgmiss=1 ") != NULL,
           "SELF wakeup bucket fields exact");
-    CHECK(strstr(line, "get_list=5 pidpath=123 cfg_parse=2 slow=11 fast=22 pulse_ms=456 cpu_ms=42 idle_wk=15 intr_wk=3 energy=88") != NULL,
+    CHECK(strstr(line, "get_list=5 pidpath=123 cfg_parse=2 slow=11 fast=22 pulse_ms=456 cpu_ms=42 idle_wk=15 intr_wk=3 energy=88 ") != NULL,
           "SELF cost + rusage delta fields exact");
+    CHECK(strstr(line, "fp_kb=2400 sl_per=3 sl_apm=2 sl_lck=1 sl_bnd=1 sl_cfg=2 sl_rst=2 slow_ms=789 set_fail=1 io_fail=2 apm_drop=3 pidp_fail=4 prot_gone=5") != NULL,
+          "SELF 13 appended fields exact");
+    {
+        uint64_t sl_sum = parse_u64_field(line, "sl_per=") + parse_u64_field(line, "sl_apm=") +
+                          parse_u64_field(line, "sl_lck=") + parse_u64_field(line, "sl_bnd=") +
+                          parse_u64_field(line, "sl_cfg=") + parse_u64_field(line, "sl_rst=");
+        uint64_t sl_tot = parse_u64_field(line, " slow=");
+        CHECK(sl_sum == sl_tot, "SELF slow reason buckets sum equals slow");
+    }
 
     /* Counters must be cleared to 0 after hourly emit */
     CHECK(g_self.wk_timeout_fast == 0 && g_self.wk_timeout_slow == 0 &&
@@ -676,8 +711,13 @@ static void test_self_accounting_and_tsan(void) {
           g_self.wk_appmon == 0 && g_self.wk_lock == 0 && g_self.wk_cfg_missing == 0 &&
           atomic_load(&g_self.n_get_list) == 0 && g_self.n_pidpath == 0 &&
           g_self.n_cfg_parse == 0 && g_self.n_slow_round == 0 && g_self.n_fast_round == 0 &&
-          atomic_load(&g_self.pulse_worker_ms) == 0,
-          "SELF resets all counters after hourly emit");
+          atomic_load(&g_self.pulse_worker_ms) == 0 &&
+          g_self.sl_per == 0 && g_self.sl_apm == 0 && g_self.sl_lck == 0 &&
+          g_self.sl_bnd == 0 && g_self.sl_cfg == 0 && g_self.sl_rst == 0 &&
+          g_self.slow_ms == 0 && g_self.n_set_fail == 0 &&
+          atomic_load(&g_self.n_io_fail) == 0 && atomic_load(&g_self.n_apm_drop) == 0 &&
+          g_self.n_pidp_fail == 0 && g_self.n_prot_gone == 0,
+          "SELF resets all counters including 12 incremental extensions after hourly emit");
 
     /* [4.2] Build 48 real overnight log exact reproduction (2026-12-21/22):
      * 00:00:02 start unlocked, lock at 00:12:02 (12m screen-on), then continuous locked flushes at
@@ -985,8 +1025,9 @@ static void test_self_accounting_and_tsan(void) {
                (unsigned long long)m2_skew);
     }
 
-    /* Concurrent worker atomic updates vs main self_hourly_check under TSan */
+    /* Concurrent worker atomic updates vs main self_hourly_check & jp_health_allow under TSan */
     test_logs_reset();
+    jp_health_reset_all();
     g_locked = 0;
     time_t w_tsan = day0;
     self_init(0, 2000, w_tsan, NULL);
@@ -997,6 +1038,7 @@ static void test_self_accounting_and_tsan(void) {
     }
     for (int step = 0; step < 50; step++) {
         self_hourly_check(w_tsan + (time_t)(step + 1) * 3600, NULL, 2000 + step);
+        (void)jp_health_allow(JP_HEALTH_IO_FAIL, (time_t)(10000 + step * 4000));
         usleep(100);
     }
     for (int i = 0; i < 4; i++) {
@@ -1005,18 +1047,26 @@ static void test_self_accounting_and_tsan(void) {
 
     uint64_t sum_pulse_ms = atomic_exchange_explicit(&g_self.pulse_worker_ms, 0, memory_order_relaxed);
     uint64_t sum_get_list = atomic_exchange_explicit(&g_self.n_get_list, 0, memory_order_relaxed);
+    uint64_t sum_io_fail  = atomic_exchange_explicit(&g_self.n_io_fail, 0, memory_order_relaxed);
+    uint64_t sum_apm_drop = atomic_exchange_explicit(&g_self.n_apm_drop, 0, memory_order_relaxed);
     pthread_mutex_lock(&s_log_mutex);
     for (int i = 0; i < g_test_log_count; i++) {
         if (strncmp(g_test_logs[i], "SELF ", 5) == 0) {
             uint64_t pm = parse_u64_field(g_test_logs[i], "pulse_ms=");
             uint64_t gl = parse_u64_field(g_test_logs[i], "get_list=");
+            uint64_t io = parse_u64_field(g_test_logs[i], "io_fail=");
+            uint64_t ad = parse_u64_field(g_test_logs[i], "apm_drop=");
             if (pm != UINT64_MAX) sum_pulse_ms += pm;
             if (gl != UINT64_MAX) sum_get_list += gl;
+            if (io != UINT64_MAX) sum_io_fail  += io;
+            if (ad != UINT64_MAX) sum_apm_drop += ad;
         }
     }
     pthread_mutex_unlock(&s_log_mutex);
     CHECK(sum_pulse_ms == 4ULL * 5000ULL * 3ULL, "SELF TSan atomic pulse_worker_ms sum exact");
     CHECK(sum_get_list == 4ULL * 5000ULL, "SELF TSan atomic n_get_list sum exact");
+    CHECK(sum_io_fail == 4ULL * 5000ULL, "SELF TSan atomic n_io_fail sum exact");
+    CHECK(sum_apm_drop == 4ULL * 5000ULL * 2ULL, "SELF TSan atomic n_apm_drop sum exact");
 
     printf("[4] SELF hourly accounting + DIAG_OFF + B49 boundary split + TSan concurrency OK\n");
 }
@@ -1147,12 +1197,378 @@ static void test_task_20261224_02_regressions(void) {
     printf("[5] task-20261224-02 should_stop_fast / mempressure_round / MAX_RULES / jp_sanitize_pipe OK\n");
 }
 
+static char *read_repo_rel_file(const char *rel_path) {
+    char alt[512];
+    snprintf(alt, sizeof(alt), "../%s", rel_path);
+    const char *cands[2] = { rel_path, alt };
+    for (int i = 0; i < 2; i++) {
+        FILE *f = jp_real_fopen(cands[i], "r");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (n <= 0) { fclose(f); continue; }
+        char *buf = (char *)malloc((size_t)n + 1);
+        if (!buf) { fclose(f); continue; }
+        size_t rd = fread(buf, 1, (size_t)n, f);
+        fclose(f);
+        buf[rd] = '\0';
+        return buf;
+    }
+    return NULL;
+}
+
+/* [6] Layer 2: PROT_EXIT + HEALTH (4 categories + 1/h rate limit) + START fingerprint */
+static void test_layer2_prot_exit_health_and_start(void) {
+    char line[1024] = {0};
+
+    /* 6.1 PROT_EXIT regression */
+    test_logs_reset();
+    g_loglevel = JP_LOG_INFO;
+    g_napplied = 0;
+    g_self.n_prot_gone = 0;
+    memset(s_self_kills, 0, sizeof(s_self_kills));
+    s_self_kill_head = 0;
+    atomic_store_explicit(&g_locked, 1, memory_order_relaxed);
+
+    time_t now_m = applied_mono_now();
+    /* Entry A: protected main process (should emit PROT_EXIT) */
+    applied_set_ex(5001, 90, 30);
+    applied_t *a1 = applied_find(5001);
+    CHECK(a1 != NULL, "6.1 entry 5001 created");
+    if (a1) {
+        applied_fill_identity(a1, "/var/containers/Bundle/Application/UUID/WeChat.app/WeChat",
+                              "bid:com.tencent.xin", 90, 0, "com.tencent.xin");
+        applied_observe_band(a1, 90);
+        a1->created_mono = (now_m >= 120) ? (now_m - 120) : 0;
+        a1->seen = 0;
+    }
+    /* Entry B: .appex (should NOT emit PROT_EXIT) */
+    applied_set_ex(5002, 90, 30);
+    applied_t *a2 = applied_find(5002);
+    if (a2) {
+        applied_fill_identity(a2, "/var/containers/Bundle/Application/UUID/WeChat.app/PlugIns/Notif.appex/Notif",
+                              "bid:com.tencent.xin", 90, 0, "com.tencent.xin");
+        a2->seen = 0;
+    }
+    /* Entry C: demote kind=1 (should NOT emit PROT_EXIT) */
+    applied_set_ex(5003, 20, 30);
+    applied_t *a3 = applied_find(5003);
+    if (a3) {
+        applied_fill_identity(a3, "/var/containers/Bundle/Application/UUID/Game.app/Game",
+                              "bid:com.game.foo", 20, 1, "com.game.foo");
+        a3->seen = 0;
+    }
+    /* Entry D: applied_remove (rule deletion, should NOT emit PROT_EXIT) */
+    applied_set_ex(5004, 90, 30);
+    applied_t *a4 = applied_find(5004);
+    if (a4) {
+        applied_fill_identity(a4, "/var/containers/Bundle/Application/UUID/Removed.app/Removed",
+                              "bid:com.removed.app", 90, 0, "com.removed.app");
+        a4->seen = 0;
+    }
+    applied_remove(5004);
+    /* Entry E: self-killed within 10s (should NOT emit PROT_EXIT) */
+    applied_set_ex(5005, 90, 30);
+    applied_t *a5 = applied_find(5005);
+    if (a5) {
+        applied_fill_identity(a5, "/var/containers/Bundle/Application/UUID/Killed.app/Killed",
+                              "bid:com.selfkilled.app", 90, 0, "com.selfkilled.app");
+        a5->seen = 0;
+    }
+    jp_note_self_kill(5005, applied_mono_now());
+
+    applied_prune();
+    CHECK(g_napplied == 0, "6.1 applied_prune cleared all unseen entries");
+    CHECK(g_self.n_prot_gone == 1, "6.1 n_prot_gone incremented exactly once for protected main");
+    CHECK(test_logs_count_substr("PROT_EXIT ") == 1, "6.1 exactly 1 PROT_EXIT emitted");
+    CHECK(test_logs_find_last("PROT_EXIT ", line, sizeof(line)), "6.1 PROT_EXIT line captured");
+    printf("  [6.1] PROT_EXIT sample: %s\n", line);
+    CHECK(strstr(line, "PROT_EXIT bid=com.tencent.xin pid=5001 ") != NULL &&
+          strstr(line, "last_band=90 target=90 locked=1") != NULL,
+          "6.1 PROT_EXIT format and fields exact");
+    CHECK(test_logs_count_substr("pid=5002") == 0 &&
+          test_logs_count_substr("pid=5003") == 0 &&
+          test_logs_count_substr("pid=5004") == 0 &&
+          test_logs_count_substr("pid=5005") == 0,
+          "6.1 appex, demote, applied_remove, and recent self-kill suppressed");
+
+    /* Entry E2: same PID 5005 after >10s (simulated PID reuse) triggers PROT_EXIT */
+    memset(s_self_kills, 0, sizeof(s_self_kills));
+    jp_note_self_kill(5005, applied_mono_now() - 11);
+    applied_set_ex(5005, 90, 30);
+    a5 = applied_find(5005);
+    if (a5) {
+        applied_fill_identity(a5, "/var/containers/Bundle/Application/UUID/Reused.app/Reused",
+                              "bid:com.reused.app", 90, 0, "com.reused.app");
+        a5->seen = 0;
+    }
+    applied_prune();
+    CHECK(g_self.n_prot_gone == 2 && test_logs_count_substr("PROT_EXIT bid=com.reused.app pid=5005 ") == 1,
+          "6.1 same PID triggers PROT_EXIT again after >10s self-kill exemption expires");
+
+    /* 6.2 HEALTH 4 categories + 1/h rate limit */
+    test_logs_reset();
+    jp_health_reset_all();
+    atomic_store_explicit(&g_self.n_apm_drop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_apm_drop_unreported, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_self.n_io_fail, 0, memory_order_relaxed);
+
+    /* (a) apm_drop: fill 64 slots + push 3 overflow -> 0 logs in enqueue, 1 HEALTH line on drain */
+    pthread_mutex_lock(&s_appmon_mutex);
+    s_appmon_head = 0;
+    s_appmon_count = 0;
+    s_appmon_pipe_pending = 1; /* skip pipe write in unit test */
+    pthread_mutex_unlock(&s_appmon_mutex);
+    g_appmon_active = 1;
+    for (int i = 0; i < APPMON_RING_CAP + 3; i++) {
+        char bid[64];
+        snprintf(bid, sizeof(bid), "com.ring.app%d", i);
+        appmon_enqueue_event(bid, 6000 + i, JP_BKS_STATE_BG_RUNNING, 1000 + i);
+    }
+    CHECK(test_logs_count_substr("HEALTH ") == 0,
+          "6.2a apm_drop emits zero logs inside enqueue callback");
+    CHECK(atomic_load(&g_self.n_apm_drop) == 3, "6.2a g_self.n_apm_drop == 3");
+    (void)appmon_drain_events_ex(NULL, NULL);
+    CHECK(test_logs_count_substr("HEALTH cat=apm_drop drops=3 cap=64") == 1,
+          "6.2a appmon_drain_events_ex emits exact HEALTH cat=apm_drop drops=3 cap=64");
+    CHECK(test_logs_find_last("HEALTH cat=apm_drop", line, sizeof(line)), "6.2a capture apm_drop");
+    printf("  [6.2a] HEALTH apm_drop: %s\n", line);
+    g_appmon_active = 0;
+
+    /* (b) io_fail: inject rename failure via nonexistent target dir */
+    mkdir(CONFIG_DIR, 0755);
+    char io_tmp[512];
+    snprintf(io_tmp, sizeof(io_tmp), "%s/io_fail_test.tmp", CONFIG_DIR);
+    FILE *iof = jp_real_fopen(io_tmp, "w");
+    CHECK(iof != NULL, "6.2b open tmp file for jp_atomic_commit failure test");
+    if (iof) {
+        fputs("test\n", iof);
+        int crc = jp_atomic_commit(iof, io_tmp, "/tmp/jp_nonexistent_dir_20261224/state.txt");
+        CHECK(crc == -1, "6.2b jp_atomic_commit returns -1 on rename failure");
+    }
+    CHECK(atomic_load(&g_self.n_io_fail) == 1, "6.2b g_self.n_io_fail == 1");
+    CHECK(test_logs_count_substr("HEALTH cat=io_fail step=rename file=state.txt errno=") == 1,
+          "6.2b HEALTH cat=io_fail step=rename emitted");
+    CHECK(test_logs_find_last("HEALTH cat=io_fail", line, sizeof(line)), "6.2b capture io_fail");
+    printf("  [6.2b] HEALTH io_fail:  %s\n", line);
+
+    /* (c) e4_down */
+    jp_health_note_e4_down(FAST_MODE_PID1, FAST_MODE_LISTSCAN, "pid1_fail");
+    CHECK(test_logs_count_substr("HEALTH cat=e4_down from=pid1 to=listscan reason=pid1_fail") == 1,
+          "6.2c HEALTH cat=e4_down emitted");
+    CHECK(test_logs_find_last("HEALTH cat=e4_down", line, sizeof(line)), "6.2c capture e4_down");
+    printf("  [6.2c] HEALTH e4_down:  %s\n", line);
+
+    /* (d) clk_jump + 1/h rate limiting */
+    time_t w_base = make_local_wall(2026, 12, 24, 10, 0, 0);
+    self_init(0, 10000, w_base, NULL);
+    /* +50s jump must NOT trigger */
+    self_check_clock_jump(10010, w_base + 60);
+    CHECK(test_logs_count_substr("HEALTH cat=clk_jump") == 0,
+          "6.2d +50s clock drift does not trigger clk_jump");
+    /* +120s jump MUST trigger */
+    self_check_clock_jump(10020, w_base + 190);
+    CHECK(test_logs_count_substr("HEALTH cat=clk_jump delta_s=120") == 1,
+          "6.2d +120s clock jump triggers HEALTH cat=clk_jump delta_s=120");
+    CHECK(test_logs_find_last("HEALTH cat=clk_jump", line, sizeof(line)), "6.2d capture clk_jump");
+    printf("  [6.2d] HEALTH clk_jump: %s\n", line);
+
+    /* Second clk_jump within <3600s MUST be rate-limited */
+    self_check_clock_jump(10020 + 1800, w_base + 190 + 1800 + 180);
+    CHECK(test_logs_count_substr("HEALTH cat=clk_jump") == 1,
+          "6.2d second clk_jump within <3600s suppressed by 1/h rate limiter");
+    /* Third clk_jump after >=3600s MUST be allowed */
+    self_check_clock_jump(10020 + 3600, w_base + 190 + 1800 + 180 + 1800 + 240);
+    CHECK(test_logs_count_substr("HEALTH cat=clk_jump") == 2,
+          "6.2d clk_jump after +3600s allowed again (count==2)");
+    CHECK(test_logs_find_last("HEALTH cat=clk_jump", line, sizeof(line)), "6.2d capture 2nd clk_jump");
+    printf("  [6.2e] HEALTH clk_jump (+3600s): %s\n", line);
+
+    /* 6.3 START fingerprint */
+    test_logs_reset();
+    g_fast_mode = FAST_MODE_PID1;
+    g_nprotect = 2;
+    g_ndemote = 1;
+    g_nrestart_rules = 1;
+    g_pulse_cfg_file_absent = 0;
+    g_npulse_rules = 3;
+    g_pulse_rules[0].enabled = 1;
+    g_pulse_rules[1].enabled = 0;
+    g_pulse_rules[2].enabled = 1;
+    g_bgkill_cfg_file_absent = 0;
+    g_bgkill_master = 1;
+    g_nbgkill_rules = 2;
+    g_bgkill_rules[0].enabled = 1;
+    g_bgkill_rules[1].enabled = 0;
+    g_nold_targets = 3;
+    g_appmon_active = 1;
+    atomic_store_explicit(&g_locked, 0, memory_order_relaxed);
+    jp_log_start_fingerprint();
+    CHECK(test_logs_find_last("START ", line, sizeof(line)), "6.3 START fingerprint captured");
+    printf("  [6.3] START sample: %s\n", line);
+    CHECK(strstr(line, "fast_mode=pid1 rules=P2/D1/R1/U2/B1") != NULL,
+          "6.3 START includes fast_mode and P/D/R/U/B rule counts");
+    g_appmon_active = 0;
+
+    printf("[6] Layer 2 PROT_EXIT + HEALTH (4 cats + 1/h) + START fingerprint OK\n");
+}
+
+/* [7] Layer 3: app.log 32 KB real rotation + symlink guard + App source static anchors */
+static void test_layer3_applog_rotation_and_app_anchors(void) {
+    char tmp_dir[256];
+    char log_path[320];
+    char old_path[320];
+    char target_path[320];
+    snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/jp_applog_t_%d", (int)getpid());
+    snprintf(log_path, sizeof(log_path), "%s/app.log", tmp_dir);
+    snprintf(old_path, sizeof(old_path), "%s/app.log.1", tmp_dir);
+    snprintf(target_path, sizeof(target_path), "%s/sentinel.txt", tmp_dir);
+
+    mkdir(tmp_dir, 0755);
+    unlink(log_path);
+    unlink(old_path);
+    unlink(target_path);
+
+    /* 7.1 Normal append + CR/LF sanitization + timestamp format */
+    CHECK(jp_app_log_append_line(log_path, old_path, JP_APP_LOG_MAX_BYTES,
+                                 "APP_START ver=0.9.7\r\ninjected=1") == 0,
+          "7.1 normal append succeeds");
+    {
+        FILE *f = jp_real_fopen(log_path, "r");
+        CHECK(f != NULL, "7.1 open app.log for format verify");
+        char buf[600] = {0};
+        if (f) {
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            buf[n] = '\0';
+            fclose(f);
+        }
+        int nl_cnt = 0;
+        for (const char *p = buf; *p; p++) {
+            if (*p == '\n') nl_cnt++;
+        }
+        CHECK(nl_cnt == 1 && buf[4] == '-' && buf[7] == '-' && buf[10] == ' ' &&
+              buf[13] == ':' && buf[16] == ':' && buf[19] == ' ',
+              "7.1 timestamp YYYY-MM-DD HH:MM:SS and single line");
+        CHECK(strstr(buf, "APP_START ver=0.9.7  injected=1\n") != NULL,
+              "7.1 CR/LF sanitized to spaces");
+        printf("  [7.1] app.log line: %s", buf);
+    }
+
+    /* 7.2 First rotation past 32 KB */
+    char payload[220];
+    memset(payload, 'A', 180);
+    payload[180] = '\0';
+    for (int i = 0; i < 200; i++) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "ROT1 seq=%03d %s", i, payload);
+        CHECK(jp_app_log_append_line(log_path, old_path, JP_APP_LOG_MAX_BYTES, msg) == 0,
+              "7.2 append during 1st rotation");
+    }
+    struct stat st_cur, st_old;
+    CHECK(stat(old_path, &st_old) == 0 && stat(log_path, &st_cur) == 0,
+          "7.2 app.log.1 and new app.log both exist after >32KB");
+    CHECK(st_old.st_size >= (off_t)JP_APP_LOG_MAX_BYTES &&
+          st_old.st_size < (off_t)(JP_APP_LOG_MAX_BYTES + 512),
+          "7.2 app.log.1 size bounded near 32 KB");
+    CHECK(st_cur.st_size > 0 && st_cur.st_size < (off_t)JP_APP_LOG_MAX_BYTES,
+          "7.2 new app.log restarted under 32 KB");
+    printf("  [7.2] 1st rotation: app.log=%lld bytes, app.log.1=%lld bytes\n",
+           (long long)st_cur.st_size, (long long)st_old.st_size);
+
+    /* 7.3 Second rotation smoothly overwrites app.log.1 */
+    for (int i = 0; i < 220; i++) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "ROT2 seq=%03d %s", i, payload);
+        CHECK(jp_app_log_append_line(log_path, old_path, JP_APP_LOG_MAX_BYTES, msg) == 0,
+              "7.3 append during 2nd rotation");
+    }
+    struct stat st_cur2, st_old2;
+    CHECK(stat(old_path, &st_old2) == 0 && stat(log_path, &st_cur2) == 0,
+          "7.3 app.log.1 and app.log exist after 2nd rotation");
+    CHECK(st_old2.st_size >= (off_t)JP_APP_LOG_MAX_BYTES &&
+          st_old2.st_size < (off_t)(JP_APP_LOG_MAX_BYTES + 512) &&
+          st_cur2.st_size > 0 && st_cur2.st_size < (off_t)JP_APP_LOG_MAX_BYTES,
+          "7.3 2nd rotation keeps both files bounded within 32 KB window");
+    {
+        FILE *of = jp_real_fopen(old_path, "r");
+        char head[256] = {0};
+        if (of) {
+            size_t rd = fread(head, 1, sizeof(head) - 1, of);
+            head[rd] = '\0';
+            fclose(of);
+        }
+        CHECK(strstr(head, "ROT1 seq=000") == NULL,
+              "7.3 2nd rotation overwrote old app.log.1");
+    }
+    printf("  [7.3] 2nd rotation: app.log=%lld bytes, app.log.1=%lld bytes (total=%lld bytes)\n",
+           (long long)st_cur2.st_size, (long long)st_old2.st_size,
+           (long long)(st_cur2.st_size + st_old2.st_size));
+
+    /* 7.4 Symlink rejection */
+    unlink(log_path);
+    unlink(old_path);
+    {
+        FILE *sf = jp_real_fopen(target_path, "w");
+        if (sf) { fputs("UNTOUCHED\n", sf); fclose(sf); }
+        CHECK(symlink(target_path, log_path) == 0, "7.4 create symlink at app.log");
+        int s_rc = jp_app_log_append_line(log_path, old_path, JP_APP_LOG_MAX_BYTES, "ATTACK");
+        CHECK(s_rc == -1, "7.4 symlink app.log rejected with -1");
+        FILE *chk = jp_real_fopen(target_path, "r");
+        char sbuf[64] = {0};
+        if (chk) {
+            size_t rd = fread(sbuf, 1, sizeof(sbuf) - 1, chk);
+            sbuf[rd] = '\0';
+            fclose(chk);
+        }
+        CHECK(strcmp(sbuf, "UNTOUCHED\n") == 0, "7.4 symlink target untouched");
+        printf("  [7.4] symlink guard: rc=%d sentinel=%s", s_rc, sbuf);
+    }
+
+    unlink(log_path);
+    unlink(old_path);
+    unlink(target_path);
+    rmdir(tmp_dir);
+
+    /* 7.5 App source static anchors */
+    char *sv = read_repo_rel_file("src/app/JPSharedViews.m");
+    char *mm = read_repo_rel_file("src/app/JPModels.m");
+    char *mn = read_repo_rel_file("src/app/main.m");
+    char *dm = read_repo_rel_file("src/app/JPDaemonManager.m");
+    CHECK(sv && mm && mn && dm, "7.5 read App source files");
+    if (sv && mm && mn && dm) {
+        const char *af = strstr(sv, "attachFiles = @[");
+        CHECK(af != NULL && strstr(af, "kAppLogFile") != NULL &&
+              strstr(af, "@\"app.log\"") != NULL &&
+              strstr(af, "kAppLogOldFile") != NULL &&
+              strstr(af, "@\"app.log.1\"") != NULL,
+              "7.5 JPSharedViews.m attachFiles includes kAppLogFile/app.log & kAppLogOldFile/app.log.1");
+        CHECK(strstr(mn, "APP_START ver=") != NULL &&
+              strstr(mn, "DAEMON_OP op=probe_pid") != NULL,
+              "7.5 main.m logs APP_START and DAEMON_OP op=probe_pid");
+        CHECK(strstr(mm, "BANDS ok ") != NULL &&
+              strstr(mm, "BANDS timeout ") != NULL &&
+              strstr(mm, "CFG_SAVE fail ") != NULL,
+              "7.5 JPModels.m logs BANDS ok/timeout and CFG_SAVE fail");
+        CHECK(strstr(dm, "DAEMON_OP op=start") != NULL &&
+              strstr(dm, "DAEMON_OP op=stop") != NULL &&
+              strstr(dm, "SPAWN_ERR rc=") != NULL &&
+              strstr(dm, "SPAWN_PROBE persona_rc=") != NULL,
+              "7.5 JPDaemonManager.m logs DAEMON_OP start/stop and SPAWN_ERR/SPAWN_PROBE");
+    }
+    free(sv); free(mm); free(mn); free(dm);
+
+    printf("[7] Layer 3 app.log 32 KB rotation + symlink guard + App source anchors OK\n");
+}
+
 int main(void) {
     test_f1_config_stat_gate();
     test_f2_missing_config_preserve_and_logs();
     test_f3_locked_backoff();
     test_self_accounting_and_tsan();
     test_task_20261224_02_regressions();
+    test_layer2_prot_exit_health_and_start();
+    test_layer3_applog_rotation_and_app_anchors();
 
     unlink(CONFIG_PATH);
     unlink(FLAG_PATH);

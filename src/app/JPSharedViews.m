@@ -2053,6 +2053,7 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
             ok = [outContent writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:&err];
         }
         if (!ok) {
+            JPAppLog(@"CFG_SAVE fail file=config.txt_loglevel code=%ld", (long)err.code);
             self.logLevel = oldLevel;
             [self updateLevelMenu];
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"保存失败"
@@ -2260,7 +2261,9 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
             @[kPulseConfig,          @"pulse.txt"],
             @[kPulseState,           @"pulse.state"],
             @[kBgKillConfig,         @"bgkill.txt"],
-            @[kDiagConfig,           @"diag.txt"]   /* DIAG2 */
+            @[kDiagConfig,           @"diag.txt"],   /* DIAG2 */
+            @[kAppLogFile,           @"app.log"],
+            @[kAppLogOldFile,        @"app.log.1"]
         ];
 
         for (NSArray<NSString *> *pair in attachFiles) {
