@@ -1021,11 +1021,138 @@ static void test_self_accounting_and_tsan(void) {
     printf("[4] SELF hourly accounting + DIAG_OFF + B49 boundary split + TSan concurrency OK\n");
 }
 
+/* [5] task-20261224-02 regressions: should_stop_fast, mempressure_round hoisting, MAX_RULES WARN, jp_sanitize_pipe */
+static void test_task_20261224_02_regressions(void) {
+    /* 5.1 should_stop_fast(): zero fopen(CONFIG_PATH), honors g_config_stop_requested & FLAG_PATH */
+    reset_config_test_env();
+    write_file_atomic(FLAG_PATH, "run\n");
+    write_file_atomic(CONFIG_PATH, "protect bid:com.tencent.xin 90\n");
+    int changed = -1;
+    CHECK(load_config(&changed) == 0 && changed == 1, "5.1 initial load_config succeeds");
+    int fopens_before = g_test_cfg_fopen_count;
+    CHECK(should_stop_fast() == 0, "5.1 should_stop_fast returns 0 when running");
+    CHECK(g_test_cfg_fopen_count == fopens_before, "5.1 should_stop_fast does zero fopen(CONFIG_PATH)");
+
+    /* Even if config.txt on disk changes to stop, should_stop_fast does NOT stat/fopen CONFIG_PATH */
+    write_file_atomic(CONFIG_PATH, "stop\n");
+    CHECK(should_stop_fast() == 0, "5.1 should_stop_fast skips disk stat/fopen on CONFIG_PATH");
+    CHECK(g_test_cfg_fopen_count == fopens_before, "5.1 should_stop_fast still zero fopen(CONFIG_PATH)");
+
+    /* Once load_config consumes CONFIG_PATH, g_config_stop_requested flips to 1 and should_stop_fast returns 1 */
+    CHECK(load_config(&changed) == 0 && changed == 1 && g_config_stop_requested == 1,
+          "5.1 load_config updates g_config_stop_requested from disk");
+    CHECK(should_stop_fast() == 1, "5.1 should_stop_fast returns 1 when g_config_stop_requested==1");
+
+    g_config_stop_requested = 0;
+    CHECK(should_stop_fast() == 0, "5.1 should_stop_fast returns 0 again when flag cleared");
+    unlink(FLAG_PATH);
+    CHECK(should_stop_fast() == 1, "5.1 should_stop_fast returns 1 when FLAG_PATH deleted");
+
+    /* 5.2 Static source check: mempressure_round has no *_load_config; main() calls all 3 */
+    char *jsrc = read_jetpilotd_source();
+    CHECK(jsrc != NULL, "5.2 read src/jetpilotd.c");
+    if (jsrc) {
+        const char *mp_beg = strstr(jsrc, "static void mempressure_round(");
+        const char *mp_end = mp_beg ? strstr(mp_beg, "\n}\n") : NULL;
+        CHECK(mp_beg != NULL && mp_end != NULL, "5.2 locate mempressure_round body");
+        if (mp_beg && mp_end) {
+            size_t mlen = (size_t)(mp_end - mp_beg);
+            char *mp_body = (char *)malloc(mlen + 1);
+            CHECK(mp_body != NULL, "5.2 alloc mp_body");
+            if (mp_body) {
+                memcpy(mp_body, mp_beg, mlen);
+                mp_body[mlen] = '\0';
+                CHECK(strstr(mp_body, "restart_load_config(") == NULL,
+                      "5.2 mempressure_round no longer calls restart_load_config()");
+                CHECK(strstr(mp_body, "pulse_load_config(") == NULL,
+                      "5.2 mempressure_round no longer calls pulse_load_config()");
+                CHECK(strstr(mp_body, "bgkill_load_config(") == NULL,
+                      "5.2 mempressure_round no longer calls bgkill_load_config()");
+                free(mp_body);
+            }
+        }
+        const char *m_beg = strstr(jsrc, "int main(");
+        CHECK(m_beg != NULL, "5.2 locate main()");
+        if (m_beg) {
+            CHECK(strstr(m_beg, "while (!should_stop_fast())") != NULL,
+                  "5.2 main() loop uses should_stop_fast()");
+            CHECK(strstr(m_beg, "restart_load_config();") != NULL &&
+                  strstr(m_beg, "pulse_load_config();") != NULL &&
+                  strstr(m_beg, "bgkill_load_config();") != NULL,
+                  "5.2 main() calls restart_load_config, pulse_load_config, bgkill_load_config");
+        }
+        free(jsrc);
+    }
+
+    /* 5.3 load_config() exceeding MAX_RULES emits JP_WARN for overflow rules */
+    reset_config_test_env();
+    write_file_atomic(FLAG_PATH, "run\n");
+    jp_loglevel_set(JP_LOG_WARN);
+    {
+        char cfg_buf[8192];
+        size_t pos = 0;
+        pos += (size_t)snprintf(cfg_buf + pos, sizeof(cfg_buf) - pos, "loglevel warning\n");
+        for (int i = 1; i <= MAX_RULES + 2; i++) {
+            pos += (size_t)snprintf(cfg_buf + pos, sizeof(cfg_buf) - pos,
+                                    "protect bid:com.test.prot%02d 90\n", i);
+        }
+        for (int i = 1; i <= MAX_RULES + 2; i++) {
+            pos += (size_t)snprintf(cfg_buf + pos, sizeof(cfg_buf) - pos,
+                                    "demote bid:com.test.demo%02d 20\n", i);
+        }
+        write_file_atomic(CONFIG_PATH, cfg_buf);
+    }
+    test_logs_reset();
+    changed = -1;
+    CHECK(load_config(&changed) == 0 && changed == 1, "5.3 overflow config loads cleanly");
+    CHECK(g_nprotect == MAX_RULES && g_ndemote == MAX_RULES,
+          "5.3 load_config caps protect and demote at MAX_RULES (32)");
+    CHECK(test_logs_count_substr("protect rule ignored") == 2,
+          "5.3 load_config logs 2 JP_WARN for overflow protect rules");
+    CHECK(test_logs_count_substr("demote rule ignored") == 2,
+          "5.3 load_config logs 2 JP_WARN for overflow demote rules");
+
+    /* 5.4 jp_sanitize_pipe(): replaces '|', '\n', '\r', handles NULL and truncation safely */
+    {
+        char out[64];
+        jp_sanitize_pipe(out, sizeof(out), "com.foo|bar\nbaz\rqux");
+        CHECK(strcmp(out, "com.foo/bar baz qux") == 0,
+              "5.4 jp_sanitize_pipe replaces | with / and CR/LF with space");
+        CHECK(strchr(out, '|') == NULL && strchr(out, '\n') == NULL && strchr(out, '\r') == NULL,
+              "5.4 sanitized output has no delimiter or newline");
+
+        char line[256];
+        snprintf(line, sizeof(line), "%s|%s|%d", out, out, 123);
+        int pipes = 0;
+        for (const char *p = line; *p; p++) {
+            if (*p == '|') pipes++;
+        }
+        CHECK(pipes == 2, "5.4 sanitized fields preserve exact pipe column count");
+
+        jp_sanitize_pipe(out, sizeof(out), NULL);
+        CHECK(out[0] == '\0', "5.4 jp_sanitize_pipe(NULL) writes empty string");
+
+        char tiny[5];
+        memset(tiny, 'X', sizeof(tiny));
+        jp_sanitize_pipe(tiny, sizeof(tiny), "a|b|c|d");
+        CHECK(strcmp(tiny, "a/b/") == 0 && tiny[4] == '\0',
+              "5.4 jp_sanitize_pipe truncates safely with NUL terminator");
+
+        /* Zero-size / NULL dst must be safe no-ops */
+        jp_sanitize_pipe(NULL, 10, "abc");
+        jp_sanitize_pipe(tiny, 0, "abc");
+        CHECK(strcmp(tiny, "a/b/") == 0, "5.4 dst_sz==0 leaves buffer untouched");
+    }
+
+    printf("[5] task-20261224-02 should_stop_fast / mempressure_round / MAX_RULES / jp_sanitize_pipe OK\n");
+}
+
 int main(void) {
     test_f1_config_stat_gate();
     test_f2_missing_config_preserve_and_logs();
     test_f3_locked_backoff();
     test_self_accounting_and_tsan();
+    test_task_20261224_02_regressions();
 
     unlink(CONFIG_PATH);
     unlink(FLAG_PATH);

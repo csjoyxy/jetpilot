@@ -109,6 +109,16 @@ static int                g_mock_freeze_rc = 0;
 static int                g_mock_freeze_errno = 0;
 static int                g_mock_setprio_rc = 0;
 static int                g_mock_setprio_errno = 0;
+static int                g_mock_memlimit_enabled = 0;
+static int                g_mock_memlimit_get_rc = 0;
+static int                g_mock_memlimit_get_errno = 0;
+static int                g_mock_memlimit_get_set_errno = 1;
+static int                g_mock_memlimit_get_calls = 0;
+static int                g_mock_memlimit_set_rc = 0;
+static int                g_mock_memlimit_set_errno = 0;
+static int                g_mock_memlimit_set_set_errno = 1;
+static int                g_mock_memlimit_set_calls = 0;
+static memorystatus_memlimit_properties_t g_mock_memlimit_props = {0};
 
 static void mock_clear_procs(void) {
     memset(g_mock_procs, 0, sizeof(g_mock_procs));
@@ -259,6 +269,32 @@ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
         }
         return 0;
     }
+    if (g_mock_memlimit_enabled && command == MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES) {
+        g_mock_memlimit_get_calls++;
+        if (g_mock_memlimit_get_rc != 0) {
+            if (g_mock_memlimit_get_set_errno) {
+                errno = g_mock_memlimit_get_errno;
+            }
+            return g_mock_memlimit_get_rc;
+        }
+        if (buffer && buffersize >= sizeof(memorystatus_memlimit_properties_t)) {
+            memcpy(buffer, &g_mock_memlimit_props, sizeof(memorystatus_memlimit_properties_t));
+        }
+        return 0;
+    }
+    if (g_mock_memlimit_enabled && command == MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES) {
+        g_mock_memlimit_set_calls++;
+        if (g_mock_memlimit_set_rc != 0) {
+            if (g_mock_memlimit_set_set_errno) {
+                errno = g_mock_memlimit_set_errno;
+            }
+            return g_mock_memlimit_set_rc;
+        }
+        if (buffer && buffersize >= sizeof(memorystatus_memlimit_properties_t)) {
+            memcpy(&g_mock_memlimit_props, buffer, sizeof(memorystatus_memlimit_properties_t));
+        }
+        return 0;
+    }
     errno = ENOSYS;
     return -1;
 }
@@ -392,6 +428,17 @@ static void reset_env(void) {
     mock_clear_freeze_calls();
     g_mock_setprio_rc = 0;
     g_mock_setprio_errno = 0;
+    g_mock_memlimit_enabled = 0;
+    g_mock_memlimit_get_rc = 0;
+    g_mock_memlimit_get_errno = 0;
+    g_mock_memlimit_get_set_errno = 1;
+    g_mock_memlimit_get_calls = 0;
+    g_mock_memlimit_set_rc = 0;
+    g_mock_memlimit_set_errno = 0;
+    g_mock_memlimit_set_set_errno = 1;
+    g_mock_memlimit_set_calls = 0;
+    memset(&g_mock_memlimit_props, 0, sizeof(g_mock_memlimit_props));
+    atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
     g_set_fail_total = 0;
     g_last_err_no = 0;
     g_last_err_text[0] = '\0';
@@ -1417,6 +1464,226 @@ static void test_v096_m2_set_priority(void) {
     printf("[6] v0.9.6 M2 set_priority ESRCH vs EPERM OK\n");
 }
 
+/* [7] task-20261224-02 regressions: PULSE_SKIP_CTRL DIAG_BASIC gate, memlimit errno=0/ESRCH/EPERM, _Atomic TSan */
+typedef struct {
+    _Atomic int stop;
+    _Atomic int saw_stop_flag;
+    _Atomic int reads;
+} tsan_atomic_probe_t;
+
+static void *tsan_atomic_reader_fn(void *arg) {
+    tsan_atomic_probe_t *p = (tsan_atomic_probe_t *)arg;
+    int iter = 0;
+    while (!atomic_load_explicit(&p->stop, memory_order_acquire)) {
+        int lvl = jp_loglevel_now();
+        (void)lvl;
+        JPLOG(JP_DEBUG, "TSAN_ATOMIC_PROBE iter=%d", iter);
+        if (jp_pulse_stop_requested()) {
+            atomic_store_explicit(&p->saw_stop_flag, 1, memory_order_relaxed);
+        }
+        atomic_fetch_add_explicit(&p->reads, 1, memory_order_relaxed);
+        iter++;
+    }
+    return NULL;
+}
+
+static void test_task_20261224_02_regressions(void) {
+    /* 7.1 PULSE_SKIP_CTRL DIAG_BASIC gate on cooldown_hit & daymax_hit */
+    reset_env();
+    {
+        const char *app_dir = "/var/containers/Bundle/Application/CTRLG/CtrlGate.app";
+        const char *app_bin = "/var/containers/Bundle/Application/CTRLG/CtrlGate.app/CtrlGate";
+        const char *bid = "com.test.ctrlgate";
+        seed_bid_cache(app_dir, bid);
+        mock_set_proc(6301, 30, 0, app_bin, 400, 1700000100, 10, 63001);
+
+        pulse_rule_t rule;
+        memset(&rule, 0, sizeof(rule));
+        rst_str_copy(rule.bid, sizeof(rule.bid), bid);
+        rule.enabled = 1;
+        rule.target_mb = 200;
+        rule.n_min = 30;
+        rule.daymax = 5;
+        rule.delay_s = 5;
+
+        pulse_app_state_t st;
+        memset(&st, 0, sizeof(st));
+        rst_str_copy(st.bid, sizeof(st.bid), bid);
+        pulse_get_local_date_str(st.day_date, sizeof(st.day_date));
+        st.tracked_pid = 6301;
+        st.in_bg = 1;
+        time_t now_mono = 60000;
+        st.bg_start_mono = now_mono - 10;
+        st.last_fg_seen_mono = now_mono - 10;
+        st.first_bg_seen_mono = now_mono - 10;
+
+        /* Subcase A: cooldown_hit */
+        st.last_pulse_mono = now_mono - 60;
+        st.day_count = 1;
+        uint64_t fp = 0;
+        int skip_ctrl = -1;
+
+        atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
+        CHECK(pulse_check_candidate(&rule, &st, 6301, 30, app_bin, now_mono, &fp, &skip_ctrl) == 0 &&
+              skip_ctrl == 0,
+              "7.1a cooldown_hit under DIAG_OFF sets skip_ctrl==0");
+
+        atomic_store_explicit(&g_diag_level, DIAG_BASIC, memory_order_release);
+        skip_ctrl = -1;
+        CHECK(pulse_check_candidate(&rule, &st, 6301, 30, app_bin, now_mono, &fp, &skip_ctrl) == 0 &&
+              skip_ctrl == 1,
+              "7.1a cooldown_hit under DIAG_BASIC sets skip_ctrl==1");
+
+        atomic_store_explicit(&g_diag_level, DIAG_DETAILED, memory_order_release);
+        skip_ctrl = -1;
+        CHECK(pulse_check_candidate(&rule, &st, 6301, 30, app_bin, now_mono, &fp, &skip_ctrl) == 0 &&
+              skip_ctrl == 1,
+              "7.1a cooldown_hit under DIAG_DETAILED sets skip_ctrl==1");
+
+        /* Subcase B: daymax_hit */
+        st.last_pulse_mono = 0;
+        st.day_count = rule.daymax;
+
+        atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
+        skip_ctrl = -1;
+        CHECK(pulse_check_candidate(&rule, &st, 6301, 30, app_bin, now_mono, &fp, &skip_ctrl) == 0 &&
+              skip_ctrl == 0,
+              "7.1b daymax_hit under DIAG_OFF sets skip_ctrl==0");
+
+        atomic_store_explicit(&g_diag_level, DIAG_BASIC, memory_order_release);
+        skip_ctrl = -1;
+        CHECK(pulse_check_candidate(&rule, &st, 6301, 30, app_bin, now_mono, &fp, &skip_ctrl) == 0 &&
+              skip_ctrl == 1,
+              "7.1b daymax_hit under DIAG_BASIC sets skip_ctrl==1");
+
+        atomic_store_explicit(&g_diag_level, DIAG_DETAILED, memory_order_release);
+        skip_ctrl = -1;
+        CHECK(pulse_check_candidate(&rule, &st, 6301, 30, app_bin, now_mono, &fp, &skip_ctrl) == 0 &&
+              skip_ctrl == 1,
+              "7.1b daymax_hit under DIAG_DETAILED sets skip_ctrl==1");
+
+        atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
+    }
+
+    /* 7.2 pulse_get/set_memlimit_props errno=0 & ESRCH/EPERM + pulse_do_restore early abort */
+    reset_env();
+    {
+        g_mock_memlimit_enabled = 1;
+        memorystatus_memlimit_properties_t props;
+        memset(&props, 0, sizeof(props));
+
+        /* Stale errno=ENOENT + failure without setting errno -> returns EIO (not ENOENT, not -1) */
+        g_mock_memlimit_get_rc = -1;
+        g_mock_memlimit_get_set_errno = 0;
+        errno = ENOENT;
+        int rc_get_stale = pulse_get_memlimit_props(6401, &props);
+        CHECK(rc_get_stale == EIO, "7.2 get_memlimit_props clears stale errno and returns EIO");
+
+        g_mock_memlimit_set_rc = -1;
+        g_mock_memlimit_set_set_errno = 0;
+        errno = ENOENT;
+        int rc_set_stale = pulse_set_memlimit_props(6401, &props);
+        CHECK(rc_set_stale == EIO, "7.2 set_memlimit_props clears stale errno and returns EIO");
+
+        /* Exact ESRCH & EPERM propagation */
+        g_mock_memlimit_get_set_errno = 1;
+        g_mock_memlimit_get_errno = ESRCH;
+        CHECK(pulse_get_memlimit_props(6401, &props) == ESRCH, "7.2 get_memlimit_props returns ESRCH");
+        g_mock_memlimit_get_errno = EPERM;
+        CHECK(pulse_get_memlimit_props(6401, &props) == EPERM, "7.2 get_memlimit_props returns EPERM");
+
+        g_mock_memlimit_set_set_errno = 1;
+        g_mock_memlimit_set_errno = ESRCH;
+        CHECK(pulse_set_memlimit_props(6401, &props) == ESRCH, "7.2 set_memlimit_props returns ESRCH");
+        g_mock_memlimit_set_errno = EPERM;
+        CHECK(pulse_set_memlimit_props(6401, &props) == EPERM, "7.2 set_memlimit_props returns EPERM");
+
+        /* pulse_do_restore() retry path: ESRCH and EPERM abort on attempt 0 (calls == 1) */
+        const char *app_dir = "/var/containers/Bundle/Application/RSTMEM/RstMem.app";
+        const char *app_bin = "/var/containers/Bundle/Application/RSTMEM/RstMem.app/RstMem";
+        const char *bid = "com.test.rstmem";
+        seed_bid_cache(app_dir, bid);
+        mock_set_proc(6401, 30, 0, app_bin, 200, 1700000200, 20, 64001);
+        g_mock_memlimit_props.memlimit_active = 2048;
+        g_mock_memlimit_props.memlimit_active_attr = 0;
+        g_mock_memlimit_props.memlimit_inactive = 500;
+        g_mock_memlimit_props.memlimit_inactive_attr = 0;
+        g_mock_memlimit_get_rc = 0;
+        g_mock_memlimit_get_errno = 0;
+
+        /* ESRCH on set inside retry loop -> stops immediately (set_calls == 1) */
+        test_logs_reset();
+        jp_loglevel_set(JP_LOG_INFO);
+        g_mock_memlimit_set_rc = -1;
+        g_mock_memlimit_set_set_errno = 1;
+        g_mock_memlimit_set_errno = ESRCH;
+        g_mock_memlimit_set_calls = 0;
+        char verdict[64] = {0};
+        int r1 = pulse_do_restore(6401, bid, verdict, sizeof(verdict));
+        CHECK(r1 == 1 && strcmp(verdict, "RESTORE_FAILED") == 0,
+              "7.2 pulse_do_restore ESRCH returns RESTORE_FAILED");
+        CHECK(g_mock_memlimit_set_calls == 1,
+              "7.2 pulse_do_restore ESRCH breaks immediately after 1 attempt");
+        char exp_esrch[64];
+        snprintf(exp_esrch, sizeof(exp_esrch), "err=%d(esrch)", ESRCH);
+        CHECK(test_logs_count_substr(exp_esrch) == 1,
+              "7.2 pulse_do_restore ESRCH logs err=ESRCH(esrch)");
+
+        /* EPERM on set inside retry loop -> stops immediately (set_calls == 1) & logs at JP_WARN */
+        test_logs_reset();
+        jp_loglevel_set(JP_LOG_WARN);
+        g_mock_memlimit_set_rc = -1;
+        g_mock_memlimit_set_set_errno = 1;
+        g_mock_memlimit_set_errno = EPERM;
+        g_mock_memlimit_set_calls = 0;
+        verdict[0] = '\0';
+        int r2 = pulse_do_restore(6401, bid, verdict, sizeof(verdict));
+        CHECK(r2 == 1 && strcmp(verdict, "RESTORE_FAILED") == 0,
+              "7.2 pulse_do_restore EPERM returns RESTORE_FAILED");
+        CHECK(g_mock_memlimit_set_calls == 1,
+              "7.2 pulse_do_restore EPERM breaks immediately after 1 attempt");
+        char exp_eperm[64];
+        snprintf(exp_eperm, sizeof(exp_eperm), "err=%d(eperm)", EPERM);
+        CHECK(test_logs_count_substr("RESTORE_FAILED app=com.test.rstmem pid=6401 reason=retry") == 1 &&
+              test_logs_count_substr(exp_eperm) == 1,
+              "7.2 pulse_do_restore EPERM logs JP_WARN diagnostic with err=EPERM(eperm)");
+
+        g_mock_memlimit_enabled = 0;
+        jp_loglevel_set(JP_LOG_INFO);
+    }
+
+    /* 7.3 TSan concurrency test for _Atomic g_loglevel & g_pulse_stop_requested */
+    reset_env();
+    {
+        tsan_atomic_probe_t probe = { .stop = 0, .saw_stop_flag = 0, .reads = 0 };
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, tsan_atomic_reader_fn, &probe) == 0,
+              "7.3 spawn atomic reader thread");
+        const int lvls[4] = { JP_LOG_OFF, JP_LOG_WARN, JP_LOG_INFO, JP_LOG_DEBUG };
+        for (int i = 0; i < 2000; i++) {
+            jp_loglevel_set(lvls[i & 3]);
+            atomic_store_explicit(&g_pulse_stop_requested, (i & 1), memory_order_release);
+            if ((i % 200) == 0) {
+                struct timespec ts = { 0, 50000L };
+                nanosleep(&ts, NULL);
+            }
+        }
+        atomic_store_explicit(&g_pulse_stop_requested, 1, memory_order_release);
+        struct timespec ts_fin = { 0, 200000L };
+        nanosleep(&ts_fin, NULL);
+        atomic_store_explicit(&probe.stop, 1, memory_order_release);
+        pthread_join(th, NULL);
+        CHECK(atomic_load_explicit(&probe.reads, memory_order_relaxed) > 0,
+              "7.3 concurrent reader performed atomic reads");
+        CHECK(atomic_load_explicit(&probe.saw_stop_flag, memory_order_relaxed) == 1,
+              "7.3 concurrent reader observed g_pulse_stop_requested==1");
+        atomic_store_explicit(&g_pulse_stop_requested, 0, memory_order_release);
+        jp_loglevel_set(JP_LOG_INFO);
+    }
+
+    printf("[7] task-20261224-02 PULSE_SKIP_CTRL DIAG gate, memlimit errno/ESRCH/EPERM, _Atomic TSan OK\n");
+}
+
 int main(void) {
     test_item1_post_restore_yield();
     test_item2_daytime_wake_and_scan();
@@ -1424,6 +1691,7 @@ int main(void) {
     test_optb_bgkill_nofreeze();
     test_v095_source_anchors();
     test_v096_m2_set_priority();
+    test_task_20261224_02_regressions();
 
     unlink(CONFIG_PATH);
     unlink(BGKILL_CONFIG_PATH);

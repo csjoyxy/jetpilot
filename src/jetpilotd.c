@@ -276,7 +276,13 @@ enum {
 #define JP_LOGLEVEL_AUTO_FALLBACK_SEC (24 * 3600)
 #define JP_DIAG_AUTO_FALLBACK_SEC     (24 * 3600)
 
-static int    g_loglevel = JP_LOG_INFO;
+static _Atomic int g_loglevel = JP_LOG_INFO;
+static inline int jp_loglevel_now(void) {
+    return atomic_load_explicit(&g_loglevel, memory_order_relaxed);
+}
+static inline void jp_loglevel_set(int lvl) {
+    atomic_store_explicit(&g_loglevel, lvl, memory_order_relaxed);
+}
 static time_t g_loglevel_debug_since = 0;   /* debug 挂钟计时起点，0 = 非 debug 计时态 */
 static int    g_loglevel_auto_fallback = 0; /* 1 = 当前由 debug 满 24h 自动回落为 info */
 static const char *loglevel_to_str(int lvl) {
@@ -337,7 +343,8 @@ static int jp_secure_fd_check(int fd, mode_t mode) {
 
 static void jp_log_write(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define JPLOG(lvl, fmt, ...) do { \
-    if (g_loglevel != JP_LOG_OFF && (lvl) <= g_loglevel) { \
+    int _jp_lvl = jp_loglevel_now(); \
+    if (_jp_lvl != JP_LOG_OFF && (lvl) <= _jp_lvl) { \
         jp_log_write((fmt), ##__VA_ARGS__); \
     } \
 } while (0)
@@ -1722,7 +1729,7 @@ static int parse_loglevel_str(const char *frag) {
 }
 
 static void init_loglevel(void) {
-    g_loglevel = JP_LOG_INFO;
+    jp_loglevel_set(JP_LOG_INFO);
     FILE *f = fopen(CONFIG_PATH, "r");
     if (!f) return;
     char line[512];
@@ -1733,11 +1740,11 @@ static void init_loglevel(void) {
         char verb[32], frag[256];
         int n = sscanf(p, "%31s %255s", verb, frag);
         if (n >= 2 && strcmp(verb, "loglevel") == 0) {
-            g_loglevel = parse_loglevel_str(frag);
+            jp_loglevel_set(parse_loglevel_str(frag));
         }
     }
     fclose(f);
-    if (g_loglevel == JP_LOG_DEBUG) {
+    if (jp_loglevel_now() == JP_LOG_DEBUG) {
         struct stat st;
         time_t now_wall = time(NULL);
         if (stat(CONFIG_PATH, &st) == 0 &&
@@ -1746,7 +1753,7 @@ static void init_loglevel(void) {
             (now_wall - st.st_mtimespec.tv_sec) >= JP_LOGLEVEL_AUTO_FALLBACK_SEC) {
             /* 启动时旧 config.txt 里的 debug 已超 24h：启动首行即按 info 过滤，
              * 正式回落标记与 LOGLVL 留痕由主循环首轮 load_config() 统一落地。 */
-            g_loglevel = JP_LOG_INFO;
+            jp_loglevel_set(JP_LOG_INFO);
         }
     }
 }
@@ -1891,7 +1898,12 @@ static int load_config(int *changed_out) {
         const char *verb = tokens[0];
         const char *frag = tokens[1];
         int is_bid = (strncmp(frag, "bid:", 4) == 0);
-        if (strcmp(verb, "protect") == 0 && new_nprotect < MAX_RULES) {
+        if (strcmp(verb, "protect") == 0) {
+            if (new_nprotect >= MAX_RULES) {
+                JPLOG(JP_WARN, "CFG   protect rule ignored (exceeds MAX_RULES=%d) line=%d frag=%s",
+                      MAX_RULES, line_no, frag);
+                continue;
+            }
             int band = 0;
             int has_band = 0;
             int main_only = 0;
@@ -1927,7 +1939,12 @@ static int load_config(int *changed_out) {
             new_protect[new_nprotect].main_only = main_only;
             if (is_bid) new_has_bid = 1;
             new_nprotect++;
-        } else if (strcmp(verb, "demote") == 0 && new_ndemote < MAX_RULES) {
+        } else if (strcmp(verb, "demote") == 0) {
+            if (new_ndemote >= MAX_RULES) {
+                JPLOG(JP_WARN, "CFG   demote rule ignored (exceeds MAX_RULES=%d) line=%d frag=%s",
+                      MAX_RULES, line_no, frag);
+                continue;
+            }
             int band = BAND_BACKGROUND;                              /* 默认后台档 */
             if (ntokens >= 3) {
                 errno = 0;
@@ -2008,25 +2025,25 @@ static int load_config(int *changed_out) {
             time_t since = s_config_stamp.mtimespec.tv_sec;
             if (since <= 0 || since > now_wall) since = now_wall;
             if (now_wall - since >= JP_LOGLEVEL_AUTO_FALLBACK_SEC) {
-                g_loglevel = JP_LOG_INFO;
+                jp_loglevel_set(JP_LOG_INFO);
                 g_loglevel_debug_since = 0;
                 g_loglevel_auto_fallback = 1;
                 JPLOG(JP_INFO, "LOGLVL debug->info reason=auto_fallback_24h");
             } else {
-                g_loglevel = JP_LOG_DEBUG;
+                jp_loglevel_set(JP_LOG_DEBUG);
                 g_loglevel_debug_since = since;
                 g_loglevel_auto_fallback = 0;
             }
         } else if (g_loglevel_auto_fallback) {
             if (!rules_changed) {
                 /* 仅重写 loglevel（规则未变）视为用户在日志页显式重选 Debug，开启新一轮 24h */
-                g_loglevel = JP_LOG_DEBUG;
+                jp_loglevel_set(JP_LOG_DEBUG);
                 g_loglevel_debug_since = now_wall;
                 g_loglevel_auto_fallback = 0;
                 JPLOG(JP_INFO, "LOGLVL info->debug");
             }
             /* 仅修改保护/降级规则时保持 info 自动回落态，不误重启 debug */
-        } else if (g_loglevel == JP_LOG_DEBUG) {
+        } else if (jp_loglevel_now() == JP_LOG_DEBUG) {
             if (!rules_changed) {
                 /* 显式重新选择 Debug：刷新 24h 计时；仅改规则时保留原计时起点不顺延 */
                 g_loglevel_debug_since = now_wall;
@@ -2034,22 +2051,23 @@ static int load_config(int *changed_out) {
                 g_loglevel_debug_since = now_wall;
             }
         } else {
-            int old_lvl = g_loglevel;
-            g_loglevel = JP_LOG_DEBUG;
+            int old_lvl = jp_loglevel_now();
+            jp_loglevel_set(JP_LOG_DEBUG);
             g_loglevel_debug_since = now_wall;
             g_loglevel_auto_fallback = 0;
             if (old_lvl != JP_LOG_OFF) {
-                JPLOG(JP_INFO, "LOGLVL %s->%s", loglevel_to_str(old_lvl), loglevel_to_str(g_loglevel));
+                JPLOG(JP_INFO, "LOGLVL %s->%s", loglevel_to_str(old_lvl), loglevel_to_str(jp_loglevel_now()));
             }
         }
     } else {
         g_loglevel_debug_since = 0;
         g_loglevel_auto_fallback = 0;
-        if (parsed_loglevel != g_loglevel) {
-            int old_lvl = g_loglevel;
-            g_loglevel = parsed_loglevel;
-            if (old_lvl != JP_LOG_OFF && g_loglevel != JP_LOG_OFF) {
-                JPLOG(JP_INFO, "LOGLVL %s->%s", loglevel_to_str(old_lvl), loglevel_to_str(g_loglevel));
+        int cur_lvl = jp_loglevel_now();
+        if (parsed_loglevel != cur_lvl) {
+            int old_lvl = cur_lvl;
+            jp_loglevel_set(parsed_loglevel);
+            if (old_lvl != JP_LOG_OFF && parsed_loglevel != JP_LOG_OFF) {
+                JPLOG(JP_INFO, "LOGLVL %s->%s", loglevel_to_str(old_lvl), loglevel_to_str(parsed_loglevel));
             }
         }
     }
@@ -2063,7 +2081,7 @@ static int load_config(int *changed_out) {
 
 /* v0.9.3: loglevel debug 满 24h 自动回落为 info（仅改内存生效态，不回写用户 config.txt） */
 static int loglevel_auto_fallback_check(time_t now_wall) {
-    if (g_loglevel != JP_LOG_DEBUG) return 0;
+    if (jp_loglevel_now() != JP_LOG_DEBUG) return 0;
     if (g_loglevel_debug_since <= 0) {
         g_loglevel_debug_since = now_wall;
         return 0;
@@ -2074,7 +2092,7 @@ static int loglevel_auto_fallback_check(time_t now_wall) {
         return 0;
     }
     if (now_wall - g_loglevel_debug_since >= JP_LOGLEVEL_AUTO_FALLBACK_SEC) {
-        g_loglevel = JP_LOG_INFO;
+        jp_loglevel_set(JP_LOG_INFO);
         g_loglevel_debug_since = 0;
         g_loglevel_auto_fallback = 1;
         JPLOG(JP_INFO, "LOGLVL debug->info reason=auto_fallback_24h");
@@ -2084,18 +2102,29 @@ static int loglevel_auto_fallback_check(time_t now_wall) {
 }
 
 static volatile sig_atomic_t g_got_sigterm = 0;
-static volatile sig_atomic_t g_pulse_stop_requested = 0;
+static _Atomic int g_pulse_stop_requested = 0;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2,
+               "g_pulse_stop_requested must be lock-free for signal safety");
+
+static inline int jp_pulse_stop_requested(void) {
+    return atomic_load_explicit(&g_pulse_stop_requested, memory_order_acquire);
+}
 
 static void sigterm_handler(int sig) {
     (void)sig;
     g_got_sigterm = 1;
-    g_pulse_stop_requested = 1;
+    atomic_store_explicit(&g_pulse_stop_requested, 1, memory_order_relaxed);
 }
 
-static int should_stop(void) {
+static int should_stop_fast(void) {
     if (g_got_sigterm) return 1;
     if (access(FLAG_PATH, F_OK) != 0) return 1;  /* 标记文件被删 */
     if (g_config_stop_requested) return 1;
+    return 0;
+}
+
+static int should_stop(void) {
+    if (should_stop_fast()) return 1;
     if (jp_file_stamp_matches_disk(CONFIG_PATH, &s_config_stamp)) {
         return 0; /* config.txt 未变或持续缺失：免 fopen */
     }
@@ -2294,6 +2323,22 @@ static int    g_restart_cfg_bad_count = 0; /* restart.txt 无效行数 (v0.7.8 C
 static void pulse_write_status(FILE *m);
 static void bgkill_write_status(FILE *m);
 
+static void jp_sanitize_pipe(char *dst, size_t dst_sz, const char *src) {
+    if (!dst || dst_sz == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = 0;
+    while (src[n] && n < dst_sz - 1) {
+        char c = src[n];
+        if (c == '|') c = '/';
+        else if (c == '\n' || c == '\r') c = ' ';
+        dst[n++] = c;
+    }
+    dst[n] = '\0';
+}
+
 /* E3: force=1 时即使内容没变也写盘（慢轮 bands.req 到达时传入） */
 static void write_status(int protected_now, int demoted_pids,
                          protected_entry_t *plist, int nplist,
@@ -2316,7 +2361,7 @@ static void write_status(int protected_now, int demoted_pids,
                "protected_pids=%d\ndemoted_pids=%d\nreasserts_total=%lu\n",
             diag_level_to_str(diag_level_now()),
             g_diag_auto_fallback ? 1 : 0,
-            loglevel_to_str(g_loglevel),
+            loglevel_to_str(jp_loglevel_now()),
             g_loglevel_auto_fallback ? 1 : 0,
             g_restart_cfg_bad_count,
             g_nprotect, g_ndemote, protected_now, demoted_pids, g_reassert_count);
@@ -2326,18 +2371,32 @@ static void write_status(int protected_now, int demoted_pids,
         fprintf(m, "last_error=%d|%s|%d|%d|%s\n",
                 g_last_err_no, g_last_err_text,
                 (int)g_last_err_pid, g_last_err_target, g_last_err_time);
-    for (int i = 0; i < nplist; i++)
+    for (int i = 0; i < nplist; i++) {
+        char s_frag[256];
+        jp_sanitize_pipe(s_frag, sizeof(s_frag), plist[i].frag);
         fprintf(m, "protected_app=%s|%d|%d|%d\n",
-                plist[i].frag, (int)plist[i].pid, plist[i].cur, plist[i].target);
-    for (int i = 0; i < nplist; i++)
+                s_frag, (int)plist[i].pid, plist[i].cur, plist[i].target);
+    }
+    for (int i = 0; i < nplist; i++) {
+        char s_label[64], s_bid[128];
+        jp_sanitize_pipe(s_label, sizeof(s_label), plist[i].label);
+        jp_sanitize_pipe(s_bid, sizeof(s_bid), plist[i].bid);
         fprintf(m, "protected_proc=%d|%s|%s\n",
-                (int)plist[i].pid, plist[i].label, plist[i].bid);
-    for (int i = 0; i < ndlist; i++)
+                (int)plist[i].pid, s_label, s_bid);
+    }
+    for (int i = 0; i < ndlist; i++) {
+        char s_frag[256];
+        jp_sanitize_pipe(s_frag, sizeof(s_frag), dlist[i].frag);
         fprintf(m, "demoted_app=%s|%d|%d|%d\n",
-                dlist[i].frag, (int)dlist[i].pid, dlist[i].cur, dlist[i].target);
-    for (int i = 0; i < ndlist; i++)
+                s_frag, (int)dlist[i].pid, dlist[i].cur, dlist[i].target);
+    }
+    for (int i = 0; i < ndlist; i++) {
+        char s_label[64], s_bid[128];
+        jp_sanitize_pipe(s_label, sizeof(s_label), dlist[i].label);
+        jp_sanitize_pipe(s_bid, sizeof(s_bid), dlist[i].bid);
         fprintf(m, "demoted_proc=%d|%s|%s\n",
-                (int)dlist[i].pid, dlist[i].label, dlist[i].bid);
+                (int)dlist[i].pid, s_label, s_bid);
+    }
     for (int i = 0; i < g_napplied; i++) {
         if (g_applied[i].orig_known) {
             fprintf(m, "applied_orig=%d|%d|%d\n", (int)g_applied[i].pid, (int)g_applied[i].orig, (int)g_applied[i].band);
@@ -2646,7 +2705,6 @@ static void rst_clear_rule_state(rst_rule_state_t *st) {
 /* P1-1: 有启用 pulse 规则时慢轮周期上限，保证首次进后台 <=20s 被观测 */
 #define PULSE_FIRST_OBSERVE_MAX_SLOW 20
 #define PULSE_GLOBAL_DAYMAX   100
-#define PULSE_DEFAULT_WECHAT_TARGET 550
 
 typedef struct {
     char    bid[128];
@@ -2730,8 +2788,6 @@ static int g_diag_cfg_file_absent = 1;
 #define BGKILL_MAX_MIN       720
 #define BGKILL_MIN_MAX       1
 #define BGKILL_MAX_MAX       30
-#define BGKILL_DEFAULT_MIN   60
-#define BGKILL_DEFAULT_MAX   5
 /* 系统 dasd 应用预热空壳识别兜底上限：仅对「自诞生从未进过前台 (ever_fg=0)」的进程生效 */
 #define BGKILL_PREWARM_MAX_FP_MB 40
 
@@ -2805,40 +2861,6 @@ static void memp_fmt_errno(int err, char *buf, size_t sz) {
         const char *s = strerror(err);
         snprintf(buf, sz, "%d(%s)", err, s ? s : "unknown");
     }
-}
-
-/* 获取并清洗进程名：最多 16 字节，读不到写 "?"，其中的 ','、':'、空格替换为 '_' */
-static void memp_get_proc_name(pid_t pid, char *out, size_t sz) {
-    if (!out || sz == 0) return;
-    char raw[64] = {0};
-    int ret = proc_name((int)pid, raw, sizeof(raw));
-    if (ret <= 0 || raw[0] == '\0') {
-        snprintf(out, sz, "?");
-        return;
-    }
-    raw[sizeof(raw) - 1] = '\0';
-    if (strlen(raw) > 16) {
-        raw[16] = '\0';
-    }
-    for (char *p = raw; *p; p++) {
-        if (*p == ',' || *p == ':' || *p == ' ') {
-            *p = '_';
-        }
-    }
-    snprintf(out, sz, "%s", raw);
-}
-
-/* 获取进程启动时间 (秒与微秒) */
-static int memp_get_process_start_time(pid_t pid, uint64_t *sec_out, uint64_t *usec_out) {
-    struct proc_bsdinfo bi;
-    memset(&bi, 0, sizeof(bi));
-    int ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi));
-    if (ret == (int)sizeof(bi)) {
-        if (sec_out) *sec_out = bi.pbi_start_tvsec;
-        if (usec_out) *usec_out = bi.pbi_start_tvusec;
-        return 0;
-    }
-    return -1;
 }
 
 /* 读取进程物理内存 footprint (字节) */
@@ -3140,7 +3162,6 @@ static int jp_locked_backoff_next_passes(int cur_passes, int locked_now, int wai
  *   SLEEP    快轮纯休眠，重断言交给慢轮（正确性不丢、只牺牲响应度）
  *   LEGACY   最坏回退现状：每轮全表扫（慢轮连续 3 次取不到全表时进入） */
 #define FAST_MODE_PID1     0
-#define FAST_MODE_CMD3     FAST_MODE_PID1
 #define FAST_MODE_LISTSCAN 1
 #define FAST_MODE_SLEEP    2
 #define FAST_MODE_LEGACY   3
@@ -4709,7 +4730,8 @@ static int pulse_check_candidate(const pulse_rule_t *rule, pulse_app_state_t *st
     if (cooldown_hit || daymax_hit) {
         /* 满 delay 那一刻，因 n 或 daymax 跳过才记对照组；全局上限不记；每段后台最多 1 个 (Q2)
          * 仅标记候选，不在此处置 ctrl_this_bg；只有真正启动采样时才标记 (C2R2-N1) */
-        if (!global_hit && !st->pulsed_this_bg && !st->ctrl_this_bg &&
+        if (diag_level_now() >= DIAG_BASIC &&
+            !global_hit && !st->pulsed_this_bg && !st->ctrl_this_bg &&
             !st->pulse_late_this_bg && !st->suspended_this_bg &&
             st->ctrl_day_count < PULSE_CTRL_APP_DAYMAX &&
             g_pulse_ctrl_global_today_count < PULSE_CTRL_GLOBAL_DAYMAX) {
@@ -4982,23 +5004,33 @@ static int pulse_compare_proc_identity(const proc_identity_t *a, const proc_iden
     return 1;
 }
 
+static const char *jp_errno_tag(int err) {
+    if (err == ESRCH) return "esrch";
+    if (err == EPERM) return "eperm";
+    return "other";
+}
+
 static int pulse_get_memlimit_props(pid_t pid, memorystatus_memlimit_properties_t *props_out) {
     if (!props_out) return EINVAL;
     memset(props_out, 0, sizeof(*props_out));
+    errno = 0;
     int rc = memorystatus_control(MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES, pid, 0,
                                   props_out, sizeof(*props_out));
     if (rc != 0) {
-        return errno != 0 ? errno : -1;
+        int saved_errno = errno;
+        return saved_errno != 0 ? saved_errno : EIO;
     }
     return 0;
 }
 
 static int pulse_set_memlimit_props(pid_t pid, const memorystatus_memlimit_properties_t *props) {
     if (!props) return EINVAL;
+    errno = 0;
     int rc = memorystatus_control(MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES, pid, 0,
                                   (void *)props, sizeof(*props));
     if (rc != 0) {
-        return errno != 0 ? errno : -1;
+        int saved_errno = errno;
+        return saved_errno != 0 ? saved_errno : EIO;
     }
     return 0;
 }
@@ -5313,7 +5345,9 @@ static int pulse_do_restore(pid_t pid, const char *bid, char *verdict_out, size_
     int cur_err = pulse_get_memlimit_props(pid, &cur_props);
     if (cur_err != 0) {
         if (verdict_out) snprintf(verdict_out, verdict_sz, "RESTORE_REFUSED");
-        JPLOG(JP_INFO, "RESTORE_REFUSED app=%s pid=%d reason=get", bid, (int)pid);
+        JPLOG(cur_err == EPERM ? JP_WARN : JP_INFO,
+              "RESTORE_REFUSED app=%s pid=%d reason=get err=%d(%s)",
+              bid, (int)pid, cur_err, jp_errno_tag(cur_err));
         pulse_note_restore_failed(bid, pid, "get");
         return 1;
     }
@@ -5375,11 +5409,13 @@ static int pulse_do_restore(pid_t pid, const char *bid, char *verdict_out, size_
     int readback_mismatch = 0;
     int ident_failed = 0;
     int get_failed = 0;
+    int last_err = 0;
 
     for (int attempt = 0; attempt < 4; attempt++) {
         if (attempt > 0) {
             usleep(100 * 1000); /* 100 ms */
         }
+        last_err = 0;
 
         proc_identity_t check_ident;
         if (pulse_get_proc_identity(pid, &check_ident) != 0 || !pulse_compare_proc_identity(&ident, &check_ident)) {
@@ -5388,8 +5424,11 @@ static int pulse_do_restore(pid_t pid, const char *bid, char *verdict_out, size_
         }
 
         memorystatus_memlimit_properties_t cur_active;
-        if (pulse_get_memlimit_props(pid, &cur_active) != 0) {
+        int get_err = pulse_get_memlimit_props(pid, &cur_active);
+        if (get_err != 0) {
             get_failed = 1;
+            last_err = get_err;
+            if (get_err == ESRCH || get_err == EPERM) break;
             continue;
         }
 
@@ -5400,14 +5439,20 @@ static int pulse_do_restore(pid_t pid, const char *bid, char *verdict_out, size_
         target_props.memlimit_inactive_attr = target_inactive_attr;
 
         write_attempted = 1;
-        if (pulse_set_memlimit_props(pid, &target_props) != 0) {
+        int set_err = pulse_set_memlimit_props(pid, &target_props);
+        if (set_err != 0) {
+            last_err = set_err;
+            if (set_err == ESRCH || set_err == EPERM) break;
             continue;
         }
 
         memorystatus_memlimit_properties_t readback;
         memset(&readback, 0, sizeof(readback));
-        if (pulse_get_memlimit_props(pid, &readback) != 0) {
+        int rb_err = pulse_get_memlimit_props(pid, &readback);
+        if (rb_err != 0) {
             readback_mismatch = 1;
+            last_err = rb_err;
+            if (rb_err == ESRCH || rb_err == EPERM) break;
             continue;
         }
 
@@ -5433,21 +5478,37 @@ static int pulse_do_restore(pid_t pid, const char *bid, char *verdict_out, size_
     }
 
     if (!success) {
+        int log_lvl = (last_err == EPERM) ? JP_WARN : JP_INFO;
         if (!write_attempted) {
             const char *refused_reason = ident_failed ? "ident" : (get_failed ? "get" : "ident");
             if (verdict_out) snprintf(verdict_out, verdict_sz, "RESTORE_REFUSED");
-            JPLOG(JP_INFO, "RESTORE_REFUSED app=%s pid=%d reason=%s", bid, (int)pid, refused_reason);
+            if (last_err != 0) {
+                JPLOG(log_lvl, "RESTORE_REFUSED app=%s pid=%d reason=%s err=%d(%s)",
+                      bid, (int)pid, refused_reason, last_err, jp_errno_tag(last_err));
+            } else {
+                JPLOG(JP_INFO, "RESTORE_REFUSED app=%s pid=%d reason=%s", bid, (int)pid, refused_reason);
+            }
             pulse_note_restore_failed(bid, pid, refused_reason);
             return 1;
         }
         if (readback_mismatch) {
             if (verdict_out) snprintf(verdict_out, verdict_sz, "RESTORE_FAILED");
-            JPLOG(JP_INFO, "RESTORE_FAILED app=%s pid=%d reason=readback", bid, (int)pid);
+            if (last_err != 0) {
+                JPLOG(log_lvl, "RESTORE_FAILED app=%s pid=%d reason=readback err=%d(%s)",
+                      bid, (int)pid, last_err, jp_errno_tag(last_err));
+            } else {
+                JPLOG(JP_INFO, "RESTORE_FAILED app=%s pid=%d reason=readback", bid, (int)pid);
+            }
             pulse_note_restore_failed(bid, pid, "readback");
             return 1;
         } else {
             if (verdict_out) snprintf(verdict_out, verdict_sz, "RESTORE_FAILED");
-            JPLOG(JP_INFO, "RESTORE_FAILED app=%s pid=%d reason=retry", bid, (int)pid);
+            if (last_err != 0) {
+                JPLOG(log_lvl, "RESTORE_FAILED app=%s pid=%d reason=retry err=%d(%s)",
+                      bid, (int)pid, last_err, jp_errno_tag(last_err));
+            } else {
+                JPLOG(JP_INFO, "RESTORE_FAILED app=%s pid=%d reason=retry", bid, (int)pid);
+            }
             pulse_note_restore_failed(bid, pid, "retry");
             return 1;
         }
@@ -6063,8 +6124,11 @@ static void *pulse_worker_thread(void *arg) {
     if (L < hard_guard) L = hard_guard;
 
     memorystatus_memlimit_properties_t cur_props;
-    if (pulse_get_memlimit_props(pid, &cur_props) != 0) {
-        JPLOG(JP_INFO, "RESTORE_REFUSED app=%s pid=%d reason=get", bid, (int)pid);
+    int cur_get_err = pulse_get_memlimit_props(pid, &cur_props);
+    if (cur_get_err != 0) {
+        JPLOG(cur_get_err == EPERM ? JP_WARN : JP_INFO,
+              "RESTORE_REFUSED app=%s pid=%d reason=get err=%d(%s)",
+              bid, (int)pid, cur_get_err, jp_errno_tag(cur_get_err));
         pulse_note_restore_failed(bid, pid, "get");
         pulse_clear_state_file(pid);
         goto thread_done;
@@ -6091,16 +6155,21 @@ static void *pulse_worker_thread(void *arg) {
         goto thread_done;
     }
 
-    if (pulse_set_memlimit_props(pid, &new_props) != 0) {
-        JPLOG(JP_INFO, "RESTORE_REFUSED app=%s pid=%d reason=set", bid, (int)pid);
+    int arm_set_err = pulse_set_memlimit_props(pid, &new_props);
+    if (arm_set_err != 0) {
+        JPLOG(arm_set_err == EPERM ? JP_WARN : JP_INFO,
+              "RESTORE_REFUSED app=%s pid=%d reason=set err=%d(%s)",
+              bid, (int)pid, arm_set_err, jp_errno_tag(arm_set_err));
         pulse_note_restore_failed(bid, pid, "set");
         pulse_clear_state_file(pid);
         goto thread_done;
     }
 
     memorystatus_memlimit_properties_t readback;
-    if (pulse_get_memlimit_props(pid, &readback) != 0) {
-        JPLOG(JP_WARN, "PULSE_SET_MISMATCH reason=readback_fail pid=%d", (int)pid);
+    int rb_get_err = pulse_get_memlimit_props(pid, &readback);
+    if (rb_get_err != 0) {
+        JPLOG(JP_WARN, "PULSE_SET_MISMATCH reason=readback_fail pid=%d err=%d(%s)",
+              (int)pid, rb_get_err, jp_errno_tag(rb_get_err));
         pulse_do_restore(pid, bid, NULL, 0);
         goto thread_done;
     }
@@ -6144,6 +6213,7 @@ static void *pulse_worker_thread(void *arg) {
     uint32_t ovr_attr = 0;
     uint64_t fp_ovr = 0;
     int ovr_read_fail = 0;
+    int eperm_warned = 0;
     int reassert_count = 0;
     int reassert_val = -1; /* -1: NA, 0: ok=0, 1: ok=1 */
     int escalated = 0;     /* v0.8.9 Build 34/35: Stage-2 90% CRITICAL 仅在写入+回读确认成功后置 1 */
@@ -6162,7 +6232,7 @@ static void *pulse_worker_thread(void *arg) {
         int real_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&ts_arm, &ts_loop), sec);
         if (jp_locked_now()) was_locked = 1;
 
-        if (g_pulse_stop_requested) {
+        if (jp_pulse_stop_requested()) {
             end_reason = "WINDOW_END";
             should_restore = 1;
             break;
@@ -6229,9 +6299,20 @@ static void *pulse_worker_thread(void *arg) {
         /* 卡 P-1 / 卡 P-2: 每秒在读 fp 之后调用一次 pulse_get_memlimit_props(pid) */
         memorystatus_memlimit_properties_t loop_props;
         memset(&loop_props, 0, sizeof(loop_props));
-        int loop_props_ok = (pulse_get_memlimit_props(pid, &loop_props) == 0);
+        int loop_err = pulse_get_memlimit_props(pid, &loop_props);
+        int loop_props_ok = (loop_err == 0);
         int reasserted_this_sec = 0;
         if (!loop_props_ok) {
+            if (loop_err == ESRCH) {
+                JPLOG(JP_INFO, "PULSE_GONE app=%s pid=%d", bid, (int)pid);
+                end_reason = "GONE";
+                should_restore = 0;
+                break;
+            }
+            if (loop_err == EPERM && !eperm_warned) {
+                eperm_warned = 1;
+                JPLOG(JP_WARN, "PULSE_MEMLIMIT_EPERM app=%s pid=%d err=%d", bid, (int)pid, loop_err);
+            }
             ovr_read_fail++;
         } else if (loop_props.memlimit_inactive != expected_inactive) {
             /* v0.8.9 Build 34: 每次系统改写均刷新 ovr_t / fp_ovr（修复二次 OVERRIDDEN 遗留 t=1s 旧值误判） */
@@ -6514,7 +6595,7 @@ static void *pulse_worker_thread(void *arg) {
 
     /* 提前结束 (TARGET_REACHED 或 ABORT) 时，restore 完成后继续只读采样到 60 秒 (C2-4 / Q4) */
     if ((strcmp(end_reason, "TARGET_REACHED") == 0 || strcmp(end_reason, "ABORT") == 0) &&
-        t_reach > 0 && t_reach < 60 && !g_pulse_stop_requested) {
+        t_reach > 0 && t_reach < 60 && !jp_pulse_stop_requested()) {
         for (int sec = t_reach + 1; sec <= 60; sec++) {
             usleep(1000 * 1000);
             struct timespec ts_post_now;
@@ -6523,7 +6604,7 @@ static void *pulse_worker_thread(void *arg) {
             int post_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&ts_post_start, &ts_post_now),
                                                      elapsed_post_restore + 1);
             elapsed_post_restore = post_sec;
-            if (g_pulse_stop_requested) break;
+            if (jp_pulse_stop_requested()) break;
 
             proc_identity_t post_ident;
             if (pulse_get_proc_identity(pid, &post_ident) != 0 ||
@@ -6562,9 +6643,9 @@ static void *pulse_worker_thread(void *arg) {
     }
 
     /* restore 之后 10 秒内监控进程存活 (C2-6 熔断) */
-    if (should_restore && strcmp(end_reason, "GONE") != 0 && !gone_post_restore && !g_pulse_stop_requested) {
+    if (should_restore && strcmp(end_reason, "GONE") != 0 && !gone_post_restore && !jp_pulse_stop_requested()) {
         for (int psec = elapsed_post_restore; psec < 10; psec++) {
-            if (g_pulse_stop_requested) break;
+            if (jp_pulse_stop_requested()) break;
             usleep(1000 * 1000);
             struct timespec ts_chk_now;
             clock_gettime(CLOCK_MONOTONIC, &ts_chk_now);
@@ -6837,7 +6918,7 @@ static void *pulse_ctrl_worker_thread(void *arg) {
 
     int ctrl_yielded = 0;
     for (int sec = 1; sec <= 60; sec++) {
-        if (g_got_sigterm || g_pulse_stop_requested) break;
+        if (g_got_sigterm || jp_pulse_stop_requested()) break;
         if (jp_pulse_ctrl_should_yield(
                 atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire))) {
             ctrl_yielded = 1;
@@ -6845,7 +6926,7 @@ static void *pulse_ctrl_worker_thread(void *arg) {
         }
         usleep(1000 * 1000);
         if (jp_locked_now()) was_locked = 1;
-        if (g_got_sigterm || g_pulse_stop_requested) break;
+        if (g_got_sigterm || jp_pulse_stop_requested()) break;
         if (jp_pulse_ctrl_should_yield(
                 atomic_load_explicit(&g_pulse_queue_nonempty, memory_order_acquire))) {
             ctrl_yielded = 1;
@@ -7328,7 +7409,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
         }
         target.fp_mb = reval_fp;
 
-        if (g_got_sigterm || g_pulse_stop_requested) {
+        if (g_got_sigterm || jp_pulse_stop_requested()) {
             return;
         }
 
@@ -7371,9 +7452,10 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
 
     /* 5. 若全局无 pulse 正在进行且队列为空，可启动对照组只读采样线程 (M5 / Q2)
      * 跟 pulse 共用「全局同时只做 1 个」名额，排队时 pulse 优先 */
-    if (atomic_load_explicit(&g_pulse_in_progress, memory_order_acquire) == 0 &&
+    if (diag_level_now() >= DIAG_BASIC &&
+        atomic_load_explicit(&g_pulse_in_progress, memory_order_acquire) == 0 &&
         g_npulse_queue == 0 && best_ctrl_pid > 0) {
-        if (g_got_sigterm || g_pulse_stop_requested) {
+        if (g_got_sigterm || jp_pulse_stop_requested()) {
             return;
         }
 
@@ -9641,11 +9723,8 @@ static void bgkill_round(memorystatus_priority_entry_t *list, int count) {
 static void appmon_sync_rules(void);
 
 static void mempressure_round(memorystatus_priority_entry_t *list, int count) {
-    /* 自动重启与后台释放配置及判定 (v0.7.7 C2, v0.7.8 C2, v0.8.0 K, v0.8.7 APPMON) */
-    restart_load_config();
-    pulse_load_config();
-    /* DIAG2/v0.9.3: diag_load_config() 已统一上移至主循环顶部（避免每轮重复 stat） */
-    bgkill_load_config();
+    /* 自动重启与后台释放判定 (v0.7.7 C2, v0.7.8 C2, v0.8.0 K, v0.8.7 APPMON)
+     * 配置加载器（diag / restart / pulse / bgkill）已统一上移至主循环顶部，避免慢轮重复 stat。 */
     appmon_sync_rules();
     restart_round(list, count);
     bgkill_round(list, count);
@@ -11093,13 +11172,15 @@ int main(int argc, char *argv[]) {
     int prev_cfg_missing = 0;
     int64_t next_timer_due_ms = 0;
 
-    while (!should_stop()) {
+    while (!should_stop_fast()) {
         /* v0.8.6 C3: 每轮推进 epoch；上轮缓存自动失效，rst_ensure_app_procs
          * 只在同轮内复用主扫描缓存，杜绝陈旧 pid→bid 映射跨轮使用。 */
         s_round_epoch++;
         int config_changed = 0;
         int cfg_missing_now = (load_config(&config_changed) != 0);
+        if (g_config_stop_requested || g_got_sigterm) break;
         int diag_changed = diag_load_config();
+        restart_load_config();
         pulse_load_config();
         bgkill_load_config();
 
@@ -11396,8 +11477,11 @@ int main(int argc, char *argv[]) {
                     } else {
                         snprintf(fp_str, sizeof(fp_str), "NA");
                     }
+                    char s_bid[128], s_label[64];
+                    jp_sanitize_pipe(s_bid, sizeof(s_bid), b_bid);
+                    jp_sanitize_pipe(s_label, sizeof(s_label), plabel);
                     fprintf(bf, "%s|%s|%d|%d|%d|%s|%s\n",
-                            b_bid, plabel, (int)pid, (int)cur, ours, orig_str, fp_str);
+                            s_bid, s_label, (int)pid, (int)cur, ours, orig_str, fp_str);
                 }
                 /* 本轮没走 SKIP：清掉该 pid 的去重项，去重只对连续 SKIP 生效 */
                 if (!skip_this_round) skip_dedup_clear(pid);
@@ -11532,7 +11616,7 @@ int main(int argc, char *argv[]) {
 
     /* H1: 关停路径改原子读 running；为 0 时旧 worker 必已收尾，join 立即返回 */
     if (atomic_load_explicit(&g_pulse_thread_running, memory_order_acquire)) {
-        g_pulse_stop_requested = 1;
+        atomic_store_explicit(&g_pulse_stop_requested, 1, memory_order_release);
         pthread_join(g_pulse_thread, NULL);
         atomic_store_explicit(&g_pulse_thread_running, 0, memory_order_relaxed);
         g_pulse_thread_has_handle = 0;
