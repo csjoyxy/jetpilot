@@ -98,6 +98,11 @@ jobs:
             tests/test_e1e4.c -o /tmp/jp_test_bin/e1e4
           /tmp/jp_test_bin/e1e4
 
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+            -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_diag_t"' -Itests -Isrc \
+            tests/test_v089_diag_channels.c -o /tmp/jp_test_bin/v089_diag_asan -lpthread
+          /tmp/jp_test_bin/v089_diag_asan
+
           gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 \
             -Wall -Wextra -Werror tests/test_v088_batch1.c -o /tmp/jp_test_bin/v088_asan
           /tmp/jp_test_bin/v088_asan
