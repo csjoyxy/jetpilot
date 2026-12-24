@@ -11,8 +11,10 @@
  *       不计 diag_latch；终态 gone 触发 PLS_FINAL（首态+终态），重复终态被
  *       f: 键吸收；PLS_FINAL 预算与 PLS_SKIP 同类不互相挤爆；
  *   [4] APPMON 只在 (bid,pid) 状态变更打行（8/4/2 每次转换记一次）；业务处理
- *       （appmon_apply_single_event）无条件执行——每个后台事件都置 need_bg，
- *       日志去重零判定副作用（回归锚点：曾把整只 apply 短路在日志闸内）；
+ *       （appmon_apply_single_event / appmon_drain_events_ex）无条件执行——
+ *       首次退后台置 need_bg=1（Tier 2 慢扫），同状态/已后台事件置 need_fast=1
+ *       （Tier 1 快路径，契约见 8a23ca8 / test_v094_build43.c），日志去重零判定副作用
+ *       （回归锚点：曾把整只 apply 短路在日志闸内）；
  *   [5] R3 统一尾部：每条 DIAG 行恰一个 day=YYYY-MM-DD hh=HH 后缀
  *       （回归锚点：20+ 处格式串补 day=%s hh=%s 却漏传实参 → -Wformat/UB）；
  *   [6] 跨日重置：diag_reset_day 清类别计数并按当前等级重设上限（非 0）；
@@ -28,11 +30,11 @@
  *
  * Build（仓库根；-DCONFIG_DIR 覆盖运行目录，daemon 侧为 #ifndef 守卫）:
  *   mkdir -p /tmp/jp_test_bin
- *   gcc -O1 -g -std=gnu11 -D_GNU_SOURCE -Wall -Wextra \
- *       -DCONFIG_DIR='"/tmp/jp_diag_t"' -Itests -Isrc \
- *       tests/test_v089_diag_channels.c -o /tmp/jp_test_bin/v089diag -lpthread
- *   # daemon.log 须经 jp_secure_precheck（root 属主），测试请以 root 运行：
- *   sudo /tmp/jp_test_bin/v089diag    # ALL v0.8.9 DIAG CHANNELS TESTS OK
+ *   gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+ *       -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_diag_t"' -Itests -Isrc \
+ *       tests/test_v089_diag_channels.c -o /tmp/jp_test_bin/v089_diag_asan -lpthread
+ *   UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" /tmp/jp_test_bin/v089_diag_asan
+ *   # 启用 JP_TEST_LOG_SINK 桩免 sudo 运行 → ALL v0.8.9 DIAG CHANNELS TESTS OK
  */
 
 #include <stdio.h>
@@ -42,10 +44,28 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-/* 重命名 daemon main，让本文件提供测试入口。 */
+/* 重命名 daemon main，让本文件提供测试入口；启用 JP_TEST_LOG_SINK 免 root 运行。 */
+#define JP_TEST_LOG_SINK 1
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wformat-truncation"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 #define main jp_daemon_main
 #include "jetpilotd.c"
 #undef main
+#pragma GCC diagnostic pop
+
+static void jp_test_log_sink(const char *line) {
+    if (!line) return;
+    FILE *f = fopen(LOG_PATH, "a");
+    if (!f) return;
+    fprintf(f, "%s\n", line);
+    fclose(f);
+}
 
 /* ---- Darwin API 链接桩：仅满足白盒整源码编译的符号解析 ----
  * stub 头（tests/jp_apple_compat.h、CoreFoundation/、mach/、notify.h、sys/）
@@ -199,6 +219,7 @@ int main(void) {
     mkdir(CONFIG_DIR, 0755);
     unlink(LOG_PATH);
     unlink(LOG_OLD_PATH);
+    unlink(DIAG_CONFIG_PATH);
 
     /* [0] diag.txt 生效 + 类别上限随档位设置 */
     write_diag_txt("detailed");
@@ -264,7 +285,7 @@ int main(void) {
           "diag_dropped = latch + non-jetsam budget + jetsam drops");
     printf("[2] JETSAM independent 40/day + separated diag_jetsam_drop OK\n");
 
-    /* [4] APPMON 只状态变更打行；业务处理无条件执行 */
+    /* [4] APPMON 只状态变更打行；业务处理无条件执行（8a23ca8 分级路由契约） */
     appmon_event_t ev;
     memset(&ev, 0, sizeof(ev));
     rst_str_copy(ev.bid, sizeof(ev.bid), "appmon.bid");
@@ -274,25 +295,49 @@ int main(void) {
     ev.state = JP_BKS_STATE_BG_RUNNING;
     for (int i = 0; i < 50; i++) {
         need_bg = 0;
+        s_appmon_last_need_fast = 0;
         appmon_apply_single_event(&ev, "2026-12-02", 0, &need_bg);
-        /* 业务执行证据：每个后台事件都推进 need_bg_scan——若把 apply 短路在
-         * 日志去重闸内（旧缺陷），第 2 次起 need_bg 恒 0，此处必 FAIL。 */
-        CHECK(need_bg == 1, "BG event business path runs on every apply");
+        /* 业务执行证据：首次退后台走 Tier 2（need_bg=1, need_fast=0）；
+         * 第 2–50 次同状态重复 BG 走 Tier 1（need_bg=0, need_fast=1）。
+         * 若旧缺陷将 apply 短路在日志去重闸内，两者皆为 0，此处必 FAIL。 */
+        if (i == 0) {
+            CHECK(need_bg == 1 && s_appmon_last_need_fast == 0,
+                  "first BG event triggers Tier 2 slow scan (need_bg=1, need_fast=0)");
+        } else {
+            CHECK(need_bg == 0 && s_appmon_last_need_fast == 1,
+                  "repeat BG event routes to Tier 1 fast path (need_bg=0, need_fast=1)");
+        }
     }
     CHECK(log_count("event=APPMON bid=appmon.bid") == 1,
           "50x same-state APPMON -> exactly 1 row");
     ev.state = JP_BKS_STATE_BG_SUSPENDED;
+    need_bg = 0;
+    s_appmon_last_need_fast = 0;
     appmon_apply_single_event(&ev, "2026-12-02", 0, &need_bg);
+    CHECK(need_bg == 0 && s_appmon_last_need_fast == 1,
+          "BG_RUNNING->BG_SUSPENDED routes to Tier 1 (need_bg=0, need_fast=1)");
+    need_bg = 0;
+    s_appmon_last_need_fast = 0;
     appmon_apply_single_event(&ev, "2026-12-02", 0, &need_bg);
+    CHECK(need_bg == 0 && s_appmon_last_need_fast == 1,
+          "repeat BG_SUSPENDED routes to Tier 1 (need_bg=0, need_fast=1)");
     CHECK(log_count("event=APPMON bid=appmon.bid") == 2, "state change -> 1 more row");
     ev.state = JP_BKS_STATE_FOREGROUND;
+    need_bg = 0;
+    s_appmon_last_need_fast = 0;
     appmon_apply_single_event(&ev, "2026-12-02", 0, &need_bg);
+    CHECK(need_bg == 0 && s_appmon_last_need_fast == 0,
+          "BG_SUSPENDED->FOREGROUND is Tier 0 (need_bg=0, need_fast=0)");
     ev.state = JP_BKS_STATE_BG_RUNNING;
+    need_bg = 0;
+    s_appmon_last_need_fast = 0;
     appmon_apply_single_event(&ev, "2026-12-02", 0, &need_bg);
+    CHECK(need_bg == 1 && s_appmon_last_need_fast == 0,
+          "FOREGROUND->BG_RUNNING re-triggers Tier 2 slow scan (need_bg=1, need_fast=0)");
     CHECK(log_count("event=APPMON bid=appmon.bid") == 4,
           "8/4/2 transitions each logged once (fg->bg again included)");
 
-    /* [4b] drain 全链路：同状态重复事件不打行，但业务 need_bg 仍必须推进
+    /* [4b] drain 全链路：同状态重复事件不打行，但业务 Tier 1 快路径仍必须推进
      * （直接写入 appmon 环绕过 ObjC 生产端；这是「日志去重零判定副作用」
      *  在真实投递路径上的证据——旧缺陷把 apply 短路在日志闸内，此处必 FAIL）。 */
     {
@@ -308,9 +353,10 @@ int main(void) {
         s_appmon_count = 1;
         pthread_mutex_unlock(&s_appmon_mutex);
 
-        int drain_bg = 0;
-        CHECK(appmon_drain_events(&drain_bg) == 1 && drain_bg == 1,
-              "drain: first BG event applies and requests bg-scan");
+        int drain_bg = 0, drain_fast = 0;
+        CHECK(appmon_drain_events_ex(&drain_bg, &drain_fast) == 1 &&
+              drain_bg == 1 && drain_fast == 0,
+              "drain: first BG event applies and requests Tier 2 bg-scan");
         CHECK(log_count("event=APPMON bid=drain.bid") == 1, "drain: row logged");
 
         /* 同一状态重复事件再次入队（仅刷新 mono） */
@@ -321,9 +367,11 @@ int main(void) {
         pthread_mutex_unlock(&s_appmon_mutex);
 
         drain_bg = 0;
-        CHECK(appmon_drain_events(&drain_bg) == 1, "drain: repeat event dequeued");
-        CHECK(drain_bg == 1,
-              "repeat BG event still advances bg-scan (dedup has no judgment side effect)");
+        drain_fast = 0;
+        CHECK(appmon_drain_events_ex(&drain_bg, &drain_fast) == 1,
+              "drain: repeat event dequeued");
+        CHECK(drain_bg == 0 && drain_fast == 1,
+              "repeat BG event still advances Tier 1 fast path (dedup has no judgment side effect)");
         CHECK(log_count("event=APPMON bid=drain.bid") == 1, "drain: no extra row on repeat");
     }
     printf("[4] APPMON state-change-only rows, business unconditional OK\n");
@@ -377,9 +425,9 @@ int main(void) {
      * cat_plsovr_dropped 恒 0、事件误计入 OTHER 桶共享预算）。 */
     {
         int budget_before = diag_budget_now();
-        unsigned other_dropped_before = g_diag_cat_dropped[DIAG_CAT_OTHER];
+        int other_dropped_before = g_diag_cat_dropped[DIAG_CAT_OTHER];
         int plsovr_events_before = g_diag_cat_events[DIAG_CAT_PLS_OVERRIDE];
-        unsigned plsovr_dropped_before = g_diag_cat_dropped[DIAG_CAT_PLS_OVERRIDE];
+        int plsovr_dropped_before = g_diag_cat_dropped[DIAG_CAT_PLS_OVERRIDE];
         for (int i = 0; i < 305; i++) {
             char bid[32];
             snprintf(bid, sizeof(bid), "ovr.bid%03d", i);
@@ -459,7 +507,7 @@ int main(void) {
      * （回归锚点：DIAG_STATS 曾缺该字段，OTHER 真实桶丢弃不可见）。 */
     {
         int budget_before = diag_budget_now();
-        unsigned other_dropped_before = g_diag_cat_dropped[DIAG_CAT_OTHER];
+        int other_dropped_before = g_diag_cat_dropped[DIAG_CAT_OTHER];
         int other_events_before = g_diag_cat_events[DIAG_CAT_OTHER];
         for (int i = 0; i < 310; i++) {
             char bid[32];
@@ -499,6 +547,11 @@ int main(void) {
         }
     }
     printf("[9] OTHER bucket drop visible in DIAG_STATS (cat_other_dropped) OK\n");
+
+    unlink(DIAG_CONFIG_PATH);
+    unlink(LOG_PATH);
+    unlink(LOG_OLD_PATH);
+    rmdir(CONFIG_DIR);
 
     if (g_fail == 0) {
         printf("ALL v0.8.9 DIAG CHANNELS TESTS OK\n");
