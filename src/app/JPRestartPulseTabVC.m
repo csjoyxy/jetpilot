@@ -2127,6 +2127,7 @@
         }
     }
     if (ok) {
+        JPPokeDaemon();
         self.lastDiagSelectTime = CFAbsoluteTimeGetCurrent();
         self.diagFallbackLabel.hidden = YES;
     }
@@ -2514,8 +2515,11 @@
         [JPDaemonManager stopDaemon];
         NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
         pid_t pid = (pid_t)[pidStr intValue];
-        if (pid > 0 && JPIsPidJetpilotd(pid)) {
+        JPPidCheckResult pidChk = (pid > 0) ? JPCheckPidJetpilotd(pid, NULL, NULL) : JPPidCheckNoMatch;
+        if (pidChk == JPPidCheckMatch) {
             kill(pid, SIGTERM);
+        } else if (pidChk == JPPidCheckUnknown) {
+            /* 权限未知（如 EPERM）：严禁删 kPidFile 或置 pid=0，交由 JPWaitForDaemonExit 看 pid 文件等待 */
         } else {
             [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
             pid = 0;

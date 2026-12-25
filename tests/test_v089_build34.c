@@ -275,6 +275,7 @@ static void reset_pulse_gate_fixture(time_t now_mono) {
     pulse_get_local_date_str(g_pulse_global_today_date, sizeof(g_pulse_global_today_date));
     g_pulse_global_today_count = 0;
     g_pulse_ctrl_global_today_count = 0;
+    atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
 }
 
 static void test_pulse_next_wait_ms_gate(void) {
@@ -303,22 +304,27 @@ static void test_pulse_next_wait_ms_gate(void) {
     wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 1 && wms <= 5000, "expired unresponsive reopens fast gate");
 
-    /* Cooldown hit WITH ctrl slots keeps gate open for control group */
+    /* Cooldown hit under DIAG_OFF closes gate; WITH ctrl slots under DIAG_BASIC keeps gate open */
     reset_pulse_gate_fixture(mono);
     g_pulse_app_states[0].last_pulse_mono = mono - 60; /* < 15*60 even +25s */
     g_pulse_app_states[0].ctrl_day_count = 0;
     wms = pulse_next_wait_ms(mono, 60, &open, NULL);
-    CHECK(open == 1 && wms <= 5000, "cooldown hit with ctrl quota keeps gate open");
+    CHECK(open == 0 && wms == 60000, "cooldown hit under DIAG_OFF closes gate even with unused ctrl quota");
+    atomic_store_explicit(&g_diag_level, DIAG_BASIC, memory_order_release);
+    wms = pulse_next_wait_ms(mono, 60, &open, NULL);
+    CHECK(open == 1 && wms <= 5000, "cooldown hit with ctrl quota under DIAG_BASIC keeps gate open");
 
-    /* Cooldown hit WITHOUT per-app ctrl slots closes gate */
+    /* Cooldown hit WITHOUT per-app ctrl slots closes gate (under DIAG_BASIC) */
     reset_pulse_gate_fixture(mono);
+    atomic_store_explicit(&g_diag_level, DIAG_BASIC, memory_order_release);
     g_pulse_app_states[0].last_pulse_mono = mono - 60;
     g_pulse_app_states[0].ctrl_day_count = PULSE_CTRL_APP_DAYMAX;
     wms = pulse_next_wait_ms(mono, 60, &open, NULL);
     CHECK(open == 0 && wms == 60000, "cooldown hit with exhausted app ctrl quota closes gate");
 
-    /* Daymax hit WITHOUT global ctrl slots closes gate */
+    /* Daymax hit WITHOUT global ctrl slots closes gate (under DIAG_BASIC) */
     reset_pulse_gate_fixture(mono);
+    atomic_store_explicit(&g_diag_level, DIAG_BASIC, memory_order_release);
     g_pulse_app_states[0].day_count = 6;
     g_pulse_ctrl_global_today_count = PULSE_CTRL_GLOBAL_DAYMAX;
     wms = pulse_next_wait_ms(mono, 60, &open, NULL);

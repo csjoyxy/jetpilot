@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <sys/wait.h>
+#include <notify.h>
 
 #define POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE 1
 extern int posix_spawnattr_set_persona_np(const posix_spawnattr_t *, uid_t, uint32_t);
@@ -137,6 +138,19 @@ static int JPSpawnPlainProbe(int *exitCodeOut, int *sigOut, int *errOut) {
 
 static CFAbsoluteTime s_sharedLastSpawnTime = 0;
 
+void JPPokeDaemon(void) {
+    (void)notify_post("com.lili.jetpilot.wake");
+}
+
+BOOL JPWriteConfigAndPoke(NSString *content, NSError **errorOut) {
+    if (!content) return NO;
+    BOOL ok = [content writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:errorOut];
+    if (ok) {
+        JPPokeDaemon();
+    }
+    return ok;
+}
+
 @implementation JPDaemonManager
 
 + (JPDaemonState)daemonStateWithLastSpawnTime:(CFAbsoluteTime)lastSpawnTime {
@@ -155,6 +169,9 @@ static CFAbsoluteTime s_sharedLastSpawnTime = 0;
     NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
     pid_t pid = (pid_t)[pidStr intValue];
     if (pid <= 0) return JPDaemonStateDead;
+    JPPidCheckResult chk = JPCheckPidJetpilotd(pid, NULL, NULL);
+    if (chk == JPPidCheckMatch) return JPDaemonStateRunning;
+    if (chk == JPPidCheckNoMatch) return JPDaemonStateDead;
     if (kill(pid, 0) != 0 && errno == ESRCH) return JPDaemonStateDead;
     return JPDaemonStateRunning;
 }
@@ -193,7 +210,10 @@ static CFAbsoluteTime s_sharedLastSpawnTime = 0;
     BOOL matched = (pid > 0) ? JPIsPidJetpilotdEx(pid, &ppRc, &ppErr) : NO;
     JPAppLog(@"DAEMON_OP op=stop pid=%d pidpath_rc=%d pidpath_errno=%d match=%d",
              (int)pid, ppRc, ppErr, matched ? 1 : 0);
-    [NSFileManager.defaultManager removeItemAtPath:kFlag error:nil];
+    BOOL removed = [NSFileManager.defaultManager removeItemAtPath:kFlag error:nil];
+    if (removed || ![NSFileManager.defaultManager fileExistsAtPath:kFlag]) {
+        JPPokeDaemon();
+    }
 }
 
 + (void)runProbeDiagnosticsFromViewController:(UIViewController *)vc {

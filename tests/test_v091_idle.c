@@ -39,6 +39,7 @@ static FILE *jp_test_fopen(const char *path, const char *mode);
 static int jp_test_ferror(FILE *fp);
 
 #define JP_TEST_LOG_SINK 1
+#define JP_TEST_CUSTOM_NOTIFY_SUSPEND 1
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -174,6 +175,20 @@ uint32_t notify_get_state(int token, uint64_t *state) {
     (void)token;
     if (state) *state = 0;
     return 1;
+}
+static int g_mock_notify_suspend_cnt = 0;
+static int g_mock_notify_resume_cnt = 0;
+static int g_mock_notify_last_suspend_tok = -1;
+static int g_mock_notify_last_resume_tok = -1;
+uint32_t notify_suspend(int token) {
+    g_mock_notify_suspend_cnt++;
+    g_mock_notify_last_suspend_tok = token;
+    return NOTIFY_STATUS_OK;
+}
+uint32_t notify_resume(int token) {
+    g_mock_notify_resume_cnt++;
+    g_mock_notify_last_resume_tok = token;
+    return NOTIFY_STATUS_OK;
 }
 const CFAllocatorRef kCFAllocatorDefault = 0;
 const CFBooleanRef kCFBooleanTrue = 0;
@@ -671,6 +686,9 @@ static void test_self_accounting_and_tsan(void) {
     atomic_fetch_add_explicit(&g_self.n_apm_drop, 3, memory_order_relaxed);
     g_self.n_pidp_fail = 4;
     g_self.n_prot_gone = 5;
+    g_self.wk_poke = 6;
+    g_self.poke_empty = 7;
+    g_self.poke_mute = 8;
 
     /* Advance mock rusage (+42ms cpu, +15 idle_wk, +3 intr_wk, +88 energy, fp=2400KB) */
     g_mock_rusage.ri_user_time = 40000000ULL;
@@ -695,8 +713,8 @@ static void test_self_accounting_and_tsan(void) {
           "SELF wakeup bucket fields exact");
     CHECK(strstr(line, "get_list=5 pidpath=123 cfg_parse=2 slow=11 fast=22 pulse_ms=456 cpu_ms=42 idle_wk=15 intr_wk=3 energy=88 ") != NULL,
           "SELF cost + rusage delta fields exact");
-    CHECK(strstr(line, "fp_kb=2400 sl_per=3 sl_apm=2 sl_lck=1 sl_bnd=1 sl_cfg=2 sl_rst=2 slow_ms=789 set_fail=1 io_fail=2 apm_drop=3 pidp_fail=4 prot_gone=5") != NULL,
-          "SELF 13 appended fields exact");
+    CHECK(strstr(line, "fp_kb=2400 sl_per=3 sl_apm=2 sl_lck=1 sl_bnd=1 sl_cfg=2 sl_rst=2 slow_ms=789 set_fail=1 io_fail=2 apm_drop=3 pidp_fail=4 prot_gone=5 wk_poke=6 poke_empty=7 poke_mute=8") != NULL,
+          "SELF 16 appended fields (including wk_poke/poke_empty/poke_mute tail) exact");
     {
         uint64_t sl_sum = parse_u64_field(line, "sl_per=") + parse_u64_field(line, "sl_apm=") +
                           parse_u64_field(line, "sl_lck=") + parse_u64_field(line, "sl_bnd=") +
@@ -716,8 +734,9 @@ static void test_self_accounting_and_tsan(void) {
           g_self.sl_bnd == 0 && g_self.sl_cfg == 0 && g_self.sl_rst == 0 &&
           g_self.slow_ms == 0 && g_self.n_set_fail == 0 &&
           atomic_load(&g_self.n_io_fail) == 0 && atomic_load(&g_self.n_apm_drop) == 0 &&
-          g_self.n_pidp_fail == 0 && g_self.n_prot_gone == 0,
-          "SELF resets all counters including 12 incremental extensions after hourly emit");
+          g_self.n_pidp_fail == 0 && g_self.n_prot_gone == 0 &&
+          g_self.wk_poke == 0 && g_self.poke_empty == 0 && g_self.poke_mute == 0,
+          "SELF resets all counters including poke extensions after hourly emit");
 
     /* [4.2] Build 48 real overnight log exact reproduction (2026-12-21/22):
      * 00:00:02 start unlocked, lock at 00:12:02 (12m screen-on), then continuous locked flushes at
@@ -1561,6 +1580,477 @@ static void test_layer3_applog_rotation_and_app_anchors(void) {
     printf("[7] Layer 3 app.log 32 KB rotation + symlink guard + App source anchors OK\n");
 }
 
+static int count_substr_exact(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    int n = 0;
+    size_t nlen = strlen(needle);
+    const char *p = hay;
+    while ((p = strstr(p, needle)) != NULL) {
+        n++;
+        p += nlen;
+    }
+    return n;
+}
+
+static int count_bare_write_kconfig(const char *src) {
+    if (!src) return 0;
+    const char *needle = "writeToFile:kConfig";
+    size_t nlen = strlen(needle);
+    int n = 0;
+    const char *p = src;
+    while ((p = strstr(p, needle)) != NULL) {
+        char next = p[nlen];
+        int is_ident = ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
+                        (next >= '0' && next <= '9') || next == '_');
+        if (!is_ident) {
+            n++;
+        }
+        p += nlen;
+    }
+    return n;
+}
+
+/* [8] Poke channel bounded drain, empty-poke circuit breaker & auto-resume,
+ *     2-stage sleep eligibility, 3 loader change flags, and main() static anchors */
+static void test_task_20261225_poke_and_loaders(void) {
+    /* 8.1 Bounded drain on real non-blocking pipe: 100 tokens -> 32 per call, empty -> 0 */
+    int pfd[2] = { -1, -1 };
+    CHECK(pipe(pfd) == 0, "8.1 create test pipe");
+    if (pfd[0] >= 0) {
+        int fl = fcntl(pfd[0], F_GETFL, 0);
+        CHECK(fl >= 0 && fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK) == 0, "8.1 set O_NONBLOCK on read end");
+        for (int i = 0; i < 100; i++) {
+            int tok = i + 1;
+            ssize_t w = write(pfd[1], &tok, sizeof(tok));
+            CHECK(w == (ssize_t)sizeof(tok), "8.1 write token into pipe");
+        }
+        int d1 = jp_poke_drain_fd(pfd[0]);
+        CHECK(d1 == JP_POKE_DRAIN_MAX_TOKENS && d1 == 32,
+              "8.1 single jp_poke_drain_fd drains exactly 32 tokens from 100");
+        int d2 = jp_poke_drain_fd(pfd[0]);
+        int d3 = jp_poke_drain_fd(pfd[0]);
+        int d4 = jp_poke_drain_fd(pfd[0]);
+        int d5 = jp_poke_drain_fd(pfd[0]);
+        CHECK(d2 == 32 && d3 == 32 && d4 == 4 && d5 == 0,
+              "8.1 remaining drains yield 32, 32, 4, then 0 on empty non-blocking pipe");
+        printf("  [8.1] bounded drain (100 tokens): calls=%d,%d,%d,%d empty=%d\n", d1, d2, d3, d4, d5);
+
+        /* 8.2 & 8.3 Circuit breaker + notify_suspend/notify_resume + stale token drain on +60s resume */
+        test_logs_reset();
+        g_loglevel = JP_LOG_INFO;
+        jp_poke_cb_reset();
+        g_self.poke_empty = 0;
+        g_self.poke_mute = 0;
+        g_mock_notify_suspend_cnt = 0;
+        g_mock_notify_resume_cnt = 0;
+        g_mock_notify_last_suspend_tok = -1;
+        g_mock_notify_last_resume_tok = -1;
+        g_poke_fd = pfd[0];
+        g_poke_token = 42;
+
+        for (int i = 0; i < 5; i++) {
+            int tripped = jp_poke_cb_record_empty(1000 + i);
+            CHECK(tripped == 0, "8.2 first 5 empty pokes in 10s do not trip CB");
+        }
+        CHECK(g_poke_muted == 0 && g_self.poke_empty == 5 && g_self.poke_mute == 0 &&
+              g_mock_notify_suspend_cnt == 0,
+              "8.2 after 5 empty pokes: muted=0 poke_empty=5 poke_mute=0 suspend=0");
+
+        /* Put 2 residual tokens before 6th empty poke to verify trip drains them */
+        for (int i = 0; i < 2; i++) {
+            int tok = 700 + i;
+            (void)write(pfd[1], &tok, sizeof(tok));
+        }
+        int tripped6 = jp_poke_cb_record_empty(1010);
+        CHECK(tripped6 == 1 && g_poke_muted == 1 && g_self.poke_empty == 6 && g_self.poke_mute == 1 &&
+              g_mock_notify_suspend_cnt == 1 && g_mock_notify_last_suspend_tok == 42,
+              "8.2 6th empty poke within 10s trips CB and calls notify_suspend(42)");
+        CHECK(test_logs_count_substr("POKE   muted") == 1,
+              "8.2 CB trip emits POKE   muted warning");
+        CHECK(jp_poke_drain_fd(pfd[0]) == 0,
+              "8.2 residual tokens drained on CB trip");
+        char pline[1024] = {0};
+        if (test_logs_find_last("POKE   muted", pline, sizeof(pline))) {
+            printf("  [8.2] CB trip: %s (suspend_cnt=%d tok=%d)\n",
+                   pline, g_mock_notify_suspend_cnt, g_mock_notify_last_suspend_tok);
+        }
+
+        /* Write stale tokens during mute period; +59s stays muted, +60s resumes and drains */
+        for (int i = 0; i < 5; i++) {
+            int tok = 800 + i;
+            ssize_t w = write(pfd[1], &tok, sizeof(tok));
+            CHECK(w == (ssize_t)sizeof(tok), "8.3 write stale token during mute");
+        }
+        CHECK(jp_poke_cb_maybe_resume(1010 + 59) == 0 && g_poke_muted == 1 &&
+              g_mock_notify_resume_cnt == 0,
+              "8.3 at +59s CB remains muted and notify_resume not called");
+        int res60 = jp_poke_cb_maybe_resume(1010 + 60);
+        int leftover = jp_poke_drain_fd(pfd[0]);
+        CHECK(res60 == 1 && g_poke_muted == 0 && g_mock_notify_resume_cnt == 1 &&
+              g_mock_notify_last_resume_tok == 42 && leftover == 0,
+              "8.3 at +60s CB resumes via notify_resume(42) and drains stale tokens");
+        printf("  [8.3] CB resume @+60s: resumed=%d muted=%d resume_cnt=%d tok=%d leftover=%d\n",
+               res60, g_poke_muted, g_mock_notify_resume_cnt, g_mock_notify_last_resume_tok, leftover);
+
+        /* 8.4 Cross-10s window does not falsely trip CB */
+        jp_poke_cb_reset();
+        for (int i = 0; i < 5; i++) {
+            CHECK(jp_poke_cb_record_empty(2000 + i) == 0, "8.4 5 empty pokes at t=2000..2004");
+        }
+        CHECK(jp_poke_cb_record_empty(2011) == 0 && g_poke_muted == 0,
+              "8.4 6th empty poke after 10s window (2011-2000=11 > 10) does not trip CB");
+
+        jp_poke_cb_reset();
+        g_poke_fd = -1;
+        g_poke_token = -1;
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+
+    /* 8.5 jp_poke_is_empty() & jp_poke_empty_sleep_eligible() boundary matrix */
+    CHECK(jp_poke_is_empty(1, 0, 0, 0, 0, 0, 0, 0) == 1, "8.5 pure empty poke returns 1");
+    CHECK(jp_poke_is_empty(0, 0, 0, 0, 0, 0, 0, 0) == 0, "8.5 non-poke returns 0");
+    CHECK(jp_poke_is_empty(1, 1, 0, 0, 0, 0, 0, 0) == 0, "8.5 lock_woke returns 0");
+    CHECK(jp_poke_is_empty(1, 0, 1, 0, 0, 0, 0, 0) == 0, "8.5 appmon_woke returns 0");
+    CHECK(jp_poke_is_empty(1, 0, 0, 1, 0, 0, 0, 0) == 0, "8.5 slow_round_now returns 0");
+    CHECK(jp_poke_is_empty(1, 0, 0, 0, 1, 0, 0, 0) == 0, "8.5 any_cfg_changed returns 0");
+    CHECK(jp_poke_is_empty(1, 0, 0, 0, 0, 1, 0, 0) == 0, "8.5 diag_changed returns 0");
+    CHECK(jp_poke_is_empty(1, 0, 0, 0, 0, 0, 1, 0) == 0, "8.5 handle_bands_req returns 0");
+    CHECK(jp_poke_is_empty(1, 0, 0, 0, 0, 0, 0, 1) == 0, "8.5 appmon_has_action returns 0");
+
+    CHECK(jp_poke_empty_sleep_eligible(1, 20000, 10000) == 1, "8.5 pure empty poke with rem>0 eligible");
+    CHECK(jp_poke_empty_sleep_eligible(0, 20000, 10000) == 0, "8.5 poke_empty=0 ineligible");
+    CHECK(jp_poke_empty_sleep_eligible(1, 0, 10000) == 0, "8.5 next_timer_due_ms=0 ineligible");
+    CHECK(jp_poke_empty_sleep_eligible(1, 20000, 20000) == 0, "8.5 now==due ineligible");
+    CHECK(jp_poke_empty_sleep_eligible(1, 20000, 25000) == 0, "8.5 now>due ineligible");
+
+    /* 8.6 Three loaders s_*_last_changed exact semantics */
+    mkdir(CONFIG_DIR, 0755);
+    unlink(RESTART_CONFIG_PATH);
+    unlink(PULSE_CONFIG_PATH);
+    unlink(BGKILL_CONFIG_PATH);
+    memset(&s_restart_cfg_stamp, 0, sizeof(s_restart_cfg_stamp));
+    memset(&s_pulse_cfg_stamp, 0, sizeof(s_pulse_cfg_stamp));
+    memset(&s_bgkill_cfg_stamp, 0, sizeof(s_bgkill_cfg_stamp));
+    g_restart_cfg_first_load = 1;
+    g_pulse_cfg_first_load = 1;
+
+    write_file_atomic(RESTART_CONFIG_PATH, "bid:com.example.rst1 thr=500 bg=120 max=3 relaunch=0\n");
+    write_file_atomic(PULSE_CONFIG_PATH, "bid:com.example.pls1 on target=200 n=30 daymax=6 delay_s=10\n");
+    write_file_atomic(BGKILL_CONFIG_PATH, "global on\nkill_frozen=0\nbid:com.example.bgk1 on min=60 max=5\n");
+
+    (void)restart_load_config();
+    (void)pulse_load_config();
+    (void)bgkill_load_config();
+    CHECK(s_restart_last_changed == 1 && s_pulse_last_changed == 1 && s_bgkill_last_changed == 1,
+          "8.6 first load sets all three s_*_last_changed == 1");
+
+    (void)restart_load_config();
+    (void)pulse_load_config();
+    (void)bgkill_load_config();
+    CHECK(s_restart_last_changed == 0 && s_pulse_last_changed == 0 && s_bgkill_last_changed == 0,
+          "8.6 unchanged reload clears all three s_*_last_changed == 0");
+
+    write_file_atomic(RESTART_CONFIG_PATH, "bid:com.example.rst1 thr=600 bg=120 max=3 relaunch=0\n");
+    write_file_atomic(PULSE_CONFIG_PATH, "bid:com.example.pls1 on target=250 n=30 daymax=6 delay_s=10\n");
+    write_file_atomic(BGKILL_CONFIG_PATH, "global off\nkill_frozen=0\nbid:com.example.bgk1 on min=60 max=5\n");
+    (void)restart_load_config();
+    (void)pulse_load_config();
+    (void)bgkill_load_config();
+    CHECK(s_restart_last_changed == 1 && s_pulse_last_changed == 1 && s_bgkill_last_changed == 1,
+          "8.6 content/global-off change sets all three s_*_last_changed == 1");
+
+    write_file_atomic(BGKILL_CONFIG_PATH, "global off\nkill_frozen=1\nbid:com.example.bgk1 on min=60 max=5\n");
+    (void)bgkill_load_config();
+    CHECK(s_bgkill_last_changed == 1, "8.6 bgkill.txt kill_frozen=1 only change sets s_bgkill_last_changed == 1");
+
+    unlink(RESTART_CONFIG_PATH);
+    unlink(PULSE_CONFIG_PATH);
+    unlink(BGKILL_CONFIG_PATH);
+    (void)restart_load_config();
+    (void)pulse_load_config();
+    (void)bgkill_load_config();
+    CHECK(s_restart_last_changed == 1 && s_pulse_last_changed == 1 && s_bgkill_last_changed == 1,
+          "8.6 file deletion sets all three s_*_last_changed == 1 (incl. bgkill early return)");
+
+    (void)restart_load_config();
+    (void)pulse_load_config();
+    (void)bgkill_load_config();
+    CHECK(s_restart_last_changed == 0 && s_pulse_last_changed == 0 && s_bgkill_last_changed == 0,
+          "8.6 steady absent reload clears all three s_*_last_changed == 0");
+
+    /* 8.7 Static anchors in main() */
+    char *jsrc = read_jetpilotd_source();
+    CHECK(jsrc != NULL, "8.7 read src/jetpilotd.c");
+    if (jsrc) {
+        const char *m_beg = strstr(jsrc, "int main(");
+        CHECK(m_beg != NULL, "8.7 locate main()");
+        if (m_beg) {
+            CHECK(strstr(m_beg, "pokemon_init()") != NULL, "8.7 main() calls pokemon_init()");
+            CHECK(strstr(m_beg, "jp_poke_cb_maybe_resume(") != NULL, "8.7 main() calls jp_poke_cb_maybe_resume()");
+            CHECK(strstr(m_beg, "wait_events_ms_ex(") != NULL, "8.7 main() calls wait_events_ms_ex()");
+            CHECK(strstr(m_beg, "jp_poke_empty_sleep_eligible(") != NULL, "8.7 main() calls jp_poke_empty_sleep_eligible()");
+            CHECK(strstr(m_beg, "s_restart_last_changed") != NULL &&
+                  strstr(m_beg, "s_pulse_last_changed") != NULL &&
+                  strstr(m_beg, "s_bgkill_last_changed") != NULL,
+                  "8.7 main() wires all 3 loader s_*_last_changed flags");
+        }
+        free(jsrc);
+    }
+
+    printf("[8] Poke bounded drain + CB mute/resume + 2-stage sleep + 3 loader flags OK\n");
+}
+
+/* [9] Item 2 regression: DIAG_OFF ctrl_slots_avail gate leak & cooldown/cap false PULSE_LATE */
+static void test_task_20261225_pulse_gate_and_late(void) {
+    char today[16] = {0};
+    {
+        time_t now_w = time(NULL);
+        struct tm lt;
+        localtime_r(&now_w, &lt);
+        strftime(today, sizeof(today), "%Y-%m-%d", &lt);
+    }
+
+    /* Setup single enabled pulse rule & in-bg app state within 25s deadline but in 3-min cooldown */
+    pthread_rwlock_wrlock(&s_rule_lock);
+    g_npulse_rules = 1;
+    memset(&g_pulse_rules[0], 0, sizeof(g_pulse_rules[0]));
+    snprintf(g_pulse_rules[0].bid, sizeof(g_pulse_rules[0].bid), "com.example.coolapp");
+    g_pulse_rules[0].enabled = 1;
+    g_pulse_rules[0].target_mb = 150;
+    g_pulse_rules[0].n_min = 3;
+    g_pulse_rules[0].daymax = 6;
+    g_pulse_rules[0].delay_s = 10;
+    g_nrestart_rules = 0;
+    g_pulse_cfg_file_absent = 0;
+    pthread_rwlock_unlock(&s_rule_lock);
+
+    pthread_mutex_lock(&s_pulse_mutex);
+    g_npulse_app_states = 1;
+    memset(&g_pulse_app_states[0], 0, sizeof(g_pulse_app_states[0]));
+    snprintf(g_pulse_app_states[0].bid, sizeof(g_pulse_app_states[0].bid), "com.example.coolapp");
+    g_pulse_app_states[0].tracked_pid = 8101;
+    g_pulse_app_states[0].in_bg = 1;
+    g_pulse_app_states[0].bg_start_mono = 5000;
+    g_pulse_app_states[0].last_pulse_mono = 4990; /* deadline=5025 -> 5025-4990=35 < 180s cooldown */
+    g_pulse_app_states[0].day_count = 1;
+    g_pulse_app_states[0].ctrl_day_count = 0;
+    snprintf(g_pulse_app_states[0].day_date, sizeof(g_pulse_app_states[0].day_date), "%s", today);
+    snprintf(g_pulse_global_today_date, sizeof(g_pulse_global_today_date), "%s", today);
+    g_pulse_global_today_count = 1;
+    g_pulse_ctrl_global_today_count = 0;
+    pthread_mutex_unlock(&s_pulse_mutex);
+
+    /* 9.1 DIAG_OFF + cooldown / daymax (with unused ctrl quota): MUST NOT open 5s gate */
+    atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
+    int open_off = -1, reason_off = -1;
+    int w_off = pulse_next_wait_ms(5010, 60, &open_off, &reason_off);
+    CHECK(w_off == 60000 && open_off == 0 && reason_off == JP_WAIT_REASON_NORMAL,
+          "9.1 DIAG_OFF in cooldown returns 60000, open=0, reason=NORMAL (no 5s gate)");
+
+    pthread_mutex_lock(&s_pulse_mutex);
+    g_pulse_app_states[0].last_pulse_mono = 4000; /* cooldown expired */
+    g_pulse_app_states[0].day_count = 6;          /* == daymax */
+    pthread_mutex_unlock(&s_pulse_mutex);
+    int open_dm_off = -1, reason_dm_off = -1;
+    int w_dm_off = pulse_next_wait_ms(5010, 60, &open_dm_off, &reason_dm_off);
+    CHECK(w_dm_off == 60000 && open_dm_off == 0 && reason_dm_off == JP_WAIT_REASON_NORMAL,
+          "9.1 DIAG_OFF at daymax returns 60000, open=0, reason=NORMAL (no 5s gate)");
+
+    /* Restore cooldown fixture for 9.2 DIAG_BASIC control */
+    pthread_mutex_lock(&s_pulse_mutex);
+    g_pulse_app_states[0].last_pulse_mono = 4990;
+    g_pulse_app_states[0].day_count = 1;
+    pthread_mutex_unlock(&s_pulse_mutex);
+
+    /* 9.2 DIAG_BASIC + same cooldown scenario with ctrl quota: opens gate */
+    atomic_store_explicit(&g_diag_level, DIAG_BASIC, memory_order_release);
+    int open_bas = -1, reason_bas = -1;
+    int w_bas = pulse_next_wait_ms(5010, 60, &open_bas, &reason_bas);
+    CHECK(open_bas == 1 && w_bas < 60000,
+          "9.2 DIAG_BASIC in cooldown with ctrl quota keeps gate open");
+    printf("  [9.1-9.2] pulse_next_wait_ms: DIAG_OFF_cd(w=%d open=%d r=%d) DIAG_OFF_daymax(w=%d open=%d r=%d) vs DIAG_BASIC_cd(w=%d open=%d r=%d)\n",
+           w_off, open_off, reason_off, w_dm_off, open_dm_off, reason_dm_off,
+           w_bas, open_bas, reason_bas);
+
+    /* 9.3-9.6 pulse_check_candidate() at elapsed>=25s: cooldown / daymax / global_cap vs true late */
+    atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
+    g_loglevel = JP_LOG_INFO;
+    memset(&g_mock_rusage, 0, sizeof(g_mock_rusage));
+    g_mock_rusage_rc = 0;
+    g_mock_rusage.ri_phys_footprint = 300ULL * 1024ULL * 1024ULL; /* 300 MB > 150 MB target */
+    const char *app_path = "/var/containers/Bundle/Application/UUID/CoolApp.app/CoolApp";
+    uint64_t fp_out = 0;
+    int skip_ctrl = 0;
+
+    /* 9.3 Whole 25s window inside cooldown -> returns 0 and 0 PULSE_LATE */
+    test_logs_reset();
+    pulse_app_state_t st;
+    memset(&st, 0, sizeof(st));
+    snprintf(st.bid, sizeof(st.bid), "com.example.coolapp");
+    st.tracked_pid = 8101;
+    st.in_bg = 1;
+    st.bg_start_mono = 5000;
+    st.last_pulse_mono = 4990; /* 5025 - 4990 = 35 < 180 */
+    st.day_count = 1;
+    g_pulse_global_today_count = 1;
+    int rc_cd = pulse_check_candidate(&g_pulse_rules[0], &st, 8101, 30, app_path, 5030, &fp_out, &skip_ctrl);
+    CHECK(rc_cd == 0 && test_logs_count_substr("PULSE_LATE") == 0 && st.pulse_late_this_bg == 1,
+          "9.3 elapsed>=25s wholly in cooldown suppresses PULSE_LATE and latches pulse_late_this_bg");
+
+    /* 9.4 Already at daymax -> returns 0 and 0 PULSE_LATE */
+    test_logs_reset();
+    memset(&st, 0, sizeof(st));
+    snprintf(st.bid, sizeof(st.bid), "com.example.coolapp");
+    st.tracked_pid = 8102;
+    st.in_bg = 1;
+    st.bg_start_mono = 5000;
+    st.last_pulse_mono = 4000; /* cooldown expired */
+    st.day_count = 6;          /* == daymax */
+    g_pulse_global_today_count = 6;
+    int rc_dm = pulse_check_candidate(&g_pulse_rules[0], &st, 8102, 30, app_path, 5030, &fp_out, &skip_ctrl);
+    CHECK(rc_dm == 0 && test_logs_count_substr("PULSE_LATE") == 0 && st.pulse_late_this_bg == 1,
+          "9.4 elapsed>=25s at daymax suppresses PULSE_LATE");
+
+    /* 9.5 Already at PULSE_GLOBAL_DAYMAX -> returns 0 and 0 PULSE_LATE */
+    test_logs_reset();
+    memset(&st, 0, sizeof(st));
+    snprintf(st.bid, sizeof(st.bid), "com.example.coolapp");
+    st.tracked_pid = 8103;
+    st.in_bg = 1;
+    st.bg_start_mono = 5000;
+    st.last_pulse_mono = 4000;
+    st.day_count = 1;
+    g_pulse_global_today_count = PULSE_GLOBAL_DAYMAX;
+    int rc_gl = pulse_check_candidate(&g_pulse_rules[0], &st, 8103, 30, app_path, 5030, &fp_out, &skip_ctrl);
+    CHECK(rc_gl == 0 && test_logs_count_substr("PULSE_LATE") == 0 && st.pulse_late_this_bg == 1,
+          "9.5 elapsed>=25s at PULSE_GLOBAL_DAYMAX suppresses PULSE_LATE");
+
+    /* 9.6 Negative control (true late): cooldown expired mid-window (deadline 5025 - 4845 = 180 >= 180) */
+    test_logs_reset();
+    memset(&st, 0, sizeof(st));
+    snprintf(st.bid, sizeof(st.bid), "com.example.coolapp");
+    st.tracked_pid = 8104;
+    st.in_bg = 1;
+    st.bg_start_mono = 5000;
+    st.last_pulse_mono = 4845; /* 5025 - 4845 == 180 == n_min*60 */
+    st.day_count = 1;
+    g_pulse_global_today_count = 1;
+    int rc_late = pulse_check_candidate(&g_pulse_rules[0], &st, 8104, 30, app_path, 5030, &fp_out, &skip_ctrl);
+    int late_cnt = test_logs_count_substr("PULSE_LATE");
+    CHECK(rc_late == 0 && late_cnt == 1,
+          "9.6 true late (cooldown expired within 25s window, elapsed=30s) emits exactly 1 PULSE_LATE");
+    printf("  [9.3-9.6] PULSE_LATE suppression: cd_rc=%d dm_rc=%d gl_rc=%d true_late_logs=%d\n",
+           rc_cd, rc_dm, rc_gl, late_cnt);
+
+    /* Cleanup shared state */
+    pthread_mutex_lock(&s_pulse_mutex);
+    g_npulse_app_states = 0;
+    g_pulse_global_today_count = 0;
+    pthread_mutex_unlock(&s_pulse_mutex);
+    pthread_rwlock_wrlock(&s_rule_lock);
+    g_npulse_rules = 0;
+    pthread_rwlock_unlock(&s_rule_lock);
+
+    printf("[9] Item 2 DIAG_OFF ctrl gate & cooldown/cap false PULSE_LATE regression OK\n");
+}
+
+/* [10] App-side 8 write-entry groups, BANDS stale guard, and 3-state PID check static assertions */
+static void test_task_20261225_app_static_anchors(void) {
+    char *mh = read_repo_rel_file("src/app/JPModels.h");
+    char *mm = read_repo_rel_file("src/app/JPModels.m");
+    char *dm = read_repo_rel_file("src/app/JPDaemonManager.m");
+    char *mt = read_repo_rel_file("src/app/JPMainTabVC.m");
+    char *sv = read_repo_rel_file("src/app/JPSharedViews.m");
+    char *bk = read_repo_rel_file("src/app/JPBgKillTabVC.m");
+    char *rp = read_repo_rel_file("src/app/JPRestartPulseTabVC.m");
+    char *mn = read_repo_rel_file("src/app/main.m");
+    char *sl = read_repo_rel_file("src/app/JPSLCManager.m");
+
+    CHECK(mh && mm && dm && mt && sv && bk && rp && mn && sl,
+          "10.0 read all src/app source files");
+    if (mh && mm && dm && mt && sv && bk && rp && mn && sl) {
+        /* 10.1 JPModels.h declarations */
+        CHECK(strstr(mh, "extern void JPPokeDaemon(void);") != NULL &&
+              strstr(mh, "extern BOOL JPWriteConfigAndPoke(") != NULL &&
+              strstr(mh, "JPPidCheckResult") != NULL &&
+              strstr(mh, "JPPidCheckUnknown") != NULL &&
+              strstr(mh, "JPCheckPidJetpilotd") != NULL,
+              "10.1 JPModels.h declares JPPokeDaemon, JPWriteConfigAndPoke, JPPidCheckResult, JPCheckPidJetpilotd");
+
+        /* 10.2 JPDaemonManager.m: notify_post, JPWriteConfigAndPoke, stopDaemon poke, A1 daemonState */
+        CHECK(strstr(dm, "#include <notify.h>") != NULL &&
+              strstr(dm, "notify_post(\"com.lili.jetpilot.wake\")") != NULL &&
+              strstr(dm, "BOOL JPWriteConfigAndPoke(") != NULL,
+              "10.2 JPDaemonManager.m implements JPPokeDaemon via notify_post and JPWriteConfigAndPoke");
+        const char *stop_fn = strstr(dm, "+ (void)stopDaemon");
+        const char *stop_end = stop_fn ? strstr(stop_fn, "\n}\n") : NULL;
+        const char *stop_rm = stop_fn ? strstr(stop_fn, "removeItemAtPath:kFlag") : NULL;
+        const char *stop_poke = stop_rm ? strstr(stop_rm, "JPPokeDaemon();") : NULL;
+        CHECK(stop_fn && stop_end && stop_rm && stop_poke && stop_poke < stop_end,
+              "10.2 JPDaemonManager.m stopDaemon calls JPPokeDaemon() after removing kFlag");
+        const char *ds_fn = strstr(dm, "daemonStateWithLastSpawnTime:");
+        const char *ds_end = ds_fn ? strstr(ds_fn, "\n}\n") : NULL;
+        const char *ds_chk = ds_fn ? strstr(ds_fn, "JPCheckPidJetpilotd(") : NULL;
+        CHECK(ds_fn && ds_end && ds_chk && ds_chk < ds_end,
+              "10.2 JPDaemonManager.m daemonStateWithLastSpawnTime uses JPCheckPidJetpilotd");
+
+        /* 10.3 All 8 write entry groups & 0 bare writeToFile:kConfig outside JPWriteConfigAndPoke */
+        int mt_cfg_calls = count_substr_exact(mt, "JPWriteConfigAndPoke(");
+        int sv_cfg_calls = count_substr_exact(sv, "JPWriteConfigAndPoke(");
+        int mm_pokes     = count_substr_exact(mm, "JPPokeDaemon();");
+        CHECK(mt_cfg_calls == 5, "10.3 JPMainTabVC.m has exactly 5 JPWriteConfigAndPoke calls");
+        CHECK(sv_cfg_calls == 1, "10.3 JPSharedViews.m has exactly 1 JPWriteConfigAndPoke call");
+        CHECK(mm_pokes == 4, "10.3 JPModels.m has 4 JPPokeDaemon() calls (bands.req, pulse, bgkill, restart)");
+
+        const char *diag_fn = strstr(rp, "- (void)selectDiagLevel:");
+        const char *diag_end = diag_fn ? strstr(diag_fn, "\n}\n") : NULL;
+        const char *diag_poke = diag_fn ? strstr(diag_fn, "JPPokeDaemon();") : NULL;
+        CHECK(diag_fn && diag_end && diag_poke && diag_poke < diag_end,
+              "10.3 JPRestartPulseTabVC.m selectDiagLevel calls JPPokeDaemon() on ok");
+
+        int bare_dm = count_bare_write_kconfig(dm);
+        int bare_other = count_bare_write_kconfig(mm) + count_bare_write_kconfig(mt) +
+                         count_bare_write_kconfig(sv) + count_bare_write_kconfig(bk) +
+                         count_bare_write_kconfig(rp) + count_bare_write_kconfig(mn) +
+                         count_bare_write_kconfig(sl);
+        CHECK(bare_dm == 1 && bare_other == 0,
+              "10.3 zero bare writeToFile:kConfig outside JPWriteConfigAndPoke definition");
+
+        /* 10.4 JPModels.m BANDS stale guard & usleep */
+        CHECK(strstr(mm, "#include <unistd.h>") != NULL &&
+              strstr(mm, "JP_BANDS_MAX_STALE_SEC") != NULL &&
+              strstr(mm, "stale=") != NULL &&
+              strstr(mm, "usleep(") != NULL &&
+              strstr(mm, "BANDS ok ") != NULL &&
+              strstr(mm, "BANDS timeout ") != NULL,
+              "10.4 JPModels.m has unistd.h, JP_BANDS_MAX_STALE_SEC, stale=, usleep(, BANDS ok/timeout");
+
+        /* 10.5 3-state PID check in JPMainTabVC.m, JPBgKillTabVC.m, JPRestartPulseTabVC.m */
+        const char *tab_srcs[3] = { mt, bk, rp };
+        const char *tab_names[3] = { "JPMainTabVC.m", "JPBgKillTabVC.m", "JPRestartPulseTabVC.m" };
+        for (int i = 0; i < 3; i++) {
+            const char *chk = strstr(tab_srcs[i], "JPPidCheckResult pidChk");
+            const char *unk = chk ? strstr(chk, "pidChk == JPPidCheckUnknown") : NULL;
+            const char *els = unk ? strstr(unk, "} else {") : NULL;
+            const char *rm  = unk ? strstr(unk, "removeItemAtPath:kPidFile") : NULL;
+            CHECK(chk && unk && els && rm && unk < els && els < rm,
+                  tab_names[i]);
+        }
+        const char *wex = strstr(mt, "BOOL JPWaitForDaemonExit(");
+        const char *wex_end = wex ? strstr(wex, "\n}\n") : NULL;
+        const char *wex_chk = wex ? strstr(wex, "JPCheckPidJetpilotd(pid, NULL, NULL) == JPPidCheckNoMatch") : NULL;
+        CHECK(wex && wex_end && wex_chk && wex_chk < wex_end,
+              "10.5 JPWaitForDaemonExit only treats JPPidCheckNoMatch as exited");
+
+        printf("  [10] static anchors: mt_cfg=%d sv_cfg=%d mm_pokes=%d bare_dm=%d bare_other=%d\n",
+               mt_cfg_calls, sv_cfg_calls, mm_pokes, bare_dm, bare_other);
+    }
+    free(mh); free(mm); free(dm); free(mt); free(sv); free(bk); free(rp); free(mn); free(sl);
+
+    printf("[10] App 8 write-entry groups + BANDS stale guard + 3-state PID anchors OK\n");
+}
+
 int main(void) {
     test_f1_config_stat_gate();
     test_f2_missing_config_preserve_and_logs();
@@ -1569,6 +2059,9 @@ int main(void) {
     test_task_20261224_02_regressions();
     test_layer2_prot_exit_health_and_start();
     test_layer3_applog_rotation_and_app_anchors();
+    test_task_20261225_poke_and_loaders();
+    test_task_20261225_pulse_gate_and_late();
+    test_task_20261225_app_static_anchors();
 
     unlink(CONFIG_PATH);
     unlink(FLAG_PATH);

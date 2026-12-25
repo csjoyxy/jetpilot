@@ -2050,7 +2050,7 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
                 [newLines insertObject:[NSString stringWithFormat:@"loglevel %@", newLevel] atIndex:0];
             }
             NSString *outContent = [newLines componentsJoinedByString:@"\n"];
-            ok = [outContent writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:&err];
+            ok = JPWriteConfigAndPoke(outContent, &err);
         }
         if (!ok) {
             JPAppLog(@"CFG_SAVE fail file=config.txt_loglevel code=%ld", (long)err.code);

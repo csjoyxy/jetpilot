@@ -1835,6 +1835,9 @@ typedef struct {
     _Atomic uint32_t n_apm_drop;       /* appmon 回调原子写入 */
     uint32_t n_pidp_fail;
     uint32_t n_prot_gone;
+    uint32_t wk_poke;
+    uint32_t poke_empty;
+    uint32_t poke_mute;
 
     _Atomic uint64_t pulse_worker_ms;  /* worker 写 (relaxed)，主循环每小时原子交换清零 */
 
@@ -1876,7 +1879,7 @@ static _Atomic uint32_t g_apm_drop_unreported = 0;
 
 static time_t mono_now(void);
 
-static void jp_health_reset_all(void) {
+static __attribute__((unused)) void jp_health_reset_all(void) {
     for (int i = 0; i < JP_HEALTH_CAT_N; i++) {
         atomic_store_explicit(&g_health_last_mono[i], 0, memory_order_relaxed);
     }
@@ -2641,18 +2644,132 @@ static void lockmon_init(void) {
     lock_refresh();
 }
 
-/* 多路事件睡眠（毫秒精度）：同时监听锁屏状态变化 fd 与 APPMON 前后台推送管道。
+#define JP_POKE_NOTIFY_NAME      "com.lili.jetpilot.wake"
+#define JP_POKE_DRAIN_MAX_TOKENS 32
+#define JP_POKE_CB_WINDOW_SEC    10
+#define JP_POKE_CB_THRESHOLD     5    /* 10s 滑窗内空 poke > 5 次（即第 6 次）触发熔断 */
+#define JP_POKE_CB_MUTE_SEC      60   /* 暂停监听 60s 后自动恢复，熔断期只降级响应不影响守护 */
+
+static int    g_poke_token = -1;
+static int    g_poke_fd    = -1;
+static int    g_poke_muted = 0;
+static time_t g_poke_mute_until_mono = 0;
+static time_t g_poke_empty_ts[JP_POKE_CB_THRESHOLD + 1];
+static int    g_poke_empty_head = 0;
+static int    g_poke_empty_count = 0;
+
+static void pokemon_init(void) {
+    if (notify_register_file_descriptor(JP_POKE_NOTIFY_NAME,
+            &g_poke_fd, 0, &g_poke_token) != NOTIFY_STATUS_OK || g_poke_fd < 0) {
+        g_poke_fd = -1;
+        g_poke_token = -1;
+        return;
+    }
+    int fl = fcntl(g_poke_fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(g_poke_fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        if (g_poke_token >= 0) (void)notify_suspend(g_poke_token);
+        g_poke_fd = -1;
+        g_poke_token = -1;
+        return;
+    }
+    int fdfl = fcntl(g_poke_fd, F_GETFD, 0);
+    if (fdfl >= 0) {
+        (void)fcntl(g_poke_fd, F_SETFD, fdfl | FD_CLOEXEC);
+    }
+}
+
+static int jp_poke_drain_fd(int fd) {
+    if (fd < 0) return 0;
+    int drained = 0;
+    int eintr_retries = 0;
+    while (drained < JP_POKE_DRAIN_MAX_TOKENS) {
+        int tok = 0;
+        ssize_t n = read(fd, &tok, sizeof(tok));
+        if (n == (ssize_t)sizeof(tok)) {
+            drained++;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            if (++eintr_retries > JP_POKE_DRAIN_MAX_TOKENS) break;
+            continue;
+        }
+        break;
+    }
+    return drained;
+}
+
+static __attribute__((unused)) void jp_poke_cb_reset(void) {
+    g_poke_muted = 0;
+    g_poke_mute_until_mono = 0;
+    memset(g_poke_empty_ts, 0, sizeof(g_poke_empty_ts));
+    g_poke_empty_head = 0;
+    g_poke_empty_count = 0;
+}
+
+static int jp_poke_cb_record_empty(time_t now_mono) {
+    const int cap = JP_POKE_CB_THRESHOLD + 1;
+    g_self.poke_empty++;
+    g_poke_empty_ts[g_poke_empty_head] = now_mono;
+    g_poke_empty_head = (g_poke_empty_head + 1) % cap;
+    if (g_poke_empty_count < cap) {
+        g_poke_empty_count++;
+    }
+    int in_win = 0;
+    for (int i = 0; i < g_poke_empty_count; i++) {
+        time_t ts = g_poke_empty_ts[i];
+        if (now_mono >= ts && (now_mono - ts) <= JP_POKE_CB_WINDOW_SEC) {
+            in_win++;
+        }
+    }
+    if (in_win > JP_POKE_CB_THRESHOLD) {
+        g_poke_muted = 1;
+        g_poke_mute_until_mono = now_mono + JP_POKE_CB_MUTE_SEC;
+        g_poke_empty_count = 0;
+        g_poke_empty_head = 0;
+        g_self.poke_mute++;
+        if (g_poke_token >= 0) {
+            (void)notify_suspend(g_poke_token);
+        }
+        (void)jp_poke_drain_fd(g_poke_fd);
+        JPLOG(JP_WARN, "POKE   muted reason=empty_flood window=%ds limit=%d mute=%ds",
+              JP_POKE_CB_WINDOW_SEC, JP_POKE_CB_THRESHOLD, JP_POKE_CB_MUTE_SEC);
+        return 1;
+    }
+    return 0;
+}
+
+static int jp_poke_cb_maybe_resume(time_t now_mono) {
+    if (!g_poke_muted) return 0;
+    if (now_mono < g_poke_mute_until_mono &&
+        (g_poke_mute_until_mono - now_mono) <= JP_POKE_CB_MUTE_SEC) {
+        return 0;
+    }
+    (void)jp_poke_drain_fd(g_poke_fd);
+    if (g_poke_token >= 0) {
+        (void)notify_resume(g_poke_token);
+    }
+    (void)jp_poke_drain_fd(g_poke_fd);
+    g_poke_muted = 0;
+    g_poke_mute_until_mono = 0;
+    return 1;
+}
+
+/* 多路事件睡眠（毫秒精度）：同时监听锁屏状态变化 fd、App 即时唤醒 poke fd 与 APPMON 前后台推送管道。
  * 任一事件到达立即唤醒；APPMON 唤醒后做 80ms 微聚合，待 runningboardd 完成
  * XNU Jetsam 档位切换再返回主循环，兼顾毫秒响应与单次到位。 */
-static void wait_events_ms(int timeout_ms, int *lock_changed_out, int *appmon_woke_out, int *lock_woke_out) {
+static void wait_events_ms_ex(int timeout_ms, int *lock_changed_out,
+                              int *appmon_woke_out, int *lock_woke_out,
+                              int *poke_woke_out) {
     if (lock_changed_out) *lock_changed_out = 0;
     if (appmon_woke_out) *appmon_woke_out = 0;
     if (lock_woke_out) *lock_woke_out = 0;
+    if (poke_woke_out) *poke_woke_out = 0;
     if (g_got_sigterm || timeout_ms <= 0) return;
 
     int lfd = g_lock_fd;
     int afd = g_appmon_pipe[0];
-    if (lfd < 0 && afd < 0) {
+    int pfd = (!g_poke_muted) ? g_poke_fd : -1;
+    if (lfd < 0 && afd < 0 && pfd < 0) {
         int rem_ms = timeout_ms;
         while (rem_ms > 0 && !g_got_sigterm) {
             int step_ms = (rem_ms > 1000) ? 1000 : rem_ms;
@@ -2673,9 +2790,14 @@ static void wait_events_ms(int timeout_ms, int *lock_changed_out, int *appmon_wo
         FD_SET(afd, &rf);
         if (afd > max_fd) max_fd = afd;
     }
+    if (pfd >= 0) {
+        FD_SET(pfd, &rf);
+        if (pfd > max_fd) max_fd = pfd;
+    }
     struct timeval tv = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
     if (select(max_fd + 1, &rf, NULL, NULL, &tv) > 0) {
         int lc = 0;
+        int pw = 0;
         if (lfd >= 0 && FD_ISSET(lfd, &rf)) {
             if (lock_woke_out) *lock_woke_out = 1;
             int tok;
@@ -2689,15 +2811,25 @@ static void wait_events_ms(int timeout_ms, int *lock_changed_out, int *appmon_wo
             lc = (was != jp_locked_now());
             if (lock_changed_out) *lock_changed_out = lc;
         }
+        if (pfd >= 0 && FD_ISSET(pfd, &rf)) {
+            (void)jp_poke_drain_fd(pfd);
+            pw = 1;
+            if (poke_woke_out) *poke_woke_out = 1;
+        }
         if (afd >= 0 && FD_ISSET(afd, &rf)) {
             appmon_drain_pipe();
             if (appmon_woke_out) *appmon_woke_out = 1;
-            if (!g_got_sigterm && !lc) {
+            if (!g_got_sigterm && !lc && !pw) {
                 usleep(80 * 1000);
                 appmon_drain_pipe();
             }
         }
     }
+}
+
+static __attribute__((unused)) void wait_events_ms(int timeout_ms, int *lock_changed_out,
+                                                   int *appmon_woke_out, int *lock_woke_out) {
+    wait_events_ms_ex(timeout_ms, lock_changed_out, appmon_woke_out, lock_woke_out, NULL);
 }
 
 /* =========================================================================
@@ -3776,8 +3908,10 @@ static int diag_auto_fallback_check(time_t now_wall) {
 }
 
 static jp_file_stamp_t s_restart_cfg_stamp = {0};
+static int s_restart_last_changed = 0;
 
 static int restart_load_config(void) {
+    s_restart_last_changed = 0;
     int file_absent = 0;
     FILE *f = NULL;
     int rc = jp_config_open(RESTART_CONFIG_PATH, &s_restart_cfg_stamp, "RST", &file_absent, &f);
@@ -3788,6 +3922,7 @@ static int restart_load_config(void) {
     if (rc < 0) {
         return g_restart_cfg_file_absent ? -1 : 0;
     }
+    s_restart_last_changed = 1;
 
     restart_rule_t parsed_rules[RESTART_MAX_RULES];
     int nparsed = 0;
@@ -4075,7 +4210,10 @@ static int pulse_find_rule(const char *bid, pulse_rule_t *out) {
  * 写锁完全释放后才可调用（两锁不嵌套，见 :1989-1994 注释）。 */
 static void pulse_clear_unresponsive_bids(const char (*bids)[128], int nclear);
 
+static int s_pulse_last_changed = 0;
+
 static int pulse_load_config(void) {
+    s_pulse_last_changed = 0;
     int file_absent = 0;
     FILE *f = NULL;
     int rc = jp_config_open(PULSE_CONFIG_PATH, &s_pulse_cfg_stamp, "PLS", &file_absent, &f);
@@ -4086,6 +4224,7 @@ static int pulse_load_config(void) {
     if (rc < 0) {
         return g_pulse_cfg_file_absent ? -1 : 0;
     }
+    s_pulse_last_changed = 1;
 
     pulse_rule_t parsed_rules[PULSE_MAX_RULES];
     int nparsed = 0;
@@ -4872,6 +5011,19 @@ static int pulse_check_candidate(const pulse_rule_t *rule, pulse_app_state_t *st
 
     /* 截止时间检查 (Place 1 入队前检查)：bg_start + 25 秒之前才能真正开始 (C2-T / D1-a) */
     if (elapsed_sec >= PULSE_DEADLINE_BG_SEC) {
+        time_t deadline_mono = st->bg_start_mono + PULSE_DEADLINE_BG_SEC;
+        int win_cooldown = (rule->n_min > 0 && st->last_pulse_mono > 0 &&
+                            st->last_pulse_mono <= deadline_mono &&
+                            (deadline_mono - st->last_pulse_mono) < (time_t)rule->n_min * 60);
+        int win_daymax = (st->day_count >= rule->daymax);
+        int win_global = (g_pulse_global_today_count >= PULSE_GLOBAL_DAYMAX);
+        if (win_cooldown || win_daymax || win_global) {
+            st->pulse_late_this_bg = 1; /* 静默封口，避免后续慢轮重复检查 */
+            diag_skip_note(dbid, dseq,
+                           win_global ? DSK_GLOBAL_CAP : (win_cooldown ? DSK_COOLDOWN : DSK_DAYMAX),
+                           drnd, delp, (int)cur);
+            return 0;
+        }
         if (!st->pulse_late_this_bg) {
             st->pulse_late_this_bg = 1;
             JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", rule->bid, (int)pid, (long)elapsed_sec, jp_locked_now());
@@ -6067,6 +6219,9 @@ static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t no
     uint32_t apm_drop  = atomic_exchange_explicit(&g_self.n_apm_drop, 0, memory_order_relaxed);
     uint32_t pidp_fail = g_self.n_pidp_fail;
     uint32_t prot_gone = g_self.n_prot_gone;
+    uint32_t wk_poke   = g_self.wk_poke;
+    uint32_t poke_empty = g_self.poke_empty;
+    uint32_t poke_mute  = g_self.poke_mute;
 
     g_self.wk_timeout_fast = 0;
     g_self.wk_timeout_slow = 0;
@@ -6089,6 +6244,9 @@ static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t no
     g_self.n_set_fail      = 0;
     g_self.n_pidp_fail     = 0;
     g_self.n_prot_gone     = 0;
+    g_self.wk_poke         = 0;
+    g_self.poke_empty      = 0;
+    g_self.poke_mute       = 0;
 
     /* 独立于 diag_level_now() 门控之外，始终走 JPLOG(JP_INFO) 输出 */
     JPLOG(JP_INFO,
@@ -6097,7 +6255,8 @@ static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t no
           "cfg_parse=%u slow=%u fast=%u pulse_ms=%llu cpu_ms=%llu "
           "idle_wk=%llu intr_wk=%llu energy=%llu "
           "fp_kb=%llu sl_per=%u sl_apm=%u sl_lck=%u sl_bnd=%u sl_cfg=%u sl_rst=%u "
-          "slow_ms=%llu set_fail=%u io_fail=%u apm_drop=%u pidp_fail=%u prot_gone=%u",
+          "slow_ms=%llu set_fail=%u io_fail=%u apm_drop=%u pidp_fail=%u prot_gone=%u "
+          "wk_poke=%u poke_empty=%u poke_mute=%u",
           emit_hour, locked_min,
           wk_fast, wk_slow, wk_g250, wk_g5,
           wk_app, wk_lock, wk_cfgm,
@@ -6111,7 +6270,8 @@ static int self_hourly_check(time_t now_wall, const struct tm *now_tm, time_t no
           (unsigned long long)fp_kb,
           sl_per, sl_apm, sl_lck, sl_bnd, sl_cfg, sl_rst,
           (unsigned long long)slow_ms,
-          set_fail, io_fail, apm_drop, pidp_fail, prot_gone);
+          set_fail, io_fail, apm_drop, pidp_fail, prot_gone,
+          wk_poke, poke_empty, poke_mute);
     return 1;
 }
 
@@ -7790,7 +7950,8 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
                             (max_eval_mono - st->last_pulse_mono) < (time_t)rule->n_min * 60);
         int daymax_hit = (eff_day_count >= rule->daymax);
         int global_hit = (eff_global_day_count >= PULSE_GLOBAL_DAYMAX);
-        int ctrl_slots_avail = (!global_hit &&
+        int ctrl_slots_avail = (diag_level_now() >= DIAG_BASIC &&
+                                !global_hit &&
                                 eff_ctrl_day_count < PULSE_CTRL_APP_DAYMAX &&
                                 eff_ctrl_global_day_count < PULSE_CTRL_GLOBAL_DAYMAX);
         if (global_hit || ((cooldown_hit || daymax_hit) && !ctrl_slots_avail)) {
@@ -9230,7 +9391,10 @@ static void bgkill_write_status(FILE *m) {
     }
 }
 
+static int s_bgkill_last_changed = 0;
+
 static int bgkill_load_config(void) {
+    s_bgkill_last_changed = 0;
     int file_absent = 0;
     FILE *f = NULL;
     int rc = jp_config_open(BGKILL_CONFIG_PATH, &s_bgkill_cfg_stamp, "BGK", &file_absent, &f);
@@ -9241,6 +9405,7 @@ static int bgkill_load_config(void) {
     if (rc < 0) {
         return g_bgkill_cfg_file_absent ? -1 : 0;
     }
+    s_bgkill_last_changed = 1;
 
     if (file_absent || !f) {
         g_bgkill_cfg_file_absent = 1;
@@ -11199,6 +11364,18 @@ static int jp_appmon_lightweight_eligible(int slow_round_now, int prev_appmon_wo
             !handle_bands_req && next_timer_due_ms > 0 && now_ms < next_timer_due_ms);
 }
 
+static int jp_poke_is_empty(int prev_poke_woke, int prev_lock_woke, int prev_appmon_woke,
+                            int slow_round_now, int any_cfg_changed, int diag_changed,
+                            int handle_bands_req, int appmon_has_action) {
+    return (prev_poke_woke && !prev_lock_woke && !prev_appmon_woke &&
+            !slow_round_now && !any_cfg_changed && !diag_changed &&
+            !handle_bands_req && !appmon_has_action);
+}
+
+static int jp_poke_empty_sleep_eligible(int poke_empty, int64_t next_timer_due_ms, int64_t now_ms) {
+    return (poke_empty && next_timer_due_ms > 0 && now_ms < next_timer_due_ms);
+}
+
 static int jp_calc_resume_wait_ms(int64_t next_timer_due_ms, int64_t now_ms,
                                   int pulse_wait_ms, int prev_wait_reason,
                                   int cur_wait_reason) {
@@ -11402,6 +11579,7 @@ int main(int argc, char *argv[]) {
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
     init_loglevel();  /* 从启动第一行起按配置 loglevel 过滤 (P1) */
     lockmon_init();  /* 锁屏监听（失败则保持常速轮询，不影响保护） */
+    pokemon_init();  /* App 即时唤醒通道（失败 fail-open 保持既有轮询） */
     appmon_init();   /* v0.8.7: 前后台事件推送监听（失败自动回退 20s 慢轮兜底） */
     load_old_targets();  /* 启动时导入旧 status.txt 记录供首轮认领 */
     restart_state_load();  /* 启动时载入重启计数状态 (v0.7.7 C2) */
@@ -11431,6 +11609,7 @@ int main(int argc, char *argv[]) {
     int have_pending_wake = 0;
     int prev_lock_woke = 0;
     int prev_appmon_woke = 0;
+    int prev_poke_woke = 0;
     int prev_wait_reason = JP_WAIT_REASON_NORMAL;
     int prev_cfg_missing = 0;
     int64_t next_timer_due_ms = 0;
@@ -11446,6 +11625,8 @@ int main(int argc, char *argv[]) {
         restart_load_config();
         pulse_load_config();
         bgkill_load_config();
+        int any_cfg_changed = config_changed || s_restart_last_changed ||
+                              s_pulse_last_changed || s_bgkill_last_changed;
 
         int appmon_need_bg_scan = 0;
         int appmon_need_fast_reassert = 0;
@@ -11521,22 +11702,53 @@ int main(int argc, char *argv[]) {
         int slow_legacy = (g_fast_mode == FAST_MODE_LEGACY);
         int slow_due = (g_slow_due_mono == 0) || (now_mono_start >= g_slow_due_mono);
         int slow_lock = jp_lock_change_needs_slow(lock_changed_prev, now_mono_start, last_slow_mono);
-        int slow_cfg = (config_changed || diag_changed);
+        int slow_cfg = (any_cfg_changed || diag_changed);
         int slow_round_now =
             slow_legacy || slow_due || slow_lock ||
             slow_cfg || handle_bands_req ||
             appmon_force_slow || rst_force_slow;
         if (have_pending_wake) {
-            self_classify_wakeup(prev_lock_woke, prev_appmon_woke, prev_cfg_missing,
-                                 prev_wait_reason, slow_round_now);
+            if (prev_poke_woke && !prev_lock_woke && !prev_appmon_woke) {
+                g_self.wk_poke++;
+            } else {
+                self_classify_wakeup(prev_lock_woke, prev_appmon_woke, prev_cfg_missing,
+                                     prev_wait_reason, slow_round_now);
+            }
             have_pending_wake = 0;
+        }
+
+        int appmon_has_action = (appmon_need_fast_reassert || appmon_need_bg_scan);
+        int poke_empty = jp_poke_is_empty(prev_poke_woke, prev_lock_woke, prev_appmon_woke,
+                                          slow_round_now, any_cfg_changed, diag_changed,
+                                          handle_bands_req, appmon_has_action);
+        if (poke_empty) {
+            (void)jp_poke_cb_record_empty(now_mono_start);
+            int64_t now_ms_pe = mono_ms_now();
+            if (jp_poke_empty_sleep_eligible(poke_empty, next_timer_due_ms, now_ms_pe)) {
+                int64_t rem = next_timer_due_ms - now_ms_pe;
+                if (rem < 1) rem = 1;
+                if (rem > 600000) rem = 600000;
+                if (should_stop() || g_got_sigterm) break;
+                (void)jp_poke_cb_maybe_resume(mono_now());
+                int appmon_woke = 0;
+                int lock_woke = 0;
+                int poke_woke = 0;
+                wait_events_ms_ex((int)rem, &lock_changed_prev, &appmon_woke, &lock_woke, &poke_woke);
+                self_lock_sync(jp_locked_now(), mono_now(), time(NULL));
+                have_pending_wake = 1;
+                prev_lock_woke = lock_woke;
+                prev_appmon_woke = appmon_woke;
+                prev_poke_woke = poke_woke;
+                prev_cfg_missing = cfg_missing_now;
+                continue;
+            }
         }
 
         int pulse_gate_active = 0;   /* D-003: 本轮门控是否打开（用于约束下一次唤醒间隔） */
         int lightweight_appmon = jp_appmon_lightweight_eligible(
             slow_round_now, prev_appmon_woke, prev_lock_woke,
-            appmon_need_fast_reassert || appmon_need_bg_scan,
-            config_changed, diag_changed, handle_bands_req,
+            appmon_has_action,
+            any_cfg_changed, diag_changed, handle_bands_req,
             next_timer_due_ms, mono_ms_now());
         if (lightweight_appmon) {
             appmon_sync_rules();
@@ -11563,13 +11775,16 @@ int main(int argc, char *argv[]) {
                 next_timer_due_ms = now_ms_lw + (int64_t)wait_ms;
             }
             if (should_stop() || g_got_sigterm) break;
+            (void)jp_poke_cb_maybe_resume(mono_now());
             int appmon_woke = 0;
             int lock_woke = 0;
-            wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke);
+            int poke_woke = 0;
+            wait_events_ms_ex(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke, &poke_woke);
             self_lock_sync(jp_locked_now(), mono_now(), time(NULL));
             have_pending_wake = 1;
             prev_lock_woke = lock_woke;
             prev_appmon_woke = appmon_woke;
+            prev_poke_woke = poke_woke;
             prev_wait_reason = wait_reason;
             prev_cfg_missing = cfg_missing_now;
             continue;
@@ -11821,7 +12036,7 @@ int main(int argc, char *argv[]) {
             }
             int idle = jp_e2_round_is_idle(run_cfg_rules, slow_round_now,
                                            slow_actions, fast_round_actions,
-                                           config_changed, diag_changed, handle_bands_req,
+                                           any_cfg_changed, diag_changed, handle_bands_req,
                                            protected_changed, applied_created,
                                            jp_locked_now(), g_appmon_active);
             if (idle) {
@@ -11853,7 +12068,7 @@ int main(int argc, char *argv[]) {
         if (jp_locked_now()) {
             if (jp_locked_backoff_should_reset(slow_actions > 0 || fast_round_actions > 0,
                                                appmon_events > 0 || prev_appmon_woke,
-                                               lock_changed_prev, config_changed,
+                                               lock_changed_prev, any_cfg_changed,
                                                handle_bands_req)) {
                 g_locked_passes = 0;
             }
@@ -11879,14 +12094,17 @@ int main(int argc, char *argv[]) {
         if (should_stop() || g_got_sigterm) break;
 
         g_locked_passes = jp_locked_backoff_next_passes(g_locked_passes, g_locked, wait_reason);
+        (void)jp_poke_cb_maybe_resume(mono_now());
         int appmon_woke = 0;
         int lock_woke = 0;
+        int poke_woke = 0;
         next_timer_due_ms = mono_ms_now() + (int64_t)wait_ms;
-        wait_events_ms(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke);
+        wait_events_ms_ex(wait_ms, &lock_changed_prev, &appmon_woke, &lock_woke, &poke_woke);
         self_lock_sync(jp_locked_now(), mono_now(), time(NULL));
         have_pending_wake = 1;
         prev_lock_woke = lock_woke;
         prev_appmon_woke = appmon_woke;
+        prev_poke_woke = poke_woke;
         prev_wait_reason = wait_reason;
         prev_cfg_missing = cfg_missing_now;
         /* 注意：锁屏时最长 180 秒才发现 running.flag 被删（停止变慢），

@@ -382,10 +382,10 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
 BOOL s_restartInProgress = NO;
 
-BOOL JPIsPidJetpilotdEx(pid_t pid, int *ppRcOut, int *ppErrnoOut) {
+JPPidCheckResult JPCheckPidJetpilotd(pid_t pid, int *ppRcOut, int *ppErrnoOut) {
     if (ppRcOut) *ppRcOut = 0;
     if (ppErrnoOut) *ppErrnoOut = 0;
-    if (pid <= 0) return NO;
+    if (pid <= 0) return JPPidCheckNoMatch;
     char path[PROC_PIDPATHINFO_MAXSIZE];
     memset(path, 0, sizeof(path));
     errno = 0;
@@ -394,21 +394,25 @@ BOOL JPIsPidJetpilotdEx(pid_t pid, int *ppRcOut, int *ppErrnoOut) {
     if (ppRcOut) *ppRcOut = rc;
     if (ppErrnoOut) *ppErrnoOut = e;
     if (rc <= 0) {
-        return NO;
+        return (e == ESRCH) ? JPPidCheckNoMatch : JPPidCheckUnknown;
     }
     const char *slash = strrchr(path, '/');
     const char *name = slash ? slash + 1 : path;
-    return (strcmp(name, "jetpilotd") == 0);
+    return (strcmp(name, "jetpilotd") == 0) ? JPPidCheckMatch : JPPidCheckNoMatch;
+}
+
+BOOL JPIsPidJetpilotdEx(pid_t pid, int *ppRcOut, int *ppErrnoOut) {
+    return JPCheckPidJetpilotd(pid, ppRcOut, ppErrnoOut) == JPPidCheckMatch;
 }
 
 BOOL JPIsPidJetpilotd(pid_t pid) {
-    return JPIsPidJetpilotdEx(pid, NULL, NULL);
+    return JPCheckPidJetpilotd(pid, NULL, NULL) == JPPidCheckMatch;
 }
 
 BOOL JPWaitForDaemonExit(pid_t pid) {
     if (pid <= 0) return YES;
     for (int attempts = 0; attempts < 300; attempts++) {
-        if (!JPIsPidJetpilotd(pid)) {
+        if (JPCheckPidJetpilotd(pid, NULL, NULL) == JPPidCheckNoMatch) {
             return YES;
         }
         // 非 ESRCH/proc_pidpath 失败时（如 mobile 查 root 进程权限未知）不得当作进程已走，
@@ -442,7 +446,7 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     [fm createDirectoryAtPath:kDir withIntermediateDirectories:YES
                    attributes:@{NSFilePosixPermissions: @0755} error:nil];
     if (![fm fileExistsAtPath:kConfig]) {
-        [DefaultConfig() writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        JPWriteConfigAndPoke(DefaultConfig(), nil);
     }
 
     self.installedApps = [JPInstalledApp scanInstalledApps];
@@ -1012,7 +1016,7 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
     NSString *content = nil;
     if (![fm fileExistsAtPath:kConfig]) {
         content = DefaultConfig();
-        [content writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        JPWriteConfigAndPoke(content, nil);
     } else {
         content = [NSString stringWithContentsOfFile:kConfig encoding:NSUTF8StringEncoding error:&err];
         if (!content) {
@@ -1021,7 +1025,7 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
         }
         if (content.length == 0) {
             content = DefaultConfig();
-            [content writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            JPWriteConfigAndPoke(content, nil);
         }
     }
 
@@ -1161,7 +1165,7 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
     }
 
     NSError *err = nil;
-    BOOL ok = [outStr writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    BOOL ok = JPWriteConfigAndPoke(outStr, &err);
     if (errorOut) *errorOut = err;
     if (ok) {
         [self showSaveNotice];
@@ -1307,7 +1311,7 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
         NSError *writeErr = nil;
         BOOL ok = NO;
         if (backupContent) {
-            ok = [backupContent writeToFile:kConfig atomically:YES encoding:NSUTF8StringEncoding error:&writeErr];
+            ok = JPWriteConfigAndPoke(backupContent, &writeErr);
         }
         if (!ok) {
             UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:@"撤销失败"
@@ -1542,8 +1546,11 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
         [strongSelf stopDaemon];
         NSString *pidStr = [NSString stringWithContentsOfFile:kPidFile encoding:NSUTF8StringEncoding error:nil];
         pid_t pid = (pid_t)[pidStr intValue];
-        if (pid > 0 && JPIsPidJetpilotd(pid)) {
+        JPPidCheckResult pidChk = (pid > 0) ? JPCheckPidJetpilotd(pid, NULL, NULL) : JPPidCheckNoMatch;
+        if (pidChk == JPPidCheckMatch) {
             kill(pid, SIGTERM);
+        } else if (pidChk == JPPidCheckUnknown) {
+            /* 权限未知（如 EPERM）：严禁删 kPidFile 或置 pid=0，交由 JPWaitForDaemonExit 看 pid 文件等待 */
         } else {
             [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
             pid = 0;

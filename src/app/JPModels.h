@@ -95,6 +95,16 @@ extern NSString *ErrnoName(int err);
 extern void JPAppLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 extern BOOL JPIsPidJetpilotdEx(pid_t pid, int *ppRcOut, int *ppErrnoOut);
 
+typedef NS_ENUM(NSInteger, JPPidCheckResult) {
+    JPPidCheckMatch   = 1,   /* proc_pidpath 成功且进程名为 jetpilotd */
+    JPPidCheckNoMatch = 0,   /* pid<=0、ESRCH 或进程名明确非 jetpilotd */
+    JPPidCheckUnknown = -1,  /* EPERM 等权限未知错误：不得误判已退、不得删 pid 文件 */
+};
+extern JPPidCheckResult JPCheckPidJetpilotd(pid_t pid, int *ppRcOut, int *ppErrnoOut);
+
+extern void JPPokeDaemon(void);
+extern BOOL JPWriteConfigAndPoke(NSString *content, NSError **errorOut);
+
 typedef NS_ENUM(NSInteger, JPRuleType) {
     JPRuleTypeProtect,
     JPRuleTypeDemote

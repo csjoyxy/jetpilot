@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 NSString *const kDir        = @"/var/mobile/Library/JetPilot";
 NSString *const kConfig     = @"/var/mobile/Library/JetPilot/config.txt";
@@ -132,6 +133,9 @@ void JPAppLog(NSString *fmt, ...) {
     return snap;
 }
 
+#define JP_BANDS_POLL_TIMEOUT_SEC 15.0
+#define JP_BANDS_MAX_STALE_SEC    20.0
+
 + (void)requestSnapshotWithCompletion:(void (^)(JPBandsSnapshot *snapshot))completion {
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
     NSString *token = [NSString stringWithFormat:@"%lld_%u",
@@ -144,6 +148,8 @@ void JPAppLog(NSString *fmt, ...) {
     if (err == nil) {
         if (rename([kBandsReqTmpPath UTF8String], [kBandsReqPath UTF8String]) != 0) {
             reqErr = (NSInteger)errno;
+        } else {
+            JPPokeDaemon();
         }
     } else {
         reqErr = err.code;
@@ -151,17 +157,39 @@ void JPAppLog(NSString *fmt, ...) {
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         int attempts = 0;
+        BOOL staleExpired = NO;
         JPBandsSnapshot *result = nil;
-        while (attempts < 15) {
-            sleep(1);
+        while (attempts < 150) {
+            usleep(100 * 1000);
             attempts++;
+            double elapsedSec = CFAbsoluteTimeGetCurrent() - t0;
+            if (elapsedSec < 0.0) {
+                elapsedSec = (double)attempts * 0.1;
+            }
+            if (elapsedSec > JP_BANDS_MAX_STALE_SEC) {
+                staleExpired = YES;
+                result = nil;
+                break;
+            }
             NSString *content = [NSString stringWithContentsOfFile:kBandsPath encoding:NSUTF8StringEncoding error:nil];
             if (content.length > 0) {
                 JPBandsSnapshot *snap = [self parseSnapshotContent:content expectedToken:token];
                 if (snap) {
-                    result = snap;
+                    double acceptElapsed = CFAbsoluteTimeGetCurrent() - t0;
+                    if (acceptElapsed < 0.0) {
+                        acceptElapsed = (double)attempts * 0.1;
+                    }
+                    if (acceptElapsed > JP_BANDS_MAX_STALE_SEC) {
+                        staleExpired = YES;
+                        result = nil;
+                    } else {
+                        result = snap;
+                    }
                     break;
                 }
+            }
+            if (elapsedSec >= JP_BANDS_POLL_TIMEOUT_SEC) {
+                break;
             }
         }
         long long waitMs = (long long)((CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
@@ -173,7 +201,8 @@ void JPAppLog(NSString *fmt, ...) {
             result.reqToken = token;
             result.timedOut = YES;
             result.processes = @[];
-            JPAppLog(@"BANDS timeout wait_ms=%lld req_err=%ld", waitMs, (long)reqErr);
+            JPAppLog(@"BANDS timeout wait_ms=%lld req_err=%ld stale=%d",
+                     waitMs, (long)reqErr, staleExpired ? 1 : 0);
         } else {
             JPAppLog(@"BANDS ok wait_ms=%lld procs=%lu", waitMs, (unsigned long)result.processes.count);
         }
@@ -1030,7 +1059,9 @@ const NSInteger kPulseMaxDelayS = 20;
 
     NSError *localErr = nil;
     BOOL ok = [outStr writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&localErr];
-    if (!ok) {
+    if (ok) {
+        JPPokeDaemon();
+    } else {
         int e = errno;
         if (error) *error = localErr;
         JPAppLog(@"CFG_SAVE fail file=%@ code=%ld errno=%d",
@@ -1397,6 +1428,7 @@ static BOOL JPIsKillFrozenRawLine(NSString *rawText) {
                  path.lastPathComponent ?: @"bgkill.txt", (long)e, e);
         return NO;
     }
+    JPPokeDaemon();
 
     for (NSUInteger i = 0; i < newLines.count; i++) {
         JPBgKillLine *l = newLines[i];
@@ -1877,7 +1909,9 @@ const NSInteger kRestartLowThrWarnMB = 100;
 
     NSError *localErr = nil;
     BOOL ok = [outStr writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&localErr];
-    if (!ok) {
+    if (ok) {
+        JPPokeDaemon();
+    } else {
         int e = errno;
         if (error) *error = localErr;
         JPAppLog(@"CFG_SAVE fail file=%@ code=%ld errno=%d",
