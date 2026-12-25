@@ -1659,7 +1659,7 @@ static void test_task_20261225_poke_and_loaders(void) {
         /* Put 2 residual tokens before 6th empty poke to verify trip drains them */
         for (int i = 0; i < 2; i++) {
             int tok = 700 + i;
-            (void)write(pfd[1], &tok, sizeof(tok));
+            CHECK(write(pfd[1], &tok, sizeof(tok)) == (ssize_t)sizeof(tok), "8.2 residual token write");
         }
         int tripped6 = jp_poke_cb_record_empty(1010);
         CHECK(tripped6 == 1 && g_poke_muted == 1 && g_self.poke_empty == 6 && g_self.poke_mute == 1 &&
