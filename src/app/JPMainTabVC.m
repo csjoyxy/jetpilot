@@ -282,13 +282,13 @@ extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
         [self updateBandDisplay];
 
-        UIButton *minusBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButton *minusBtn = [JPExpandHitButton systemButton44];
         minusBtn.translatesAutoresizingMaskIntoConstraints = NO;
         [minusBtn setTitle:@"-1" forState:UIControlStateNormal];
         minusBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
         [minusBtn addTarget:self action:@selector(bandMinusTapped) forControlEvents:UIControlEventTouchUpInside];
 
-        UIButton *plusBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButton *plusBtn = [JPExpandHitButton systemButton44];
         plusBtn.translatesAutoresizingMaskIntoConstraints = NO;
         [plusBtn setTitle:@"+1" forState:UIControlStateNormal];
         plusBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
@@ -580,6 +580,9 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     self.versionWarningBanner.configuration = warnConfig;
     [self.versionWarningBanner addTarget:self action:@selector(restartDaemon) forControlEvents:UIControlEventTouchUpInside];
     self.versionWarningBanner.hidden = YES;
+    NSLayoutConstraint *warnMinH = [self.versionWarningBanner.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    warnMinH.priority = 999;
+    warnMinH.active = YES;
     [self.contentStackView addArrangedSubview:self.versionWarningBanner];
 
     // 1. Status Section
@@ -746,12 +749,15 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     self.slcStatusLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
     self.slcStatusLabel.numberOfLines = 0;
 
-    self.slcSettingsButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.slcSettingsButton = [JPExpandHitButton systemButton44];
     self.slcSettingsButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.slcSettingsButton setTitle:@"前往系统设置开启「始终」定位 ›" forState:UIControlStateNormal];
     self.slcSettingsButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     self.slcSettingsButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
     [self.slcSettingsButton addTarget:self action:@selector(openSLCSettings) forControlEvents:UIControlEventTouchUpInside];
+    NSLayoutConstraint *slcBtnMinH = [self.slcSettingsButton.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    slcBtnMinH.priority = 999;
+    slcBtnMinH.active = YES;
 
     [stack addArrangedSubview:topRow];
     [stack addArrangedSubview:self.slcStatusLabel];
@@ -808,8 +814,8 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     UIStackView *stack = [UIStackView new];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 8;
-    stack.alignment = UIStackViewAlignmentLeading;
+    stack.spacing = 0;
+    stack.alignment = UIStackViewAlignmentFill;
 
     UILabel *versionLabel = [UILabel new];
     versionLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -824,7 +830,7 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
         versionLabel.text = [NSString stringWithFormat:@"JetPilot v%@ · %@", version, commit];
     }
 
-    UIButton *repoButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *repoButton = [JPExpandHitButton systemButton44];
     repoButton.translatesAutoresizingMaskIntoConstraints = NO;
     [repoButton setTitle:@"开源仓库：github.com/csjoyxy/jetpilot" forState:UIControlStateNormal];
     [repoButton setTitleColor:UIColor.systemBlueColor forState:UIControlStateNormal];
@@ -832,7 +838,7 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     repoButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
     [repoButton addTarget:self action:@selector(openGitHubRepo) forControlEvents:UIControlEventTouchUpInside];
 
-    UIButton *logButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *logButton = [JPExpandHitButton systemButton44];
     logButton.translatesAutoresizingMaskIntoConstraints = NO;
     [logButton setTitle:@"调试日志 ›" forState:UIControlStateNormal];
     logButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightRegular];
@@ -842,13 +848,16 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     [stack addArrangedSubview:versionLabel];
     [stack addArrangedSubview:repoButton];
     [stack addArrangedSubview:logButton];
+    [stack setCustomSpacing:4 afterView:versionLabel];
     [card addSubview:stack];
 
     [NSLayoutConstraint activateConstraints:@[
+        [repoButton.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+        [logButton.heightAnchor constraintGreaterThanOrEqualToConstant:44],
         [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
         [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
         [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-12],
-        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12]
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-6]
     ]];
 
     return card;
@@ -1621,13 +1630,6 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
     CGRect rect = [self.contentStackView convertRect:self.killedStatsCard.bounds fromView:self.killedStatsCard];
     rect.origin.y += 12; // 算上 contentStackView 顶部 12pt 偏移，卡片底边完整露出 (P8)
     [self.scrollView scrollRectToVisible:rect animated:YES];
-    [UIView animateWithDuration:0.2 animations:^{
-        self.killedStatsCard.alpha = 0.5;
-    } completion:^(BOOL finished) {
-        [UIView animateWithDuration:0.3 animations:^{
-            self.killedStatsCard.alpha = 1.0;
-        }];
-    }];
 }
 
 - (void)refreshKilledStatsIfNeeded:(BOOL)force {

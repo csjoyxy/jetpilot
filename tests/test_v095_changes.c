@@ -1351,19 +1351,21 @@ static void test_v095_source_anchors(void) {
         CHECK(strstr(bm, "禁止系统冻结") != NULL &&
               strstr(bm, "noFreezeSwitchToggled:") != NULL &&
               strstr(bm, "· 禁冻结") != NULL &&
-              strstr(bm, "(self.rule.isEnabled && self.rule.noFreeze)") != NULL &&
+              strstr(bm, "self.rule.noFreeze ? @\" · 禁冻结\" : @\"\"") != NULL &&
               strstr(bm, "未启用 · 今日 %ld 次%@") == NULL &&
               strstr(bm, "self.paramLabel.numberOfLines = 0;") != NULL &&
               strstr(bm, "self.statusLabel.numberOfLines = 0;") != NULL &&
-              strstr(bm, "self.paramLabel.text = @\"未启用\";") != NULL &&
+              strstr(bm, "self.paramLabel.text = @\"未启用\";") == NULL &&
+              strstr(bm, "已停用 · 今日 %ld 次") != NULL &&
               strstr(bm, "self.statusLabel.text = [NSString stringWithFormat:@\"今日 %ld 次\", (long)today];") != NULL &&
-              strstr(bm, "self.paramLabel.text = [NSString stringWithFormat:@\"后台立即清理%@\", nfTag];") != NULL &&
-              strstr(bm, "self.paramLabel.text = [NSString stringWithFormat:@\"后台 %ld 分钟清理%@\", (long)self.rule.min, nfTag];") != NULL &&
+              strstr(bm, "后台立即清理%@") != NULL &&
+              strstr(bm, "后台 %ld 分钟清理%@") != NULL &&
+              strstr(bm, "self.paramLabel.text = paramText;") != NULL &&
               strstr(bm, "后台 %ld 分钟清理%@ · 今日 %ld 次") == NULL &&
               strstr(bm, "已在后台 %ld 分钟清理 · 今日 %ld 次%@") == NULL &&
               strstr(bm, "[self.paramLabel.trailingAnchor constraintEqualToAnchor:self.ruleSwitch.leadingAnchor constant:-8]") != NULL &&
               strstr(bm, "[self.statusLabel.trailingAnchor constraintEqualToAnchor:self.ruleSwitch.leadingAnchor constant:-8]") != NULL,
-              "JPBgKillTabVC.m splits rule summary and today count into two wrapping lines and hides badge when disabled");
+              "JPBgKillTabVC.m keeps param summary visible when disabled and shows disabled status on statusLabel");
         const char *rc_beg = strstr(rpm, "@implementation JPRestartRuleCardView");
         const char *rc_end = rc_beg ? strstr(rc_beg, "@end") : NULL;
         CHECK(rc_beg && rc_end &&
@@ -1684,6 +1686,141 @@ static void test_task_20261224_02_regressions(void) {
     printf("[7] task-20261224-02 PULSE_SKIP_CTRL DIAG gate, memlimit errno/ESRCH/EPERM, _Atomic TSan OK\n");
 }
 
+/* [8] task-20261226-01 UI bleeding-stop pack #1 static regression anchors */
+static void test_ui_bleeding_stop_anchors(void) {
+    char *svh = read_repo_file("src/app/JPSharedViews.h");
+    char *svm = read_repo_file("src/app/JPSharedViews.m");
+    char *mtm = read_repo_file("src/app/JPMainTabVC.m");
+    char *rpm = read_repo_file("src/app/JPRestartPulseTabVC.m");
+    char *bm  = read_repo_file("src/app/JPBgKillTabVC.m");
+    CHECK(svh && svm && mtm && rpm && bm, "8.0 read UI bleeding-stop source files");
+    if (svh && svm && mtm && rpm && bm) {
+        /* Item 1: two-line wrapping rule cards (JPPulseRuleCardView & JPRuleCardView) */
+        const char *pc_beg = strstr(rpm, "@implementation JPPulseRuleCardView");
+        const char *pc_end = pc_beg ? strstr(pc_beg, "@end") : NULL;
+        CHECK(pc_beg && pc_end &&
+              range_has(pc_beg, pc_end, "self.paramLabel.numberOfLines = 0;") &&
+              range_has(pc_beg, pc_end, "self.statusLabel.numberOfLines = 0;") &&
+              range_has(pc_beg, pc_end, "NSLineBreakByWordWrapping") &&
+              range_has(pc_beg, pc_end, "目标 %ld MB · 等待 %ld 秒\\n%@ · 每天 %ld 次") &&
+              range_has(pc_beg, pc_end, "[self.paramLabel.trailingAnchor constraintEqualToAnchor:self.toggleSwitch.leadingAnchor constant:-10]") &&
+              range_has(pc_beg, pc_end, "[self.statusLabel.trailingAnchor constraintEqualToAnchor:self.toggleSwitch.leadingAnchor constant:-10]") &&
+              !range_has(pc_beg, pc_end, "self.paramLabel.numberOfLines = 1;") &&
+              !range_has(pc_beg, pc_end, "self.statusLabel.numberOfLines = 1;"),
+              "8.1 JPPulseRuleCardView wraps paramLabel & statusLabel onto two lines without truncation");
+
+        const char *rc_beg = strstr(svm, "@implementation JPRuleCardView");
+        const char *rc_end = rc_beg ? strstr(rc_beg, "@end") : NULL;
+        CHECK(rc_beg && rc_end &&
+              range_has(rc_beg, rc_end, "self.pathLabel.numberOfLines = 0;") &&
+              range_has(rc_beg, rc_end, "self.statusLabel.numberOfLines = 0;") &&
+              range_has(rc_beg, rc_end, "NSLineBreakByWordWrapping") &&
+              range_has(rc_beg, rc_end, "[self.pathLabel.trailingAnchor constraintEqualToAnchor:self.bandLabel.leadingAnchor constant:-8]") &&
+              range_has(rc_beg, rc_end, "[self.statusLabel.trailingAnchor constraintEqualToAnchor:self.bandLabel.leadingAnchor constant:-8]") &&
+              !range_has(rc_beg, rc_end, "self.statusLabel.numberOfLines = 1;"),
+              "8.2 JPRuleCardView wraps pathLabel & statusLabel without single-line truncation");
+
+        /* Item 2: Tab 3 disabled card preserves param summary and shows disabled status on statusLabel */
+        const char *bk_beg = strstr(bm, "@implementation JPBgKillRuleCardView");
+        const char *bk_end = bk_beg ? strstr(bk_beg, "@end") : NULL;
+        const char *dis_beg = (bk_beg && bk_end) ? strstr(bk_beg, "else if (!self.rule.isEnabled)") : NULL;
+        const char *dis_end = (dis_beg && dis_beg < bk_end) ? strstr(dis_beg, "} else {") : NULL;
+        CHECK(bk_beg && bk_end && dis_beg && dis_end && dis_end < bk_end &&
+              range_has(dis_beg, dis_end, "self.paramLabel.text = paramText;") &&
+              range_has(dis_beg, dis_end, "已停用 · 今日 %ld 次") &&
+              strstr(bm, "self.paramLabel.text = @\"未启用\";") == NULL,
+              "8.3 JPBgKillRuleCardView preserves paramText when disabled and never overwrites with 未启用");
+
+        /* Item 3: 44x44 hit targets (JPExpandHitButton + anti-passthrough + AutoLayout >=44pt) */
+        CHECK(strstr(svh, "@interface JPExpandHitButton : UIButton") != NULL &&
+              strstr(svh, "+ (instancetype)systemButton44;") != NULL,
+              "8.4 JPSharedViews.h declares JPExpandHitButton and +systemButton44");
+        const char *eh_beg = strstr(svm, "@implementation JPExpandHitButton");
+        const char *eh_end = eh_beg ? strstr(eh_beg, "@end") : NULL;
+        CHECK(eh_beg && eh_end &&
+              range_has(eh_beg, eh_end, "pointInside:(CGPoint)point withEvent:(UIEvent *)event"),
+              "8.5 JPSharedViews.m implements JPExpandHitButton pointInside:withEvent:");
+
+        const char *bku_beg = strstr(bm, "@implementation JPBgKillUnknownLineCardView");
+        const char *bku_end = bku_beg ? strstr(bku_beg, "@end") : NULL;
+        const char *rru_beg = strstr(rpm, "@implementation JPRestartUnknownLineCardView");
+        const char *rru_end = rru_beg ? strstr(rru_beg, "@end") : NULL;
+        const char *ppu_beg = strstr(rpm, "@implementation JPPulseUnknownLineCardView");
+        const char *ppu_end = ppu_beg ? strstr(ppu_beg, "@end") : NULL;
+        CHECK(rc_beg && rc_end &&
+              range_has(rc_beg, rc_end, "self.deleteButton = [JPExpandHitButton systemButton44];") &&
+              bku_beg && bku_end &&
+              range_has(bku_beg, bku_end, "self.deleteButton = [JPExpandHitButton systemButton44];") &&
+              rru_beg && rru_end &&
+              range_has(rru_beg, rru_end, "self.deleteButton = [JPExpandHitButton systemButton44];") &&
+              ppu_beg && ppu_end &&
+              range_has(ppu_beg, ppu_end, "self.deleteButton = [JPExpandHitButton systemButton44];"),
+              "8.6 all 4 delete buttons use [JPExpandHitButton systemButton44]");
+
+        CHECK(rc_beg && rc_end &&
+              range_has(rc_beg, rc_end, "gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch") &&
+              range_has(rc_beg, rc_end, "[self.deleteButton pointInside:") &&
+              !range_has(rc_beg, rc_end, "CGRectContainsPoint(self.deleteButton.frame,") &&
+              rru_beg && rru_end &&
+              range_has(rru_beg, rru_end, "gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch") &&
+              range_has(rru_beg, rru_end, "[self.deleteButton pointInside:") &&
+              !range_has(rru_beg, rru_end, "CGRectContainsPoint(self.deleteButton.frame,"),
+              "8.7 JPRuleCardView & JPRestartUnknownLineCardView guard tap gesture against expanded deleteButton hit area");
+
+        CHECK(strstr(mtm, "UIButton *minusBtn = [JPExpandHitButton systemButton44];") != NULL &&
+              strstr(mtm, "UIButton *plusBtn = [JPExpandHitButton systemButton44];") != NULL &&
+              strstr(mtm, "self.slcSettingsButton = [JPExpandHitButton systemButton44];") != NULL &&
+              strstr(mtm, "[self.slcSettingsButton.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(mtm, "slcBtnMinH.priority = 999;") != NULL &&
+              strstr(mtm, "[self.versionWarningBanner.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(mtm, "warnMinH.priority = 999;") != NULL &&
+              strstr(mtm, "UIButton *repoButton = [JPExpandHitButton systemButton44];") != NULL &&
+              strstr(mtm, "UIButton *logButton = [JPExpandHitButton systemButton44];") != NULL &&
+              strstr(mtm, "[repoButton.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(mtm, "[logButton.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL,
+              "8.8 JPMainTabVC.m upgrades minus/plus/slcSettings/repo/log buttons and versionWarningBanner to >=44pt");
+
+        CHECK(strstr(svm, "self.killedStatsEntryButton = [JPExpandHitButton systemButton44];") != NULL &&
+              strstr(svm, "[self.killedStatsEntryButton.heightAnchor constraintEqualToConstant:44]") != NULL &&
+              strstr(svm, "[self.killedStatsEntryButton.heightAnchor constraintEqualToConstant:30]") == NULL &&
+              strstr(svm, "UIButton *manualBtn = [JPExpandHitButton systemButton44];") != NULL &&
+              strstr(svm, "[manualBtn.widthAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(svm, "[manualBtn.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(svm, "self.levelButton = [JPExpandHitButton systemButton44];") != NULL &&
+              strstr(svm, "[self.levelButton.widthAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(svm, "[self.levelButton.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL,
+              "8.9 JPSharedViews.m upgrades killedStatsEntryButton/manualBtn/levelButton to >=44pt");
+
+        CHECK(strstr(rpm, "self.diagLevelButton = [JPExpandHitButton systemButton44];") != NULL &&
+              strstr(rpm, "[self.diagLevelButton.widthAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(rpm, "[self.diagLevelButton.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(rpm, "[self.versionWarningBanner.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(rpm, "warnMinH.priority = 999;") != NULL,
+              "8.10 JPRestartPulseTabVC.m upgrades diagLevelButton & versionWarningBanner to >=44pt");
+
+        CHECK(strstr(bm, "[self.versionWarningBanner.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+              strstr(bm, "warnMinH.priority = 999;") != NULL,
+              "8.11 JPBgKillTabVC.m upgrades versionWarningBanner to >=44pt with priority 999");
+
+        /* Item 4: remove 0.5 -> 1.0 flicker animations */
+        const char *pt_beg = NULL, *pt_end = NULL;
+        CHECK(fn_slice(svm, "- (void)protectedColumnTapped {", &pt_beg, &pt_end) &&
+              !range_has(pt_beg, pt_end, "animateWithDuration") &&
+              !range_has(pt_beg, pt_end, "alpha = 0.5") &&
+              range_has(pt_beg, pt_end, "self.onTapProtected()"),
+              "8.12 JPStatusCardView -protectedColumnTapped has no 0.5 flicker animation and keeps callback");
+
+        const char *sc_beg = NULL, *sc_end = NULL;
+        CHECK(fn_slice(mtm, "- (void)scrollToKilledStatsCard {", &sc_beg, &sc_end) &&
+              !range_has(sc_beg, sc_end, "animateWithDuration") &&
+              !range_has(sc_beg, sc_end, "alpha = 0.5") &&
+              range_has(sc_beg, sc_end, "scrollRectToVisible:rect animated:YES"),
+              "8.13 MainViewController -scrollToKilledStatsCard has no 0.5 flicker animation and keeps scroll");
+    }
+    free(svh); free(svm); free(mtm); free(rpm); free(bm);
+    printf("[8] task-20261226-01 UI bleeding-stop pack #1 static anchors OK\n");
+}
+
 int main(void) {
     test_item1_post_restore_yield();
     test_item2_daytime_wake_and_scan();
@@ -1692,6 +1829,7 @@ int main(void) {
     test_v095_source_anchors();
     test_v096_m2_set_priority();
     test_task_20261224_02_regressions();
+    test_ui_bleeding_stop_anchors();
 
     unlink(CONFIG_PATH);
     unlink(BGKILL_CONFIG_PATH);

@@ -6,6 +6,13 @@
 #import "JPModels.h"
 #import "JPDaemonManager.h"
 
+@interface JPExpandHitButton : UIButton
+@property (nonatomic, assign) CGSize jpMinHitSize;
++ (instancetype)systemButtonWithMinHitSize:(CGSize)minSize;
++ (instancetype)systemButton44;
+- (CGRect)jpExpandedHitBounds;
+@end
+
 @interface JPStatusCardView : UIView
 @property (nonatomic, strong) UIView *statusDot;
 @property (nonatomic, strong) UILabel *statusTitleLabel;

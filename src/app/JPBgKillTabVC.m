@@ -164,25 +164,26 @@
 - (void)updateStatus {
     self.ruleSwitch.on = self.rule.isEnabled;
     NSInteger today = self.appState ? self.appState.today : 0;
-    NSString *nfTag = (self.rule.isEnabled && self.rule.noFreeze) ? @" · 禁冻结" : @"";
-    self.statusLabel.text = [NSString stringWithFormat:@"今日 %ld 次", (long)today];
+    NSString *nfTag = self.rule.noFreeze ? @" · 禁冻结" : @"";
+    NSString *paramText = (self.rule.min == 0)
+        ? [NSString stringWithFormat:@"后台立即清理%@", nfTag]
+        : [NSString stringWithFormat:@"后台 %ld 分钟清理%@", (long)self.rule.min, nfTag];
     if (self.rule.isDuplicate) {
         self.paramLabel.text = @"⚠️ 重复，只有第一条生效";
         self.paramLabel.textColor = UIColor.systemRedColor;
+        self.statusLabel.text = [NSString stringWithFormat:@"今日 %ld 次", (long)today];
         self.statusLabel.textColor = UIColor.secondaryLabelColor;
         self.alpha = 1.0;
     } else if (!self.rule.isEnabled) {
-        self.paramLabel.text = @"未启用";
+        self.paramLabel.text = paramText;
         self.paramLabel.textColor = UIColor.secondaryLabelColor;
+        self.statusLabel.text = [NSString stringWithFormat:@"已停用 · 今日 %ld 次", (long)today];
         self.statusLabel.textColor = UIColor.secondaryLabelColor;
         self.alpha = 0.65;
     } else {
-        if (self.rule.min == 0) {
-            self.paramLabel.text = [NSString stringWithFormat:@"后台立即清理%@", nfTag];
-        } else {
-            self.paramLabel.text = [NSString stringWithFormat:@"后台 %ld 分钟清理%@", (long)self.rule.min, nfTag];
-        }
+        self.paramLabel.text = paramText;
         self.paramLabel.textColor = UIColor.secondaryLabelColor;
+        self.statusLabel.text = [NSString stringWithFormat:@"今日 %ld 次", (long)today];
         self.statusLabel.textColor = (today > 0) ? UIColor.systemGreenColor : UIColor.secondaryLabelColor;
         self.alpha = 1.0;
     }
@@ -237,7 +238,7 @@
     self.contentLabel.text = self.line.rawText ?: @"";
     [self addSubview:self.contentLabel];
 
-    self.deleteButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.deleteButton = [JPExpandHitButton systemButton44];
     self.deleteButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.deleteButton setImage:[UIImage systemImageNamed:@"trash"] forState:UIControlStateNormal];
     self.deleteButton.tintColor = UIColor.systemRedColor;
@@ -817,6 +818,9 @@
     self.versionWarningBanner.configuration = warnConfig;
     [self.versionWarningBanner addTarget:self action:@selector(restartDaemon) forControlEvents:UIControlEventTouchUpInside];
     self.versionWarningBanner.hidden = YES;
+    NSLayoutConstraint *warnMinH = [self.versionWarningBanner.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    warnMinH.priority = 999;
+    warnMinH.active = YES;
     [self.contentStackView addArrangedSubview:self.versionWarningBanner];
 
     // Section 1: Master switch card

@@ -1,6 +1,39 @@
 #import "JPSharedViews.h"
 #include <errno.h>
 
+#pragma mark - Views: Expanded Hit-Area Button
+
+@implementation JPExpandHitButton
+
++ (instancetype)systemButtonWithMinHitSize:(CGSize)minSize {
+    JPExpandHitButton *btn = [self buttonWithType:UIButtonTypeSystem];
+    btn.jpMinHitSize = minSize;
+    return btn;
+}
+
++ (instancetype)systemButton44 {
+    return [self systemButtonWithMinHitSize:CGSizeMake(44.0, 44.0)];
+}
+
+- (CGRect)jpExpandedHitBounds {
+    CGRect bounds = self.bounds;
+    CGFloat minW = (self.jpMinHitSize.width > 0.0) ? self.jpMinHitSize.width : 44.0;
+    CGFloat minH = (self.jpMinHitSize.height > 0.0) ? self.jpMinHitSize.height : 44.0;
+    CGFloat dx = MAX(minW - bounds.size.width, 0.0);
+    CGFloat dy = MAX(minH - bounds.size.height, 0.0);
+    return CGRectInset(bounds, -0.5 * dx, -0.5 * dy);
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)event;
+    if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) {
+        return NO;
+    }
+    return CGRectContainsPoint([self jpExpandedHitBounds], point);
+}
+
+@end
+
 #pragma mark - Views: Status Card
 
 
@@ -132,7 +165,7 @@
     div2.translatesAutoresizingMaskIntoConstraints = NO;
     div2.backgroundColor = UIColor.separatorColor;
 
-    self.killedStatsEntryButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.killedStatsEntryButton = [JPExpandHitButton systemButton44];
     self.killedStatsEntryButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.killedStatsEntryButton setTitle:@"被杀统计读取中…" forState:UIControlStateNormal];
     [self.killedStatsEntryButton setTitleColor:UIColor.secondaryLabelColor forState:UIControlStateNormal];
@@ -179,12 +212,12 @@
         [div2.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16],
         [div2.heightAnchor constraintEqualToConstant:0.5],
 
-        [self.killedStatsEntryButton.topAnchor constraintEqualToAnchor:div2.bottomAnchor constant:6],
+        [self.killedStatsEntryButton.topAnchor constraintEqualToAnchor:div2.bottomAnchor constant:0],
         [self.killedStatsEntryButton.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16],
         [self.killedStatsEntryButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16],
-        [self.killedStatsEntryButton.heightAnchor constraintEqualToConstant:30],
+        [self.killedStatsEntryButton.heightAnchor constraintEqualToConstant:44],
 
-        [div3.topAnchor constraintEqualToAnchor:self.killedStatsEntryButton.bottomAnchor constant:6],
+        [div3.topAnchor constraintEqualToAnchor:self.killedStatsEntryButton.bottomAnchor constant:0],
         [div3.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:16],
         [div3.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-16],
         [div3.heightAnchor constraintEqualToConstant:0.5],
@@ -264,13 +297,6 @@
 }
 
 - (void)protectedColumnTapped {
-    [UIView animateWithDuration:0.1 animations:^{
-        self.protectedColumn.alpha = 0.5;
-    } completion:^(BOOL finished) {
-        [UIView animateWithDuration:0.15 animations:^{
-            self.protectedColumn.alpha = 1.0;
-        }];
-    }];
     if (self.onTapProtected) {
         self.onTapProtected();
     }
@@ -550,6 +576,9 @@
 
 
 
+@interface JPRuleCardView () <UIGestureRecognizerDelegate>
+@end
+
 @implementation JPRuleCardView
 
 - (instancetype)initWithRule:(JPRule *)rule delegate:(id<JPRuleCardViewDelegate>)delegate {
@@ -588,13 +617,18 @@
     self.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     self.titleLabel.textColor = UIColor.labelColor;
     self.titleLabel.text = self.rule.displayName.length > 0 ? self.rule.displayName : self.rule.pathFragment;
+    self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [self addSubview:self.titleLabel];
 
     self.pathLabel = [UILabel new];
     self.pathLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.pathLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
     self.pathLabel.textColor = UIColor.secondaryLabelColor;
-    self.pathLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.pathLabel.numberOfLines = 0;
+    self.pathLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    [self.pathLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [self.pathLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     self.pathLabel.text = (self.rule.type == JPRuleTypeProtect && self.rule.mainOnly)
         ? [NSString stringWithFormat:@"%@ · 仅主进程", self.rule.pathFragment]
         : self.rule.pathFragment;
@@ -604,16 +638,21 @@
     self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.statusLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
     self.statusLabel.textColor = UIColor.secondaryLabelColor;
-    self.statusLabel.numberOfLines = 1;
+    self.statusLabel.numberOfLines = 0;
+    self.statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [self addSubview:self.statusLabel];
 
     self.bandLabel = [UILabel new];
     self.bandLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.bandLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
     self.bandLabel.textAlignment = NSTextAlignmentRight;
+    [self.bandLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [self.bandLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [self addSubview:self.bandLabel];
 
-    self.deleteButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.deleteButton = [JPExpandHitButton systemButton44];
     self.deleteButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.deleteButton setImage:[UIImage systemImageNamed:@"trash"] forState:UIControlStateNormal];
     self.deleteButton.tintColor = UIColor.systemRedColor;
@@ -624,11 +663,14 @@
     chevron.translatesAutoresizingMaskIntoConstraints = NO;
     chevron.tintColor = UIColor.tertiaryLabelColor;
     chevron.contentMode = UIViewContentModeScaleAspectFit;
+    [chevron setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [self addSubview:chevron];
 
     [NSLayoutConstraint activateConstraints:@[
         [self.iconImageView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
         [self.iconImageView.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [self.iconImageView.topAnchor constraintGreaterThanOrEqualToAnchor:self.topAnchor constant:12],
+        [self.iconImageView.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomAnchor constant:-12],
         [self.iconImageView.widthAnchor constraintEqualToConstant:40],
         [self.iconImageView.heightAnchor constraintEqualToConstant:40],
 
@@ -652,21 +694,34 @@
 
         [self.pathLabel.topAnchor constraintEqualToAnchor:self.titleLabel.bottomAnchor constant:2],
         [self.pathLabel.leadingAnchor constraintEqualToAnchor:self.iconImageView.trailingAnchor constant:12],
-        [self.pathLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.bandLabel.leadingAnchor constant:-8],
+        [self.pathLabel.trailingAnchor constraintEqualToAnchor:self.bandLabel.leadingAnchor constant:-8],
 
         [self.statusLabel.topAnchor constraintEqualToAnchor:self.pathLabel.bottomAnchor constant:3],
         [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.iconImageView.trailingAnchor constant:12],
-        [self.statusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.bandLabel.leadingAnchor constant:-8],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:self.bandLabel.leadingAnchor constant:-8],
         [self.statusLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-12]
     ]];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(cardTapped:)];
+    tap.delegate = self;
     [self addGestureRecognizer:tap];
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    (void)gestureRecognizer;
+    if ([touch.view isDescendantOfView:self.deleteButton]) {
+        return NO;
+    }
+    CGPoint ptInDelete = [touch locationInView:self.deleteButton];
+    if ([self.deleteButton pointInside:ptInDelete withEvent:nil]) {
+        return NO;
+    }
+    return YES;
+}
+
 - (void)cardTapped:(UITapGestureRecognizer *)gesture {
-    CGPoint pt = [gesture locationInView:self];
-    if (CGRectContainsPoint(self.deleteButton.frame, pt)) return;
+    CGPoint ptInDelete = [gesture locationInView:self.deleteButton];
+    if ([self.deleteButton pointInside:ptInDelete withEvent:nil]) return;
     if ([self.delegate respondsToSelector:@selector(ruleCardViewDidTap:)]) {
         [self.delegate ruleCardViewDidTap:self];
     }
@@ -937,7 +992,7 @@
     tip.numberOfLines = 0;
     tip.text = @"未在 /var/containers/Bundle/Application 扫描到已安装 App\n可通过左上角「手动输入」直接指定路径片段";
 
-    UIButton *manualBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *manualBtn = [JPExpandHitButton systemButton44];
     manualBtn.translatesAutoresizingMaskIntoConstraints = NO;
     if (self.isBgKillPicker) {
         [manualBtn setTitle:@"手动输入 Bundle ID" forState:UIControlStateNormal];
@@ -975,6 +1030,8 @@
         [NSLayoutConstraint activateConstraints:@[
             [manualBtn.topAnchor constraintEqualToAnchor:tip.bottomAnchor constant:16],
             [manualBtn.centerXAnchor constraintEqualToAnchor:self.emptyView.centerXAnchor],
+            [manualBtn.widthAnchor constraintGreaterThanOrEqualToConstant:44],
+            [manualBtn.heightAnchor constraintGreaterThanOrEqualToConstant:44],
             [manualBtn.bottomAnchor constraintEqualToAnchor:self.emptyView.bottomAnchor]
         ]];
     } else {
@@ -1914,9 +1971,10 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
     titleLabel.textColor = UIColor.labelColor;
     titleLabel.text = @"日志等级";
 
-    self.levelButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.levelButton = [JPExpandHitButton systemButton44];
     self.levelButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.levelButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    self.levelButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentTrailing;
     self.levelButton.showsMenuAsPrimaryAction = YES;
     [self updateLevelMenu];
 
@@ -1944,6 +2002,8 @@ static NSData *JPCreateZipArchive(NSArray<NSDictionary *> *entries) {
     [headerCard addSubview:headerStack];
 
     [NSLayoutConstraint activateConstraints:@[
+        [self.levelButton.widthAnchor constraintGreaterThanOrEqualToConstant:44],
+        [self.levelButton.heightAnchor constraintGreaterThanOrEqualToConstant:44],
         [headerStack.topAnchor constraintEqualToAnchor:headerCard.topAnchor constant:10],
         [headerStack.leadingAnchor constraintEqualToAnchor:headerCard.leadingAnchor constant:16],
         [headerStack.trailingAnchor constraintEqualToAnchor:headerCard.trailingAnchor constant:-16],

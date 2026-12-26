@@ -196,6 +196,9 @@
 
 
 
+@interface JPRestartUnknownLineCardView () <UIGestureRecognizerDelegate>
+@end
+
 @implementation JPRestartUnknownLineCardView
 
 - (instancetype)initWithLine:(JPRestartLine *)line delegate:(id<JPRestartUnknownLineCardViewDelegate>)delegate {
@@ -246,7 +249,7 @@
     self.tipLabel.text = @"语法不符合规范，不可编辑，原样保留；可点击右侧删除";
     [self addSubview:self.tipLabel];
 
-    self.deleteButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.deleteButton = [JPExpandHitButton systemButton44];
     self.deleteButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.deleteButton setImage:[UIImage systemImageNamed:@"trash"] forState:UIControlStateNormal];
     self.deleteButton.tintColor = UIColor.systemRedColor;
@@ -279,12 +282,25 @@
     ]];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(cardTapped:)];
+    tap.delegate = self;
     [self addGestureRecognizer:tap];
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    (void)gestureRecognizer;
+    if ([touch.view isDescendantOfView:self.deleteButton]) {
+        return NO;
+    }
+    CGPoint ptInDelete = [touch locationInView:self.deleteButton];
+    if ([self.deleteButton pointInside:ptInDelete withEvent:nil]) {
+        return NO;
+    }
+    return YES;
+}
+
 - (void)cardTapped:(UITapGestureRecognizer *)g {
-    CGPoint pt = [g locationInView:self];
-    if (CGRectContainsPoint(self.deleteButton.frame, pt)) return;
+    CGPoint ptInDelete = [g locationInView:self.deleteButton];
+    if ([self.deleteButton pointInside:ptInDelete withEvent:nil]) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法识别的配置行"
                                                                    message:[NSString stringWithFormat:@"该行内容：\n\n%@\n\n该行不符合语法规范，守护进程已忽略并不生效。App 默认原样保留；若不需要，可点击删除。", self.line.rawText ?: @""]
                                                             preferredStyle:UIAlertControllerStyleAlert];
@@ -884,20 +900,22 @@
     self.paramLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.paramLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
     self.paramLabel.textColor = UIColor.secondaryLabelColor;
-    self.paramLabel.numberOfLines = 1;
-    self.paramLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.paramLabel.numberOfLines = 0;
+    self.paramLabel.lineBreakMode = NSLineBreakByWordWrapping;
     [self.paramLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [self.paramLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     NSString *nStr = (self.rule.n == 0) ? @"间隔 不限" : [NSString stringWithFormat:@"间隔 %ld 分", (long)self.rule.n];
-    self.paramLabel.text = [NSString stringWithFormat:@"目标 %ld MB · 等待 %ld 秒 · %@ · 每天 %ld 次",
+    self.paramLabel.text = [NSString stringWithFormat:@"目标 %ld MB · 等待 %ld 秒\n%@ · 每天 %ld 次",
                             (long)self.rule.target, (long)self.rule.delay, nStr, (long)self.rule.daymax];
     [self addSubview:self.paramLabel];
 
     self.statusLabel = [UILabel new];
     self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.statusLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
-    self.statusLabel.numberOfLines = 1;
-    self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.statusLabel.numberOfLines = 0;
+    self.statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
     [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [self.statusLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [self updateStatus];
     [self addSubview:self.statusLabel];
 
@@ -926,6 +944,8 @@
     [NSLayoutConstraint activateConstraints:@[
         [self.iconImageView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
         [self.iconImageView.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [self.iconImageView.topAnchor constraintGreaterThanOrEqualToAnchor:self.topAnchor constant:12],
+        [self.iconImageView.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomAnchor constant:-12],
         [self.iconImageView.widthAnchor constraintEqualToConstant:40],
         [self.iconImageView.heightAnchor constraintEqualToConstant:40],
 
@@ -953,11 +973,11 @@
 
         [self.paramLabel.topAnchor constraintEqualToAnchor:self.fragLabel.bottomAnchor constant:3],
         [self.paramLabel.leadingAnchor constraintEqualToAnchor:self.iconImageView.trailingAnchor constant:12],
-        [self.paramLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.toggleSwitch.leadingAnchor constant:-10],
+        [self.paramLabel.trailingAnchor constraintEqualToAnchor:self.toggleSwitch.leadingAnchor constant:-10],
 
         [self.statusLabel.topAnchor constraintEqualToAnchor:self.paramLabel.bottomAnchor constant:3],
         [self.statusLabel.leadingAnchor constraintEqualToAnchor:self.iconImageView.trailingAnchor constant:12],
-        [self.statusLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.toggleSwitch.leadingAnchor constant:-10],
+        [self.statusLabel.trailingAnchor constraintEqualToAnchor:self.toggleSwitch.leadingAnchor constant:-10],
         [self.statusLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-12]
     ]];
 
@@ -1111,7 +1131,7 @@
     self.contentLabel.text = self.line.rawText ?: @"";
     [self addSubview:self.contentLabel];
 
-    self.deleteButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.deleteButton = [JPExpandHitButton systemButton44];
     self.deleteButton.translatesAutoresizingMaskIntoConstraints = NO;
     [self.deleteButton setImage:[UIImage systemImageNamed:@"trash"] forState:UIControlStateNormal];
     self.deleteButton.tintColor = UIColor.systemRedColor;
@@ -1740,6 +1760,9 @@
     self.versionWarningBanner.configuration = warnConfig;
     [self.versionWarningBanner addTarget:self action:@selector(restartDaemon) forControlEvents:UIControlEventTouchUpInside];
     self.versionWarningBanner.hidden = YES;
+    NSLayoutConstraint *warnMinH = [self.versionWarningBanner.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    warnMinH.priority = 999;
+    warnMinH.active = YES;
     [self.contentStackView addArrangedSubview:self.versionWarningBanner];
 
     // Pulse Corrupt Banner (v0.7.8 C2-5 / Q5)
@@ -1823,9 +1846,10 @@
     diagTitle.textColor = UIColor.labelColor;
     diagTitle.text = @"测试模式";
 
-    self.diagLevelButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.diagLevelButton = [JPExpandHitButton systemButton44];
     self.diagLevelButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.diagLevelButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    self.diagLevelButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentTrailing;
     self.diagLevelButton.showsMenuAsPrimaryAction = YES;
     [self updateDiagLevelMenu];
 
@@ -1851,6 +1875,8 @@
     [diagHeaderStack addArrangedSubview:self.diagFallbackLabel];
     [diagHeaderCard addSubview:diagHeaderStack];
     [NSLayoutConstraint activateConstraints:@[
+        [self.diagLevelButton.widthAnchor constraintGreaterThanOrEqualToConstant:44],
+        [self.diagLevelButton.heightAnchor constraintGreaterThanOrEqualToConstant:44],
         [diagHeaderStack.topAnchor constraintEqualToAnchor:diagHeaderCard.topAnchor constant:10],
         [diagHeaderStack.leadingAnchor constraintEqualToAnchor:diagHeaderCard.leadingAnchor constant:16],
         [diagHeaderStack.trailingAnchor constraintEqualToAnchor:diagHeaderCard.trailingAnchor constant:-16],
