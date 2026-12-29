@@ -140,9 +140,14 @@ int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer) {
     if (buffer) memcpy(buffer, &g_mock_rusage, sizeof(g_mock_rusage));
     return 0;
 }
+static int g_mock_set_prio_calls = 0;
 int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
                          void *buffer, size_t buffersize) {
     (void)flags;
+    if (command == MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES) {
+        g_mock_set_prio_calls++;
+        return 0;
+    }
     if (command == MEMORYSTATUS_CMD_GET_PRIORITY_LIST && pid == 0) {
         if (!buffer || buffersize == 0) return (int)sizeof(memorystatus_priority_entry_t);
         if (buffersize >= sizeof(memorystatus_priority_entry_t)) {
@@ -2051,6 +2056,458 @@ static void test_task_20261225_app_static_anchors(void) {
     printf("[10] App 8 write-entry groups + BANDS stale guard + 3-state PID anchors OK\n");
 }
 
+/* [11] task-20261229-01 stability pack: P1 proc_label + non-main throttle, P2 slow_ms + interruptible RST wait, P3 pulse_write_status filter */
+static void test_task_20261229_stability_pack(void) {
+    char lbl[64];
+
+    /* 11.1 P1 proc_label() full path matrix + PROT_EXIT isolation */
+    proc_label("/var/containers/Bundle/Application/U1/Hatch.app/Hatch", lbl, sizeof(lbl));
+    CHECK(strcmp(lbl, "main") == 0, "11.1 Hatch main binary labeled main");
+
+    proc_label("/private/var/containers/Bundle/Application/U1/WeChat.app/WeChat", lbl, sizeof(lbl));
+    CHECK(strcmp(lbl, "main") == 0, "11.1 WeChat /private main binary labeled main");
+
+    proc_label("/var/containers/Bundle/Application/U1/Hatch.app/PlugIns/HatchNotificationServiceExtension.appex/HatchNotificationServiceExtension",
+               lbl, sizeof(lbl));
+    CHECK(strcmp(lbl, "HatchNotificationServiceExtension") == 0,
+          "11.1 .appex extension labeled by bundle stem");
+
+    proc_label("/var/containers/Bundle/Application/U1/Hatch.app/XPCServices/com.facebook.hatch.worker.xpc/com.facebook.hatch.worker",
+               lbl, sizeof(lbl));
+    CHECK(strcmp(lbl, "com.facebook.hatch.worker") == 0 && strcmp(lbl, "main") != 0,
+          "11.1 .xpc service labeled by xpc stem, never main");
+
+    proc_label("/var/containers/Bundle/Application/U1/Hatch.app/Frameworks/Core.framework/HatchHelper",
+               lbl, sizeof(lbl));
+    CHECK(strcmp(lbl, "HatchHelper") == 0 && strcmp(lbl, "main") != 0,
+          "11.1 non-appex/xpc helper binary labeled by basename, never main");
+
+    proc_label("/var/containers/Bundle/Application/U1/Hatch.app/Sub/main", lbl, sizeof(lbl));
+    CHECK(strcmp(lbl, "helper:main") == 0 && strcmp(lbl, "main") != 0,
+          "11.1 adversarial Sub/main labeled helper:main");
+
+    proc_label("/var/containers/Bundle/Application/U1/Hatch.app/XPCServices/main.xpc/main", lbl, sizeof(lbl));
+    CHECK(strcmp(lbl, "helper:main") == 0 && strcmp(lbl, "main") != 0,
+          "11.1 adversarial main.xpc/main labeled helper:main");
+
+    /* PROT_EXIT isolation via applied_prune() */
+    test_logs_reset();
+    g_loglevel = JP_LOG_INFO;
+    g_napplied = 0;
+    g_self.n_prot_gone = 0;
+    memset(s_self_kills, 0, sizeof(s_self_kills));
+    s_self_kill_head = 0;
+    atomic_store_explicit(&g_locked, 0, memory_order_relaxed);
+
+    applied_set_ex(9101, 34, 0);
+    applied_t *px = applied_find(9101);
+    CHECK(px != NULL, "11.1 xpc applied slot created");
+    if (px) {
+        applied_fill_identity(px,
+            "/var/containers/Bundle/Application/U1/Hatch.app/XPCServices/com.facebook.hatch.worker.xpc/com.facebook.hatch.worker",
+            "bid:com.facebook.hatch", 34, 0, "com.facebook.hatch");
+        px->seen = 0;
+    }
+    applied_set_ex(9102, 34, 0);
+    applied_t *ph = applied_find(9102);
+    CHECK(ph != NULL, "11.1 helper applied slot created");
+    if (ph) {
+        applied_fill_identity(ph,
+            "/var/containers/Bundle/Application/U1/Hatch.app/Frameworks/Core.framework/HatchHelper",
+            "bid:com.facebook.hatch", 34, 0, "com.facebook.hatch");
+        ph->seen = 0;
+    }
+    applied_set_ex(9103, 34, 0);
+    applied_t *pm = applied_find(9103);
+    CHECK(pm != NULL, "11.1 main applied slot created");
+    if (pm) {
+        applied_fill_identity(pm,
+            "/var/containers/Bundle/Application/U1/Hatch.app/Hatch",
+            "bid:com.facebook.hatch", 34, 0, "com.facebook.hatch");
+        pm->seen = 0;
+    }
+    applied_prune();
+    CHECK(g_napplied == 0, "11.1 applied_prune cleared all 3 unseen entries");
+    CHECK(g_self.n_prot_gone == 1, "11.1 n_prot_gone incremented only for main process");
+    CHECK(test_logs_count_substr("PROT_EXIT ") == 1 &&
+          test_logs_count_substr("pid=9103") == 1 &&
+          test_logs_count_substr("pid=9101") == 0 &&
+          test_logs_count_substr("pid=9102") == 0,
+          "11.1 PROT_EXIT emitted for main only, suppressed for .xpc and helper");
+    printf("  [11.1] proc_label matrix + PROT_EXIT isolation OK (prot_gone=%u)\n",
+           (unsigned)g_self.n_prot_gone);
+
+    /* 11.2 P1 non-main <=10 thrash throttle + main exemption + slow round + PID reuse */
+    g_napplied = 0;
+    g_mock_set_prio_calls = 0;
+    test_logs_reset();
+
+    /* Main process negative control: 5x cur=0 reasserts -> always returns 1, never throttled */
+    applied_set_ex(9201, 34, 0);
+    applied_t *am = applied_find(9201);
+    CHECK(am != NULL, "11.2 main entry created");
+    if (am) {
+        applied_fill_identity(am,
+            "/var/containers/Bundle/Application/U1/Hatch.app/Hatch",
+            "bid:com.facebook.hatch", 34, 0, "com.facebook.hatch");
+        for (int i = 0; i < 5; i++) {
+            CHECK(fast_reassert_one(am, 0, 0) == 1, "11.2 main process fast_reassert_one always returns 1");
+        }
+        CHECK(g_mock_set_prio_calls == 5, "11.2 main process invoked set_priority 5 times");
+        CHECK(jp_nonmain_is_throttled(am, mono_now()) == 0, "11.2 main process never throttled");
+        CHECK(test_logs_count_substr("THROTTLE ") == 0, "11.2 main process emits zero THROTTLE logs");
+    }
+
+    /* Non-main .xpc process: hits 1 & 2 return 1; hit 3 enters throttle & returns 0; hit 4 skips set_priority */
+    g_mock_set_prio_calls = 0;
+    test_logs_reset();
+    applied_set_ex(9202, 34, 0);
+    applied_t *ax = applied_find(9202);
+    CHECK(ax != NULL, "11.2 xpc entry created");
+    if (ax) {
+        applied_fill_identity(ax,
+            "/var/containers/Bundle/Application/U1/Hatch.app/XPCServices/com.facebook.hatch.worker.xpc/com.facebook.hatch.worker",
+            "bid:com.facebook.hatch", 34, 0, "com.facebook.hatch");
+        int r1 = fast_reassert_one(ax, 0, 0);
+        CHECK(r1 == 1 && ax->thrash_low_hits == 1 && jp_nonmain_is_throttled(ax, mono_now()) == 0,
+              "11.2 xpc hit 1 returns 1, hits=1, not throttled");
+        int r2 = fast_reassert_one(ax, 10, 0);
+        CHECK(r2 == 1 && ax->thrash_low_hits == 2 && jp_nonmain_is_throttled(ax, mono_now()) == 0,
+              "11.2 xpc hit 2 (cur=10) returns 1, hits=2, not throttled");
+        int r3 = fast_reassert_one(ax, 0, 0);
+        CHECK(r3 == 0 && g_mock_set_prio_calls == 3 &&
+              jp_nonmain_is_throttled(ax, mono_now()) == 1 &&
+              test_logs_count_substr("THROTTLE ") == 1,
+              "11.2 xpc hit 3 calls set_priority, returns 0, enters throttle, logs 1 THROTTLE");
+        int r4 = fast_reassert_one(ax, 0, 0);
+        CHECK(r4 == 0 && g_mock_set_prio_calls == 3 &&
+              ax->has_last_seen_band == 1 && ax->last_seen_band == 0,
+              "11.2 xpc hit 4 skips set_priority, returns 0, records last_seen_band==0");
+
+        /* Slow round fallback: still raises throttled non-main, but slow_actions stays 0; main increments slow_actions */
+        g_nprotect = 1;
+        g_ndemote = 0;
+        g_has_bid_rules = 1;
+        memset(&g_protect[0], 0, sizeof(g_protect[0]));
+        snprintf(g_protect[0].frag, sizeof(g_protect[0].frag), "bid:com.facebook.hatch");
+        g_protect[0].target = 34;
+        g_protect[0].is_bid = 1;
+        g_protect[0].main_only = 0;
+
+        const char *xpc_path_c =
+            "/var/containers/Bundle/Application/U1/Hatch.app/XPCServices/com.facebook.hatch.worker.xpc/com.facebook.hatch.worker";
+        const char *main_path_c =
+            "/var/containers/Bundle/Application/U1/Hatch.app/Hatch";
+        protected_entry_t plist[8], dlist[8];
+        int nplist = 0, ndlist = 0, prot_now = 0, slow_actions_x = 0, skip_rnd = 0;
+        int32_t cur_x = 0;
+        const char *bid_x = "com.facebook.hatch";
+        int prio_before = g_mock_set_prio_calls;
+        jp_slow_apply_cfg_rules(1, 9202, &cur_x, 0, xpc_path_c, &bid_x, ax,
+                                &prot_now, plist, &nplist, dlist, &ndlist,
+                                &slow_actions_x, &skip_rnd);
+        CHECK(g_mock_set_prio_calls == prio_before + 1 && cur_x == 34 && slow_actions_x == 0,
+              "11.2 slow round raises throttled non-main without incrementing slow_actions");
+
+        int slow_actions_m = 0;
+        int32_t cur_m = 0;
+        const char *bid_m = "com.facebook.hatch";
+        prio_before = g_mock_set_prio_calls;
+        jp_slow_apply_cfg_rules(1, 9201, &cur_m, 0, main_path_c, &bid_m, am,
+                                &prot_now, plist, &nplist, dlist, &ndlist,
+                                &slow_actions_m, &skip_rnd);
+        CHECK(g_mock_set_prio_calls == prio_before + 1 && cur_m == 34 && slow_actions_m == 1,
+              "11.2 slow round raises main and increments slow_actions to 1");
+
+        /* Non-main normal drop (cur=20 > 10) never triggers throttle */
+        applied_set_ex(9203, 34, 20);
+        applied_t *an = applied_find(9203);
+        CHECK(an != NULL, "11.2 helper entry 9203 created");
+        if (an) {
+            applied_fill_identity(an,
+                "/var/containers/Bundle/Application/U1/Hatch.app/Frameworks/Core.framework/HatchHelper",
+                "bid:com.facebook.hatch", 34, 0, "com.facebook.hatch");
+            for (int i = 0; i < 5; i++) {
+                CHECK(fast_reassert_one(an, 20, 0) == 1, "11.2 non-main cur=20 always returns 1");
+            }
+            CHECK(jp_nonmain_is_throttled(an, mono_now()) == 0 && an->thrash_low_hits == 0,
+                  "11.2 non-main cur=20 never triggers throttle");
+        }
+
+        /* Expiry self-heal + PID reuse reset */
+        ax->thrash_slow_until = mono_now() - 1;
+        CHECK(jp_nonmain_is_throttled(ax, mono_now()) == 0 &&
+              ax->thrash_slow_until == 0 && ax->thrash_logged == 0,
+              "11.2 expired throttle self-heals and clears thrash_logged");
+
+        /* Re-enter throttle, then simulate PID reuse with different path */
+        CHECK(fast_reassert_one(ax, 0, 0) == 1, "11.2 re-throttle hit 1");
+        CHECK(fast_reassert_one(ax, 0, 0) == 1, "11.2 re-throttle hit 2");
+        CHECK(fast_reassert_one(ax, 0, 0) == 0 && jp_nonmain_is_throttled(ax, mono_now()) == 1,
+              "11.2 re-throttle hit 3 active");
+        applied_fill_identity(ax,
+            "/var/containers/Bundle/Application/U1/Other.app/XPCServices/com.other.svc.xpc/com.other.svc",
+            "bid:com.other", 34, 0, "com.other");
+        CHECK(ax->thrash_slow_until == 0 && ax->thrash_low_hits == 0 &&
+              ax->thrash_win_mono == 0 && ax->thrash_logged == 0 &&
+              jp_nonmain_is_throttled(ax, mono_now()) == 0,
+              "11.2 PID reuse via applied_fill_identity resets all thrash fields");
+
+        /* r1-1: applied_prune() real slot reuse regression (dirty slot cleared by applied_set_ex) */
+        g_napplied = 0;
+        applied_set_ex(9202, 34, 0);
+        applied_t *a_dirty = applied_find(9202);
+        CHECK(a_dirty == &g_applied[0], "11.2 r1 slot-0 allocated for dirty-slot test");
+        if (a_dirty) {
+            applied_fill_identity(a_dirty, xpc_path_c, "bid:com.facebook.hatch", 34, 0, "com.facebook.hatch");
+            CHECK(fast_reassert_one(a_dirty, 0, 0) == 1, "11.2 r1 dirty slot hit 1");
+            CHECK(fast_reassert_one(a_dirty, 0, 0) == 1, "11.2 r1 dirty slot hit 2");
+            CHECK(fast_reassert_one(a_dirty, 0, 0) == 0 &&
+                  a_dirty->thrash_slow_until > mono_now() && a_dirty->thrash_logged == 1,
+                  "11.2 r1 dirty slot entered throttled state");
+            a_dirty->seen = 0;
+            applied_prune();
+            CHECK(g_napplied == 0 && g_applied[0].thrash_slow_until > 0 && g_applied[0].thrash_logged == 1,
+                  "11.2 r1 applied_prune frees slot-0 leaving stale thrash bytes in array");
+
+            applied_set_ex(9204, 34, 0);
+            applied_t *a_reused = applied_find(9204);
+            CHECK(a_reused == &g_applied[0] &&
+                  a_reused->thrash_win_mono == 0 && a_reused->thrash_low_hits == 0 &&
+                  a_reused->thrash_slow_until == 0 && a_reused->thrash_logged == 0,
+                  "11.2 r1 applied_set_ex clears all 4 thrash_* fields on reused slot");
+            if (a_reused) {
+                applied_fill_identity(a_reused, xpc_path_c, "bid:com.facebook.hatch", 34, 0, "com.facebook.hatch");
+                CHECK(a_reused->thrash_slow_until == 0 && a_reused->thrash_low_hits == 0 &&
+                      a_reused->thrash_win_mono == 0 && a_reused->thrash_logged == 0 &&
+                      jp_nonmain_is_throttled(a_reused, mono_now()) == 0,
+                      "11.2 r1 reused slot with same non-main path starts clean and unthrottled");
+
+                /* r1-2: applied_set() dirty slot init regression */
+                int next_idx = g_napplied;
+                g_applied[next_idx].thrash_win_mono = mono_now();
+                g_applied[next_idx].thrash_slow_until = mono_now() + 1800;
+                g_applied[next_idx].thrash_logged = 1;
+                g_applied[next_idx].thrash_low_hits = 2;
+                applied_set(9205, 34);
+                applied_t *a_set = applied_find(9205);
+                CHECK(a_set == &g_applied[next_idx] &&
+                      a_set->thrash_win_mono == 0 && a_set->thrash_low_hits == 0 &&
+                      a_set->thrash_slow_until == 0 && a_set->thrash_logged == 0,
+                      "11.2 r1 applied_set clears all 4 thrash_* fields on dirty new slot");
+
+                /* r1-3: applied_fill_identity() !has_identity independent defense-in-depth */
+                a_reused->has_identity = 0;
+                a_reused->thrash_win_mono = mono_now();
+                a_reused->thrash_low_hits = 2;
+                a_reused->thrash_slow_until = mono_now() + 1800;
+                a_reused->thrash_logged = 1;
+                applied_fill_identity(a_reused, xpc_path_c, "bid:com.facebook.hatch", 34, 0, "com.facebook.hatch");
+                CHECK(a_reused->thrash_win_mono == 0 && a_reused->thrash_low_hits == 0 &&
+                      a_reused->thrash_slow_until == 0 && a_reused->thrash_logged == 0 &&
+                      jp_nonmain_is_throttled(a_reused, mono_now()) == 0,
+                      "11.2 r1 applied_fill_identity clears thrash_* when !has_identity even with same path/kind");
+            }
+        }
+    }
+    g_nprotect = 0;
+    g_has_bid_rules = 0;
+    g_napplied = 0;
+    printf("  [11.2] non-main throttle + main exemption + slow_actions + PID/slot reuse OK\n");
+
+    /* 11.3 P2 uptime_ms_now / jp_slow_ms_elapsed / jp_rst_wait_before_relaunch + static assertions */
+    CHECK(jp_slow_ms_elapsed(1000, 1025, 0) == 25, "11.3 elapsed(1000,1025,0)==25");
+    CHECK(jp_slow_ms_elapsed(1000, 4012, 3000) == 12, "11.3 elapsed(1000,4012,3000)==12");
+    CHECK(jp_slow_ms_elapsed(1000, 1050, 3000) == 0, "11.3 elapsed underflow clamped to 0");
+    CHECK(jp_slow_ms_elapsed(2000, 1000, 0) == 0, "11.3 elapsed backward clock clamped to 0");
+
+    int64_t ut1 = uptime_ms_now();
+    int64_t ut2 = uptime_ms_now();
+    CHECK(ut2 >= ut1, "11.3 uptime_ms_now is monotonic non-decreasing");
+
+    reset_config_test_env();
+    write_file_atomic(FLAG_PATH, "run\n");
+    write_file_atomic(CONFIG_PATH, "protect bid:com.tencent.xin 90\n");
+    int chg = -1;
+    CHECK(load_config(&chg) == 0, "11.3 setup config for interruptible wait");
+
+    /* Interrupted wait via g_got_sigterm=1 must abort in <200ms */
+    g_got_sigterm = 1;
+    g_slow_exclude_ms = 0;
+    int64_t t_stop0 = uptime_ms_now();
+    int rc_stop = jp_rst_wait_before_relaunch(3000);
+    int64_t dt_stop = uptime_ms_now() - t_stop0;
+    g_got_sigterm = 0;
+    CHECK(rc_stop == 1 && dt_stop < 200, "11.3 jp_rst_wait_before_relaunch aborts <200ms on SIGTERM");
+
+    /* Full 200ms wait returns 0 and accumulates g_slow_exclude_ms >= 150 */
+    g_got_sigterm = 0;
+    g_config_stop_requested = 0;
+    g_slow_exclude_ms = 0;
+    int rc_full = jp_rst_wait_before_relaunch(200);
+    int64_t excl_recorded = g_slow_exclude_ms;
+    g_slow_exclude_ms = 0;
+    CHECK(rc_full == 0 && excl_recorded >= 150,
+          "11.3 jp_rst_wait_before_relaunch(200) waits fully and records g_slow_exclude_ms >= 150");
+    printf("  [11.3] P2 elapsed + wait_before_relaunch OK (sigterm_dt=%lldms full_excl=%lldms)\n",
+           (long long)dt_stop, (long long)excl_recorded);
+
+    /* 11.4 P3 pulse_write_status() filter matrix + lock-order static assertion */
+    time_t now_w = time(NULL);
+    time_t now_m = mono_now();
+
+    pthread_rwlock_wrlock(&s_rule_lock);
+    g_pulse_cfg_file_absent = 0;
+    g_npulse_rules = 2;
+    memset(g_pulse_rules, 0, sizeof(g_pulse_rules));
+    snprintf(g_pulse_rules[0].bid, sizeof(g_pulse_rules[0].bid), "com.active.on");
+    g_pulse_rules[0].enabled = 1;
+    snprintf(g_pulse_rules[1].bid, sizeof(g_pulse_rules[1].bid), "com.active.off");
+    g_pulse_rules[1].enabled = 0;
+    pthread_rwlock_unlock(&s_rule_lock);
+
+    pthread_mutex_lock(&s_pulse_mutex);
+    g_npulse_app_states = 5;
+    memset(g_pulse_app_states, 0, sizeof(g_pulse_app_states));
+    snprintf(g_pulse_app_states[0].bid, sizeof(g_pulse_app_states[0].bid), "com.active.on");
+    g_pulse_app_states[0].day_count = 4;
+    g_pulse_app_states[0].circuit_level = CIRCUIT_NONE;
+
+    snprintf(g_pulse_app_states[1].bid, sizeof(g_pulse_app_states[1].bid), "com.active.off");
+    g_pulse_app_states[1].day_count = 1;
+    g_pulse_app_states[1].circuit_level = CIRCUIT_NONE;
+
+    snprintf(g_pulse_app_states[2].bid, sizeof(g_pulse_app_states[2].bid), "com.deleted.clean");
+    g_pulse_app_states[2].day_count = 2;
+    g_pulse_app_states[2].circuit_level = CIRCUIT_NONE;
+
+    snprintf(g_pulse_app_states[3].bid, sizeof(g_pulse_app_states[3].bid), "com.deleted.tripped");
+    g_pulse_app_states[3].day_count = 3;
+    g_pulse_app_states[3].circuit_level = CIRCUIT_COOLDOWN;
+    g_pulse_app_states[3].tripped_until = now_w + 3600;
+    g_pulse_app_states[3].tripped_until_mono = now_m + 3600;
+
+    snprintf(g_pulse_app_states[4].bid, sizeof(g_pulse_app_states[4].bid), "com.deleted.expired");
+    g_pulse_app_states[4].day_count = 5;
+    g_pulse_app_states[4].circuit_level = CIRCUIT_COOLDOWN;
+    g_pulse_app_states[4].tripped_until = now_w - 60;
+    g_pulse_app_states[4].tripped_until_mono = now_m - 60;
+    pthread_mutex_unlock(&s_pulse_mutex);
+
+    FILE *tf1 = tmpfile();
+    CHECK(tf1 != NULL, "11.4 tmpfile 1 created");
+    if (tf1) {
+        pulse_write_status(tf1);
+        fflush(tf1);
+        rewind(tf1);
+        char buf1[4096];
+        size_t n1 = fread(buf1, 1, sizeof(buf1) - 1, tf1);
+        buf1[n1] = '\0';
+        fclose(tf1);
+        CHECK(strstr(buf1, "pulse_app=com.active.on|4|0|") != NULL,
+              "11.4 active enabled rule appears in status");
+        CHECK(strstr(buf1, "pulse_app=com.active.off|1|0|") != NULL,
+              "11.4 active disabled rule appears in status");
+        CHECK(strstr(buf1, "com.deleted.clean") == NULL,
+              "11.4 deleted clean rule filtered out");
+        CHECK(strstr(buf1, "pulse_app=com.deleted.tripped|3|1|") != NULL,
+              "11.4 deleted active-tripped rule preserved with |1|");
+        CHECK(strstr(buf1, "com.deleted.expired") == NULL,
+              "11.4 deleted expired-tripped rule filtered out");
+    }
+
+    /* Absent pulse.txt: active rules filtered out, active circuit_tripped still preserved */
+    pthread_rwlock_wrlock(&s_rule_lock);
+    g_pulse_cfg_file_absent = 1;
+    pthread_rwlock_unlock(&s_rule_lock);
+
+    FILE *tf2 = tmpfile();
+    CHECK(tf2 != NULL, "11.4 tmpfile 2 created");
+    if (tf2) {
+        pulse_write_status(tf2);
+        fflush(tf2);
+        rewind(tf2);
+        char buf2[4096];
+        size_t n2 = fread(buf2, 1, sizeof(buf2) - 1, tf2);
+        buf2[n2] = '\0';
+        fclose(tf2);
+        CHECK(strstr(buf2, "com.active.on") == NULL && strstr(buf2, "com.active.off") == NULL,
+              "11.4 file_absent=1 filters out non-tripped rules");
+        CHECK(strstr(buf2, "com.deleted.clean") == NULL && strstr(buf2, "com.deleted.expired") == NULL,
+              "11.4 file_absent=1 filters out deleted clean and expired");
+        CHECK(strstr(buf2, "pulse_app=com.deleted.tripped|3|1|") != NULL,
+              "11.4 file_absent=1 preserves active tripped rule");
+    }
+
+    /* Cleanup shared pulse state */
+    pthread_mutex_lock(&s_pulse_mutex);
+    g_npulse_app_states = 0;
+    pthread_mutex_unlock(&s_pulse_mutex);
+    pthread_rwlock_wrlock(&s_rule_lock);
+    g_npulse_rules = 0;
+    g_pulse_cfg_file_absent = 1;
+    pthread_rwlock_unlock(&s_rule_lock);
+
+    /* Static source assertions for P2 & P3 */
+    char *jsrc = read_jetpilotd_source();
+    CHECK(jsrc != NULL, "11.3/11.4 read src/jetpilotd.c");
+    if (jsrc) {
+        const char *up_beg = strstr(jsrc, "static int64_t uptime_ms_now(void)");
+        const char *up_end = up_beg ? strstr(up_beg, "\n}\n") : NULL;
+        const char *up_raw = up_beg ? strstr(up_beg, "#ifdef CLOCK_UPTIME_RAW") : NULL;
+        CHECK(up_beg && up_end && up_raw && up_raw < up_end,
+              "11.3 static: uptime_ms_now contains #ifdef CLOCK_UPTIME_RAW");
+
+        const char *rst_beg = strstr(jsrc, "static void restart_round(");
+        const char *rst_end = rst_beg ? strstr(rst_beg, "\n}\n") : NULL;
+        CHECK(rst_beg && rst_end, "11.3 static: locate restart_round body");
+        if (rst_beg && rst_end) {
+            size_t rlen = (size_t)(rst_end - rst_beg);
+            char *rst_body = (char *)malloc(rlen + 1);
+            if (rst_body) {
+                memcpy(rst_body, rst_beg, rlen);
+                rst_body[rlen] = '\0';
+                CHECK(strstr(rst_body, "sleep(3);") == NULL,
+                      "11.3 static: restart_round no longer calls sleep(3)");
+                CHECK(strstr(rst_body, "jp_rst_wait_before_relaunch(3000)") != NULL,
+                      "11.3 static: restart_round calls jp_rst_wait_before_relaunch(3000)");
+                free(rst_body);
+            }
+        }
+
+        const char *m_beg = strstr(jsrc, "int main(");
+        CHECK(m_beg != NULL &&
+              strstr(m_beg, "int64_t slow_t0_ms = uptime_ms_now();") != NULL &&
+              strstr(m_beg, "jp_slow_ms_elapsed(") != NULL &&
+              strstr(m_beg, "mono_ms_now()") != NULL,
+              "11.3 static: main() times slow scan with uptime_ms_now/jp_slow_ms_elapsed and retains mono_ms_now()");
+
+        const char *pws_beg = strstr(jsrc, "static void pulse_write_status(FILE *m) {");
+        const char *pws_end = pws_beg ? strstr(pws_beg, "\n}\n") : NULL;
+        CHECK(pws_beg && pws_end, "11.4 static: locate pulse_write_status body");
+        if (pws_beg && pws_end) {
+            size_t plen = (size_t)(pws_end - pws_beg);
+            char *pws_body = (char *)malloc(plen + 1);
+            if (pws_body) {
+                memcpy(pws_body, pws_beg, plen);
+                pws_body[plen] = '\0';
+                const char *p_rdl = strstr(pws_body, "pthread_rwlock_rdlock(&s_rule_lock)");
+                const char *p_rdu = strstr(pws_body, "pthread_rwlock_unlock(&s_rule_lock)");
+                const char *p_ml  = strstr(pws_body, "pthread_mutex_lock(&s_pulse_mutex)");
+                const char *p_mu  = strstr(pws_body, "pthread_mutex_unlock(&s_pulse_mutex)");
+                CHECK(p_rdl && p_rdu && p_ml && p_mu &&
+                      p_rdl < p_rdu && p_rdu < p_ml && p_ml < p_mu &&
+                      strstr(p_ml, "s_rule_lock") == NULL,
+                      "11.4 static: pulse_write_status unlocks s_rule_lock strictly before locking s_pulse_mutex (zero nesting)");
+                free(pws_body);
+            }
+        }
+        free(jsrc);
+    }
+    printf("  [11.4] pulse_write_status filter matrix + lock-order static assertion OK\n");
+    printf("[11] task-20261229-01 P1+P2+P3 stability pack OK\n");
+}
+
 int main(void) {
     test_f1_config_stat_gate();
     test_f2_missing_config_preserve_and_logs();
@@ -2062,6 +2519,7 @@ int main(void) {
     test_task_20261225_poke_and_loaders();
     test_task_20261225_pulse_gate_and_late();
     test_task_20261225_app_static_anchors();
+    test_task_20261229_stability_pack();
 
     unlink(CONFIG_PATH);
     unlink(FLAG_PATH);

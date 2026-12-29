@@ -242,7 +242,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.9.9"
+#define JP_VERSION   "0.9.10"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -1276,6 +1276,10 @@ typedef struct {
     time_t   created_mono;      /* 建账时刻（CLOCK_MONOTONIC 秒，PROT_EXIT 计算 alive_s） */
     int32_t  last_seen_band;    /* 最近一次观测档位 */
     int      has_last_seen_band;
+    time_t   thrash_win_mono;   /* P1: 非主进程低档拉锯滑窗起点（CLOCK_MONOTONIC 秒） */
+    int      thrash_low_hits;   /* P1: 滑窗内 cur <= JP_NONMAIN_THRASH_BAND_MAX 的重断言次数 */
+    time_t   thrash_slow_until; /* P1: > now_mono 时快轮跳过重断言（降频回慢轮） */
+    int      thrash_logged;     /* P1: 当前降频周期是否已打过 1 条 THROTTLE INFO 日志 */
 } applied_t;
 static applied_t g_applied[MAX_APPLIED];
 static int g_napplied = 0;
@@ -1556,6 +1560,10 @@ static void applied_set_ex(pid_t pid, int32_t band, int32_t cur_before) {
         a->has_identity = 0;   /* E1: 身份缓存由慢轮调用点随后填充 */
         a->has_proc_start = 0;
         a->created_mono = now;
+        a->thrash_win_mono = 0;
+        a->thrash_low_hits = 0;
+        a->thrash_slow_until = 0;
+        a->thrash_logged = 0;
         applied_capture_proc_start(a);
         g_applied_creates++;   /* E2: 空转判定（仅计数，不改既有语义） */
     } else if (!a->has_proc_start) {
@@ -1585,6 +1593,10 @@ static void applied_set(pid_t pid, int32_t band) {
         a->has_identity = 0;   /* E1: 同上 */
         a->has_proc_start = 0;
         a->created_mono = now;
+        a->thrash_win_mono = 0;
+        a->thrash_low_hits = 0;
+        a->thrash_slow_until = 0;
+        a->thrash_logged = 0;
         applied_capture_proc_start(a);
         g_applied_creates++;   /* E2: 同上 */
     } else if (!a->has_proc_start) {
@@ -2348,17 +2360,51 @@ typedef struct {
     char        bid[128];   /* 主 App Bundle ID，读不到为空串 */
 } protected_entry_t;
 
-/* 从可执行路径得出进程标签：主程序 "main"，扩展取 xxx.appex 的 xxx */
+/* 从可执行路径得出进程标签：
+ *   1) 含 .appex/ 或 .xpc/ → 取最右侧扩展/XPC 包名（不含后缀；若名恰为 "main" 则加 "helper:" 前缀）；
+ *   2) 主 App 二进制（memp_is_main_app_binary）→ "main"；
+ *   3) 其余非主辅助二进制（如 .app/Frameworks/...、.app/Helpers/...）→ 取末段可执行名，
+ *      绝不标为 "main"（末段为空回落 "helper"，恰为 "main" 写 "helper:main"）。 */
 static void proc_label(const char *path, char *out, size_t outsz) {
+    if (!out || outsz == 0) return;
+    if (!path || path[0] == '\0') { snprintf(out, outsz, "main"); return; }
+
     const char *end = NULL;
     for (const char *p = strstr(path, ".appex/"); p; p = strstr(p + 1, ".appex/"))
-        end = p;                                   /* 最后一个 .appex/ */
-    if (!end) { snprintf(out, outsz, "main"); return; }
-    const char *start = end;
-    while (start > path && start[-1] != '/') start--;
-    int n = (int)(end - start);
-    if (n <= 0) { snprintf(out, outsz, "main"); return; }
-    snprintf(out, outsz, "%.*s", n, start);        /* 超长自动截断 */
+        end = p;
+    const char *xpc_end = NULL;
+    for (const char *p = strstr(path, ".xpc/"); p; p = strstr(p + 1, ".xpc/"))
+        xpc_end = p;
+    if (xpc_end && (!end || xpc_end > end)) end = xpc_end;
+
+    if (end) {
+        const char *start = end;
+        while (start > path && start[-1] != '/') start--;
+        int n = (int)(end - start);
+        if (n > 0) {
+            if (n == 4 && strncmp(start, "main", 4) == 0) {
+                snprintf(out, outsz, "helper:main");
+            } else {
+                snprintf(out, outsz, "%.*s", n, start);
+            }
+            return;
+        }
+    }
+
+    if (memp_is_main_app_binary(path)) {
+        snprintf(out, outsz, "main");
+        return;
+    }
+
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? (slash + 1) : path;
+    if (base[0] == '\0') {
+        snprintf(out, outsz, "helper");
+    } else if (strcmp(base, "main") == 0) {
+        snprintf(out, outsz, "helper:main");
+    } else {
+        snprintf(out, outsz, "%s", base);
+    }
 }
 
 /* 日志标签辅助：单线程静态缓冲区，调用 proc_label 提取主程序或扩展名 */
@@ -3461,6 +3507,30 @@ static int64_t mono_ms_now(void) {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
+/* P2: 慢扫耗时专用时钟（不含系统 AP 深睡时间）。
+ * Darwin/iOS 优先使用 CLOCK_UPTIME_RAW（AP 深度休眠期间暂停走字）；
+ * Linux 单元测试桩无 CLOCK_UPTIME_RAW 时回落 CLOCK_MONOTONIC。 */
+static int64_t uptime_ms_now(void) {
+    struct timespec ts;
+#ifdef CLOCK_UPTIME_RAW
+    if (clock_gettime(CLOCK_UPTIME_RAW, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    }
+#endif
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* P2: 慢扫净耗时计算（扣除 RST 同步等待并防止倒退/下溢） */
+static uint64_t jp_slow_ms_elapsed(int64_t t0_ms, int64_t t1_ms, int64_t exclude_ms) {
+    if (t1_ms <= t0_ms) return 0;
+    int64_t dt = t1_ms - t0_ms;
+    if (exclude_ms > 0) {
+        dt = (dt > exclude_ms) ? (dt - exclude_ms) : 0;
+    }
+    return (dt > 0) ? (uint64_t)dt : 0;
+}
+
 static const char *jp_fast_mode_str(int mode) {
     switch (mode) {
     case FAST_MODE_PID1:     return "pid1";
@@ -3507,13 +3577,27 @@ static void fast_scan_probe(void) {
     }
 }
 
+/* P1: 非主进程（.appex/.xpc/辅助二进制）高频被系统压回 <=10 档时的快轮降频护栏。
+ * 主进程（label=="main"）永不触发，保护语义零削弱。 */
+#define JP_NONMAIN_THRASH_BAND_MAX   10   /* cur <= 10 视为系统主动压回低优先级 XPC/IDLE 池 */
+#define JP_NONMAIN_THRASH_WINDOW_SEC 600  /* 10 分钟滑动窗口 */
+#define JP_NONMAIN_THRASH_THRESHOLD  3    /* 窗内第 3 次低档重断言进入慢轮降频态 */
+#define JP_NONMAIN_THRASH_HOLD_SEC   1800 /* 慢轮降频保持 30 分钟；慢轮仍兜底抬档，到期自动恢复 */
+
 /* E1: 慢轮填充/刷新 applied 条目身份缓存（快轮只读，不调本函数）。
  * 慢轮每次匹配都刷新：pid 复用导致 path 变化时由此自愈（设计 §2.4.3）。 */
 static void applied_fill_identity(applied_t *a, const char *path, const char *frag,
                                   int32_t target, int kind, const char *bid) {
     if (!a) return;   /* 表满时 applied_find 为 NULL，安全 */
+    const char *p = path ? path : "";
+    if (!a->has_identity || strcmp(a->path, p) != 0 || a->kind != kind) {
+        a->thrash_win_mono = 0;
+        a->thrash_low_hits = 0;
+        a->thrash_slow_until = 0;
+        a->thrash_logged = 0;
+    }
     a->has_identity = 1;
-    strncpy(a->path, path ? path : "", sizeof(a->path) - 1);
+    strncpy(a->path, p, sizeof(a->path) - 1);
     a->path[sizeof(a->path) - 1] = '\0';
     a->target = target;
     a->kind = kind;
@@ -3522,6 +3606,62 @@ static void applied_fill_identity(applied_t *a, const char *path, const char *fr
     a->bid[sizeof(a->bid) - 1] = '\0';
     strncpy(a->frag, frag ? frag : "", sizeof(a->frag) - 1);
     a->frag[sizeof(a->frag) - 1] = '\0';
+}
+
+static inline int jp_applied_is_nonmain(const applied_t *a) {
+    return (a && a->has_identity && strcmp(a->label, "main") != 0) ? 1 : 0;
+}
+
+/* 查询非主 protect 进程当前是否处于 slow-only 降频期（含过期/时钟异常自愈） */
+static int jp_nonmain_is_throttled(applied_t *a, time_t now_mono) {
+    if (!a || a->kind != 0 || !jp_applied_is_nonmain(a)) return 0;
+    if (a->thrash_slow_until <= 0) return 0;
+    if (now_mono < a->thrash_slow_until &&
+        (a->thrash_slow_until - now_mono) <= JP_NONMAIN_THRASH_HOLD_SEC) {
+        return 1;
+    }
+    a->thrash_slow_until = 0;
+    a->thrash_logged = 0;
+    return 0;
+}
+
+/* 在 protect 成功抬档（cur -> target）后调用（快轮/慢轮共用）：
+ *   - 主进程或 demote：恒返回 0（照常计入 E2/锁屏动作，保护语义零变化）；
+ *   - 非主进程：
+ *       * cur <= 10 时计入 10 分钟滑窗，达到第 3 次立刻进入 30 分钟 slow-only 降频态，
+ *         打 1 条 THROTTLE 可观测日志，返回 1（本次不重置 E2/锁屏退避）；
+ *       * 若已在降频期内（慢轮兜底抬档），cur <= 10 则顺延 30 分钟保持期，一律返回 1（不重置退避）；
+ *       * 未在降频期且 cur > 10（或窗内仅第 1~2 次）返回 0（前 2 次正常走快轮，不误伤偶发掉档）。 */
+static int jp_nonmain_note_reassert(applied_t *a, int32_t cur, time_t now_mono) {
+    if (!a || a->kind != 0 || !jp_applied_is_nonmain(a)) return 0;
+    int already_throttled = jp_nonmain_is_throttled(a, now_mono);
+    if (cur <= JP_NONMAIN_THRASH_BAND_MAX) {
+        if (already_throttled) {
+            a->thrash_slow_until = now_mono + JP_NONMAIN_THRASH_HOLD_SEC;
+            return 1;
+        }
+        if (a->thrash_win_mono <= 0 || now_mono < a->thrash_win_mono ||
+            (now_mono - a->thrash_win_mono) > JP_NONMAIN_THRASH_WINDOW_SEC) {
+            a->thrash_win_mono = now_mono;
+            a->thrash_low_hits = 1;
+        } else {
+            a->thrash_low_hits++;
+        }
+        if (a->thrash_low_hits >= JP_NONMAIN_THRASH_THRESHOLD) {
+            a->thrash_slow_until = now_mono + JP_NONMAIN_THRASH_HOLD_SEC;
+            a->thrash_low_hits = 0;
+            a->thrash_win_mono = now_mono;
+            if (!a->thrash_logged) {
+                a->thrash_logged = 1;
+                JPLOG(JP_INFO, "THROTTLE pid=%d %s %s cur=%d target=%d mode=slow_only hold=%ds",
+                      (int)a->pid, a->label, a->frag, (int)cur, (int)a->target,
+                      JP_NONMAIN_THRASH_HOLD_SEC);
+            }
+            return 1;
+        }
+        return 0;
+    }
+    return already_throttled ? 1 : 0;
 }
 
 /* E1: 快轮单条重断言。漂移响应矩阵与慢轮严格一致（不得比慢轮更激进）：
@@ -3544,12 +3684,20 @@ static int fast_reassert_one(applied_t *a, int32_t cur, uint32_t state) {
         applied_observe_band(a, cur);
         return 0;
     }
+    time_t now_m = mono_now();
+    if (a->kind == 0 && jp_nonmain_is_throttled(a, now_m)) {
+        applied_observe_band(a, cur);
+        return 0;
+    }
     if (set_priority(a->pid, a->target) == 0) {
         g_reassert_count++;
         applied_note_sys_band(a, cur);   /* P3-1: 动作前记漂移观察，与慢轮语义对齐 */
         applied_set_ex(a->pid, a->target, cur);  /* 已有条目只更新 band，身份缓存保留 */
         act_log_success((a->kind == 0) ? ACT_KIND_RAISE : ACT_KIND_DEMOTE,
                         a->pid, a->path, a->frag, cur, a->target);
+        if (jp_nonmain_note_reassert(a, cur, now_m)) {
+            return 0; /* 触发降频当次不计入 fast_round_actions，不重置 E2 / 锁屏退避 */
+        }
         return 1;
     }
     return 0;
@@ -4547,6 +4695,20 @@ static char g_pulse_corrupt_bid[128] = {0};
 
 static void pulse_write_status(FILE *m) {
     if (!m) return;
+    /* 锁序铁律：s_rule_lock 与 s_pulse_mutex 永不嵌套！
+     * 先在读锁内快照有效规则 bid 列表并释放，再持 s_pulse_mutex 过滤输出。 */
+    char active_bids[PULSE_MAX_RULES][128];
+    int n_active = 0;
+    pthread_rwlock_rdlock(&s_rule_lock);
+    if (!g_pulse_cfg_file_absent) {
+        int n = (g_npulse_rules < PULSE_MAX_RULES) ? g_npulse_rules : PULSE_MAX_RULES;
+        for (int i = 0; i < n; i++) {
+            snprintf(active_bids[n_active], sizeof(active_bids[n_active]), "%s", g_pulse_rules[i].bid);
+            n_active++;
+        }
+    }
+    pthread_rwlock_unlock(&s_rule_lock);
+
     pthread_mutex_lock(&s_pulse_mutex);
     fprintf(m, "pulse_support=1\n");
     fprintf(m, "pulse_today=%d\n", g_pulse_global_today_count);
@@ -4555,17 +4717,25 @@ static void pulse_write_status(FILE *m) {
     if (g_pulse_corrupt_state && g_pulse_corrupt_bid[0]) {
         fprintf(m, "pulse_corrupt_bid=%s\n", g_pulse_corrupt_bid);
     }
+    time_t now_wall = time(NULL);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    time_t now_mono = ts.tv_sec;
     for (int i = 0; i < g_npulse_app_states; i++) {
         pulse_app_state_t *st = &g_pulse_app_states[i];
-        time_t now_wall = time(NULL);
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        time_t now_mono = ts.tv_sec;
         /* 第 3 字段保持派生 0/1 active 布尔（旧 App parts[2]==1 兼容）。
          * active = circuit 有状态且 wall/mono 双截止尚未同时过期。 */
         int circuit_active = (st->circuit_level != CIRCUIT_NONE) &&
             ((st->tripped_until > 0 && st->tripped_until > now_wall) ||
              (st->tripped_until_mono > 0 && st->tripped_until_mono > now_mono));
+        int in_rules = 0;
+        for (int j = 0; j < n_active; j++) {
+            if (strcmp(active_bids[j], st->bid) == 0) { in_rules = 1; break; }
+        }
+        /* P3: 过滤已从 pulse.txt 删除且当前非熔断的历史状态槽，不再残留旧 pulse_app 行 */
+        if (!in_rules && !circuit_active) {
+            continue;
+        }
         fprintf(m, "pulse_app=%s|%d|%d|%d|%ld\n",
                 st->bid, st->day_count, circuit_active ? 1 : 0, st->unresponsive,
                 (long)(st->tripped_until > 0 ? st->tripped_until : 0));
@@ -8799,6 +8969,32 @@ static void rst_ensure_app_procs(memorystatus_priority_entry_t *list, int count)
     }
 }
 
+static int64_t g_slow_exclude_ms = 0;
+
+/* P2: RST kill 后、relaunch 前的短步可中断等待（步长 100ms，响应 should_stop()/SIGTERM）。
+ * 返回 0 = 等满退出，可继续 relaunch；返回 1 = 收到停止请求提前退出（跳过 relaunch）。
+ * 实际等待的 uptime 毫秒累加进 g_slow_exclude_ms，由慢轮收尾从 slow_ms 扣除。 */
+static int jp_rst_wait_before_relaunch(int total_ms) {
+    int64_t t0 = uptime_ms_now();
+    int stopped = 0;
+    int rem = (total_ms > 0) ? total_ms : 0;
+    while (rem > 0) {
+        if (should_stop() || g_got_sigterm) {
+            stopped = 1;
+            break;
+        }
+        int step = (rem > 100) ? 100 : rem;
+        usleep((useconds_t)step * 1000U);
+        rem -= step;
+    }
+    if (!stopped && (should_stop() || g_got_sigterm)) {
+        stopped = 1;
+    }
+    int64_t dt = uptime_ms_now() - t0;
+    if (dt > 0) g_slow_exclude_ms += dt;
+    return stopped;
+}
+
 static void restart_round(memorystatus_priority_entry_t *list, int count) {
     restart_state_check_reload();
 
@@ -9086,7 +9282,10 @@ static void restart_round(memorystatus_priority_entry_t *list, int count) {
         if (rule->relaunch == 0) {
             g_rst_sm.state = RST_STATE_IDLE;
         } else {
-            sleep(3);
+            if (jp_rst_wait_before_relaunch(3000)) {
+                g_rst_sm.state = RST_STATE_IDLE;
+                break;
+            }
             const char *err_stage = NULL;
             int c3_rc = rst_fbs_launch(rule->bid, &err_stage);
             if (c3_rc != 0) {
@@ -11184,12 +11383,16 @@ static void jp_slow_apply_cfg_rules(int run_cfg_rules, pid_t pid, int32_t *cur_i
             /* 低于目标：抬高 */
             int rc = set_priority(pid, target);
             if (rc == 0) {
-                if (slow_actions_io) (*slow_actions_io)++;   /* E2: 空转判定 */
+                int32_t old_cur = cur;
                 g_reassert_count++;
-                applied_set_ex(pid, target, cur);
+                applied_set_ex(pid, target, old_cur);
                 /* E1: 慢轮填充/刷新身份缓存（新建或已有条目） */
-                applied_fill_identity(applied_find(pid), path, frag, target, 0, app_bid);
-                act_log_success(ACT_KIND_RAISE, pid, path, frag, cur, target);
+                applied_t *ap = applied_find(pid);
+                applied_fill_identity(ap, path, frag, target, 0, app_bid);
+                if (!jp_nonmain_note_reassert(ap, old_cur, mono_now())) {
+                    if (slow_actions_io) (*slow_actions_io)++;   /* E2: 空转判定 */
+                }
+                act_log_success(ACT_KIND_RAISE, pid, path, frag, old_cur, target);
                 if (e) e->cur = target;
                 cur = target;
                 rst_update_cached_priority(pid, cur);
@@ -11864,7 +12067,8 @@ int main(int argc, char *argv[]) {
         g_self.n_slow_round++;
         self_classify_slow_reason(handle_bands_req, slow_cfg, rst_force_slow,
                                   appmon_force_slow, slow_lock);
-        int64_t slow_t0_ms = mono_ms_now();
+        g_slow_exclude_ms = 0;
+        int64_t slow_t0_ms = uptime_ms_now();
         {
         int count = 0;
         memorystatus_priority_entry_t *list = get_list(&count);
@@ -11993,8 +12197,8 @@ int main(int argc, char *argv[]) {
             }
         }
         {
-            int64_t dt = mono_ms_now() - slow_t0_ms;
-            if (dt > 0) g_self.slow_ms += (uint64_t)dt;
+            g_self.slow_ms += jp_slow_ms_elapsed(slow_t0_ms, uptime_ms_now(), g_slow_exclude_ms);
+            g_slow_exclude_ms = 0;
         }
         }  /* end slow scan block */
         }  /* end if (slow_round_now) */
