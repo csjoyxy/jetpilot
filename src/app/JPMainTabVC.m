@@ -1,5 +1,6 @@
 #import "JPMainTabVC.h"
 #import "JPDaemonManager.h"
+#import "JPLaunchDaemonManager.h"
 #import "JPSLCManager.h"
 #include <signal.h>
 #include <stdlib.h>
@@ -474,9 +475,15 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
                                              selector:@selector(refreshSLCCard)
                                                  name:JPSLCManagerStateDidChangeNotification
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(refreshJBLaunchdCard)
+                                                 name:JPLaunchDaemonStateDidChangeNotification
+                                               object:nil];
+    [[JPLaunchDaemonManager sharedManager] refreshStatusAsyncWithCompletion:nil];
 }
 
 - (void)handleDidBecomeActive {
+    [[JPLaunchDaemonManager sharedManager] refreshStatusAsyncWithCompletion:nil];
     if (self.isViewLoaded && self.view.window != nil) {
         [self refreshStatus];
         [self startPollingTimer];
@@ -632,9 +639,11 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     self.killedStatsCard = [JPKilledStatsCardView new];
     [self.contentStackView addArrangedSubview:self.killedStatsCard];
 
-    // 5. SLC 开机/异常自动拉起卡片（默认关闭，位于「关于」上方）
+    // 5. 自动恢复分区：越狱 LaunchDaemon 托管卡片 + SLC 开机/异常自动拉起卡片（位于「关于」上方）
     UILabel *slcHeader = [self createSectionHeader:@"自动恢复"];
     [self.contentStackView addArrangedSubview:slcHeader];
+    self.jbLaunchdCard = [self createJBLaunchdCard];
+    [self.contentStackView addArrangedSubview:self.jbLaunchdCard];
     UIView *slcCard = [self createSLCCard];
     [self.contentStackView addArrangedSubview:slcCard];
 
@@ -711,6 +720,210 @@ BOOL JPWaitForDaemonExit(pid_t pid) {
     return card;
 }
 
+
+- (UIView *)createJBLaunchdCard {
+    UIView *card = [UIView new];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    card.layer.cornerRadius = 14;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.clipsToBounds = YES;
+
+    UIStackView *stack = [UIStackView new];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 8;
+
+    UIStackView *topRow = [UIStackView new];
+    topRow.translatesAutoresizingMaskIntoConstraints = NO;
+    topRow.axis = UILayoutConstraintAxisHorizontal;
+    topRow.alignment = UIStackViewAlignmentCenter;
+    topRow.distribution = UIStackViewDistributionEqualSpacing;
+
+    UILabel *titleLabel = [UILabel new];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    titleLabel.textColor = UIColor.labelColor;
+    titleLabel.text = @"越狱 LaunchDaemon 托管";
+
+    self.jbLaunchdSwitch = [UISwitch new];
+    self.jbLaunchdSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.jbLaunchdSwitch addTarget:self action:@selector(jbLaunchdSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+
+    [topRow addArrangedSubview:titleLabel];
+    [topRow addArrangedSubview:self.jbLaunchdSwitch];
+
+    self.jbLaunchdStatusLabel = [UILabel new];
+    self.jbLaunchdStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.jbLaunchdStatusLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    self.jbLaunchdStatusLabel.numberOfLines = 0;
+    self.jbLaunchdStatusLabel.lineBreakMode = NSLineBreakByWordWrapping;
+
+    self.jbLaunchdSyncButton = [JPExpandHitButton systemButton44];
+    self.jbLaunchdSyncButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.jbLaunchdSyncButton setTitle:@"同步升级配置 ›" forState:UIControlStateNormal];
+    self.jbLaunchdSyncButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    self.jbLaunchdSyncButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    [self.jbLaunchdSyncButton addTarget:self action:@selector(jbLaunchdSyncTapped) forControlEvents:UIControlEventTouchUpInside];
+    NSLayoutConstraint *jbSyncMinH = [self.jbLaunchdSyncButton.heightAnchor constraintGreaterThanOrEqualToConstant:44];
+    jbSyncMinH.priority = 999;
+    jbSyncMinH.active = YES;
+
+    [stack addArrangedSubview:topRow];
+    [stack addArrangedSubview:self.jbLaunchdStatusLabel];
+    [stack addArrangedSubview:self.jbLaunchdSyncButton];
+    [card addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12]
+    ]];
+
+    self.jbLaunchdCard = card;
+    [self refreshJBLaunchdCard];
+    return card;
+}
+
+- (void)refreshJBLaunchdCard {
+    if (!self.jbLaunchdCard || !self.jbLaunchdSwitch) return;
+    JPJBLaunchdSnapshot *snap = [[JPLaunchDaemonManager sharedManager] cachedSnapshot];
+    if (snap.envState == JPJBEnvNone) {
+        self.jbLaunchdCard.hidden = YES;
+        return;
+    }
+
+    self.jbLaunchdCard.hidden = NO;
+    if (snap.envState == JPJBEnvInactive) {
+        self.jbLaunchdSwitch.enabled = NO;
+        BOOL installed = (snap.plistState != JPJBPlistNotInstalled);
+        if (self.jbLaunchdSwitch.isOn != installed) {
+            [self.jbLaunchdSwitch setOn:installed animated:NO];
+        }
+        self.jbLaunchdStatusLabel.text = @"已检测到越狱目录，当前处于未越狱态 · 已回落 TrollStore 手动启停与 SLC 兜底";
+        self.jbLaunchdStatusLabel.textColor = UIColor.systemOrangeColor;
+        self.jbLaunchdSyncButton.hidden = YES;
+        return;
+    }
+
+    self.jbLaunchdSwitch.enabled = !self.jbOpInProgress;
+    BOOL isOn = (snap.plistState != JPJBPlistNotInstalled);
+    if (!self.jbOpInProgress && self.jbLaunchdSwitch.isOn != isOn) {
+        [self.jbLaunchdSwitch setOn:isOn animated:NO];
+    }
+
+    BOOL needSync = (snap.plistState == JPJBPlistStalePath || snap.plistState == JPJBPlistCorrupt);
+    self.jbLaunchdSyncButton.hidden = !needSync;
+    self.jbLaunchdSyncButton.enabled = !self.jbOpInProgress;
+
+    if (self.jbOpInProgress) {
+        self.jbLaunchdStatusLabel.text = @"正在操作 LaunchDaemon 配置，请稍候…";
+        self.jbLaunchdStatusLabel.textColor = UIColor.secondaryLabelColor;
+    } else if (snap.plistState == JPJBPlistNotInstalled) {
+        self.jbLaunchdStatusLabel.text = @"未启用 · 开启后越狱激活自动驻留，异常退出 5 秒内自动拉回，零进程注入";
+        self.jbLaunchdStatusLabel.textColor = UIColor.secondaryLabelColor;
+    } else if (snap.plistState == JPJBPlistStalePath) {
+        self.jbLaunchdStatusLabel.text = @"检测到应用升级后路径已变更 · 请点击下方「同步升级配置」更新 LaunchDaemon";
+        self.jbLaunchdStatusLabel.textColor = UIColor.systemOrangeColor;
+    } else if (snap.plistState == JPJBPlistCorrupt) {
+        self.jbLaunchdStatusLabel.text = @"LaunchDaemon 配置文件异常 · 请点击下方「同步升级配置」修复";
+        self.jbLaunchdStatusLabel.textColor = UIColor.systemRedColor;
+    } else if (snap.jobLoaded) {
+        self.jbLaunchdStatusLabel.text = @"已托管运行中 · 越狱激活自动在岗，异常退出由 launchd 自动拉回";
+        self.jbLaunchdStatusLabel.textColor = UIColor.systemGreenColor;
+    } else {
+        self.jbLaunchdStatusLabel.text = @"已安装配置（当前手动已停）· 点击上方「启动」后立即恢复 launchd 托管";
+        self.jbLaunchdStatusLabel.textColor = UIColor.secondaryLabelColor;
+    }
+}
+
+- (void)jbLaunchdSwitchChanged:(UISwitch *)sender {
+    if (self.jbOpInProgress) return;
+    if (sender.isOn) {
+        self.jbOpInProgress = YES;
+        [self refreshJBLaunchdCard];
+        __weak typeof(self) weakSelf = self;
+        [[JPLaunchDaemonManager sharedManager] installOrSyncAndStart:YES completion:^(BOOL ok, NSString *errorMessage, JPJBLaunchdSnapshot *snapshot) {
+            (void)snapshot;
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.jbOpInProgress = NO;
+            if (ok) {
+                strongSelf.lastSpawnTime = CFAbsoluteTimeGetCurrent();
+            } else {
+                [strongSelf.jbLaunchdSwitch setOn:NO animated:YES];
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"启用 LaunchDaemon 失败"
+                                                                               message:(errorMessage ?: @"未知错误")
+                                                                        preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                [strongSelf presentViewController:alert animated:YES completion:nil];
+            }
+            [strongSelf refreshStatus];
+        }];
+    } else {
+        __weak typeof(self) weakSelf = self;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"关闭越狱 LaunchDaemon 托管"
+                                                                       message:@"将执行 bootout 并删除 LaunchDaemon 配置；守护进程将停止，所有规则不受影响，之后可随时点上方「启动」以 TrollStore 模式运行。"
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction * _Nonnull action) {
+            (void)action;
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf.jbLaunchdSwitch setOn:YES animated:YES];
+            [strongSelf refreshJBLaunchdCard];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"卸载并停止" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+            (void)action;
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.jbOpInProgress = YES;
+            [strongSelf refreshJBLaunchdCard];
+            [[JPLaunchDaemonManager sharedManager] uninstallWithCompletion:^(BOOL ok, NSString *errorMessage, JPJBLaunchdSnapshot *snapshot) {
+                (void)snapshot;
+                __strong typeof(weakSelf) innerSelf = weakSelf;
+                if (!innerSelf) return;
+                innerSelf.jbOpInProgress = NO;
+                if (!ok) {
+                    [innerSelf.jbLaunchdSwitch setOn:YES animated:YES];
+                    UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:@"卸载失败"
+                                                                                      message:(errorMessage ?: @"未知错误")
+                                                                               preferredStyle:UIAlertControllerStyleAlert];
+                    [errAlert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                    [innerSelf presentViewController:errAlert animated:YES completion:nil];
+                }
+                [innerSelf refreshStatus];
+            }];
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }
+}
+
+- (void)jbLaunchdSyncTapped {
+    if (self.jbOpInProgress) return;
+    BOOL wantStart = ([self daemonState] != JPDaemonStateStopped);
+    self.jbOpInProgress = YES;
+    [self refreshJBLaunchdCard];
+    __weak typeof(self) weakSelf = self;
+    [[JPLaunchDaemonManager sharedManager] installOrSyncAndStart:wantStart completion:^(BOOL ok, NSString *errorMessage, JPJBLaunchdSnapshot *snapshot) {
+        (void)snapshot;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.jbOpInProgress = NO;
+        if (ok) {
+            if (wantStart) {
+                strongSelf.lastSpawnTime = CFAbsoluteTimeGetCurrent();
+            }
+        } else {
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"同步升级配置失败"
+                                                                           message:(errorMessage ?: @"未知错误")
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [strongSelf presentViewController:alert animated:YES completion:nil];
+        }
+        [strongSelf refreshStatus];
+    }];
+}
 
 - (UIView *)createSLCCard {
     UIView *card = [UIView new];
@@ -1688,6 +1901,7 @@ static BOOL JPParseStrictDecimalBand(NSString *tok, NSInteger *outVal) {
     BOOL versionMismatch = running && (JPCheckVersionOrCommitMismatch(st, appVersion, appCommit) || ([self hasBidRules] && !st.bidSupport));
     self.versionWarningBanner.hidden = !versionMismatch;
     [self.statusCard updateWithStatus:st isRunning:running];
+    [self refreshJBLaunchdCard];
     [self refreshSLCCard];
     [self refreshKilledStatsIfNeeded:NO];
     for (UIView *v in self.rulesStackView.arrangedSubviews) {

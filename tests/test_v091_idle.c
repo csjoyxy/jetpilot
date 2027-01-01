@@ -2508,6 +2508,611 @@ static void test_task_20261229_stability_pack(void) {
     printf("[11] task-20261229-01 P1+P2+P3 stability pack OK\n");
 }
 
+static void jb_test_mkdir_p(const char *path) {
+    char tmp[1024];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) return;
+    memcpy(tmp, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            (void)mkdir(tmp, 0755);
+            tmp[i] = '/';
+        }
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+static void jb_test_write_file(const char *path, const char *content, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0) return;
+    size_t len = content ? strlen(content) : 0;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, content + off, len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    (void)fchmod(fd, mode);
+    close(fd);
+}
+
+static void jb_test_rm_rf(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+        unlink(path);
+        return;
+    }
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            char child[1024];
+            if (jp_jb_join2(child, sizeof(child), path, ent->d_name) == 0) {
+                jb_test_rm_rf(child);
+            }
+        }
+        closedir(d);
+    }
+    rmdir(path);
+}
+
+/* [12] task-20270101-01: Jailbreak LaunchDaemon companion (Phase 1) + SLC skip logs */
+static void test_task_20270101_jb_launchd_and_slc(void) {
+    char base[256];
+    snprintf(base, sizeof(base), "/tmp/jp_jb_test_%d", (int)getpid());
+    jb_test_rm_rf(base);
+    jb_test_mkdir_p(base);
+
+    /* 12.1 jp_jb_discover_layout_ex() discovery & deterministic scoring matrix */
+    {
+        char apps_empty[512];
+        jp_jb_join2(apps_empty, sizeof(apps_empty), base, "apps_empty");
+        jb_test_mkdir_p(apps_empty);
+
+        jp_jb_layout_t lay;
+        CHECK(jp_jb_discover_layout_ex(apps_empty, NULL, &lay) == -1 && lay.found == 0,
+              "12.1 empty apps_root with no legacy returns found==0");
+
+        /* Invalid basenames and symlinked .jbroot-SYMLINK must be ignored */
+        CHECK(jp_jb_valid_jbroot_basename(".jbroot-") == 0, "12.1 empty suffix rejected");
+        CHECK(jp_jb_valid_jbroot_basename(".jbroot-a/b") == 0, "12.1 slash in basename rejected");
+        CHECK(jp_jb_valid_jbroot_basename(".jbroot-bad!char") == 0, "12.1 bang char rejected");
+        CHECK(jp_jb_valid_jbroot_basename(".jbroot-1A2B_3c-4") == 1, "12.1 valid basename accepted");
+
+        char p_tmp[768];
+        jp_jb_join2(p_tmp, sizeof(p_tmp), apps_empty, ".jbroot-");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), apps_empty, ".jbroot-bad!char");
+        jb_test_mkdir_p(p_tmp);
+
+        char sym_target[768], sym_link[768], sym_ld[896], sym_lctl[896];
+        jp_jb_join2(sym_target, sizeof(sym_target), base, "real_target");
+        jp_jb_join2(sym_ld, sizeof(sym_ld), sym_target, "Library/LaunchDaemons");
+        jb_test_mkdir_p(sym_ld);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), sym_target, "usr/bin");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(sym_lctl, sizeof(sym_lctl), sym_target, "usr/bin/launchctl");
+        jb_test_write_file(sym_lctl, "#!/bin/sh\n", 0755);
+        jp_jb_join2(sym_link, sizeof(sym_link), apps_empty, ".jbroot-SYMLINK");
+        CHECK(symlink(sym_target, sym_link) == 0, "12.1 create .jbroot-SYMLINK");
+        CHECK(jp_jb_discover_layout_ex(apps_empty, NULL, &lay) == -1 && lay.found == 0,
+              "12.1 invalid names and symlink .jbroot-SYMLINK ignored");
+
+        /* Missing Library/LaunchDaemons or missing executable launchctl ignored */
+        char broken1[768], broken2[768];
+        jp_jb_join2(broken1, sizeof(broken1), apps_empty, ".jbroot-BROKEN");
+        jp_jb_join2(p_tmp, sizeof(p_tmp), broken1, "usr/bin");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), broken1, "usr/bin/launchctl");
+        jb_test_write_file(p_tmp, "#!/bin/sh\n", 0755);
+
+        jp_jb_join2(broken2, sizeof(broken2), apps_empty, ".jbroot-NOEXEC");
+        jp_jb_join2(p_tmp, sizeof(p_tmp), broken2, "Library/LaunchDaemons");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), broken2, "usr/bin");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), broken2, "usr/bin/launchctl");
+        jb_test_write_file(p_tmp, "notexec", 0644);
+        CHECK(jp_jb_discover_layout_ex(apps_empty, NULL, &lay) == -1 && lay.found == 0,
+              "12.1 .jbroot-BROKEN (no LaunchDaemons) and .jbroot-NOEXEC ignored");
+
+        /* Single valid .jbroot-1A2B3C4D */
+        char jb1[768];
+        jp_jb_join2(jb1, sizeof(jb1), apps_empty, ".jbroot-1A2B3C4D");
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb1, "Library/LaunchDaemons");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb1, "usr/bin");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb1, "usr/bin/launchctl");
+        jb_test_write_file(p_tmp, "#!/bin/sh\n", 0755);
+
+        CHECK(jp_jb_discover_layout_ex(apps_empty, NULL, &lay) == 0 &&
+              lay.found == 1 && lay.is_roothide == 1 &&
+              strcmp(lay.jbroot, jb1) == 0 &&
+              strcmp(lay.launchctl_rel, "usr/bin/launchctl") == 0,
+              "12.1 single valid .jbroot-1A2B3C4D discovered with usr/bin/launchctl");
+
+        /* Multi-.jbroot-* deterministic scoring: .jbroot-NEW222 beats .jbroot-OLD111 */
+        char apps_multi[512], jb_old[768], jb_new[768];
+        jp_jb_join2(apps_multi, sizeof(apps_multi), base, "apps_multi");
+        jp_jb_join2(jb_old, sizeof(jb_old), apps_multi, ".jbroot-OLD111");
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb_old, "Library/LaunchDaemons");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb_old, "usr/bin");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb_old, "usr/bin/launchctl");
+        jb_test_write_file(p_tmp, "#!/bin/sh\n", 0755);
+
+        jp_jb_join2(jb_new, sizeof(jb_new), apps_multi, ".jbroot-NEW222");
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb_new, "Library/LaunchDaemons");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb_new, "bin");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb_new, "bin/launchctl");
+        jb_test_write_file(p_tmp, "#!/bin/sh\n", 0755);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb_new, ".installed_dopamine");
+        jb_test_write_file(p_tmp, "1\n", 0644);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb_new, "basebin");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), jb_new, "basebin/jailbreakd");
+        jb_test_write_file(p_tmp, "bin", 0755);
+
+        CHECK(jp_jb_discover_layout_ex(apps_multi, NULL, &lay) == 0 &&
+              lay.found == 1 && lay.is_roothide == 1 &&
+              strcmp(lay.jbroot, jb_new) == 0 &&
+              strcmp(lay.launchctl_rel, "bin/launchctl") == 0,
+              "12.1 deterministic scoring selects .jbroot-NEW222 over .jbroot-OLD111");
+
+        /* Fallback to legacy_rootless when apps_root has no .jbroot-* */
+        char apps_none[512], legacy_dir[512];
+        jp_jb_join2(apps_none, sizeof(apps_none), base, "apps_none");
+        jb_test_mkdir_p(apps_none);
+        jp_jb_join2(legacy_dir, sizeof(legacy_dir), base, "legacy_jb");
+        jp_jb_join2(p_tmp, sizeof(p_tmp), legacy_dir, "Library/LaunchDaemons");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), legacy_dir, "basebin");
+        jb_test_mkdir_p(p_tmp);
+        jp_jb_join2(p_tmp, sizeof(p_tmp), legacy_dir, "basebin/launchctl");
+        jb_test_write_file(p_tmp, "#!/bin/sh\n", 0755);
+
+        CHECK(jp_jb_discover_layout_ex(apps_none, legacy_dir, &lay) == 0 &&
+              lay.found == 1 && lay.is_roothide == 0 &&
+              strcmp(lay.launchctl_rel, "basebin/launchctl") == 0,
+              "12.1 fallback to legacy_rootless discovers basebin/launchctl with is_roothide==0");
+        printf("  [12.1] discover layout & scoring matrix OK\n");
+    }
+
+    /* 12.2 jp_jb_build_plist_xml() / jp_jb_validate_plist_xml() / path safety boundaries */
+    {
+        const char *good_bin = "/var/containers/Bundle/Application/UUID-1/JetPilot.app/jetpilotd";
+        char xml[JP_JB_PLIST_MAX_BYTES];
+        CHECK(jp_jb_build_plist_xml(good_bin, xml, sizeof(xml), NULL) == 0,
+              "12.2 build valid plist XML");
+        char prog0[1024] = {0};
+        CHECK(jp_jb_validate_plist_xml(xml, strlen(xml), prog0, sizeof(prog0)) == 0 &&
+              strcmp(prog0, good_bin) == 0,
+              "12.2 validate generated XML and extract prog0");
+        CHECK(strstr(xml, "<string>com.lili.jetpilotd</string>") != NULL &&
+              strstr(xml, "<string>--launchd</string>") != NULL &&
+              strstr(xml, "<key>RunAtLoad</key>") != NULL &&
+              strstr(xml, "<true/>") != NULL &&
+              strstr(xml, "<key>KeepAlive</key>") != NULL &&
+              strstr(xml, "<key>SuccessfulExit</key>") != NULL &&
+              strstr(xml, "<false/>") != NULL &&
+              strstr(xml, "<integer>5</integer>") != NULL &&
+              strstr(xml, "<integer>10</integer>") != NULL &&
+              strstr(xml, "PathState") == NULL,
+              "12.2 generated XML contains all required keys and zero PathState");
+
+        /* Dirty / injection daemon paths rejected */
+        const char *bad_paths[] = {
+            "/var/containers/Bundle/Application/../evil/JetPilot.app/jetpilotd",
+            "/var/containers/Bundle/Application/<script>/JetPilot.app/jetpilotd",
+            "/var/containers/Bundle/Application/A&B/JetPilot.app/jetpilotd",
+            "/var/containers/Bundle/Application/U1\n/JetPilot.app/jetpilotd",
+            "/var/containers/Bundle/Application/U1/Other.app/other",
+            "/usr/bin/jetpilotd",
+            "",
+            "relative/JetPilot.app/jetpilotd",
+        };
+        for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); i++) {
+            CHECK(jp_jb_build_plist_xml(bad_paths[i], xml, sizeof(xml), NULL) == -1,
+                  "12.2 reject dirty/injection daemon path");
+        }
+
+        /* Tampered XML rejected */
+        const char *xml_no_label =
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+            "<key>ProgramArguments</key><array><string>/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd</string>"
+            "<string>--launchd</string></array><key>RunAtLoad</key><true/>"
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"
+            "<key>ThrottleInterval</key><integer>5</integer></dict></plist>";
+        const char *xml_no_arg =
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+            "<key>Label</key><string>com.lili.jetpilotd</string>"
+            "<key>ProgramArguments</key><array><string>/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd</string>"
+            "</array><key>RunAtLoad</key><true/>"
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"
+            "<key>ThrottleInterval</key><integer>5</integer></dict></plist>";
+        const char *xml_bad_exit =
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+            "<key>Label</key><string>com.lili.jetpilotd</string>"
+            "<key>ProgramArguments</key><array><string>/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd</string>"
+            "<string>--launchd</string></array><key>RunAtLoad</key><true/>"
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><true/></dict>"
+            "<key>ThrottleInterval</key><integer>5</integer></dict></plist>";
+        const char *xml_pathstate =
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+            "<key>Label</key><string>com.lili.jetpilotd</string>"
+            "<key>ProgramArguments</key><array><string>/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd</string>"
+            "<string>--launchd</string></array><key>RunAtLoad</key><true/>"
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/><key>PathState</key><dict/></dict>"
+            "<key>ThrottleInterval</key><integer>5</integer></dict></plist>";
+        CHECK(jp_jb_validate_plist_xml(xml_no_label, strlen(xml_no_label), NULL, 0) == -1,
+              "12.2 tampered XML missing Label rejected");
+        CHECK(jp_jb_validate_plist_xml(xml_no_arg, strlen(xml_no_arg), NULL, 0) == -1,
+              "12.2 tampered XML missing --launchd rejected");
+        CHECK(jp_jb_validate_plist_xml(xml_bad_exit, strlen(xml_bad_exit), NULL, 0) == -1,
+              "12.2 tampered XML SuccessfulExit=true rejected");
+        CHECK(jp_jb_validate_plist_xml(xml_pathstate, strlen(xml_pathstate), NULL, 0) == -1,
+              "12.2 tampered XML with PathState rejected");
+        printf("  [12.2] plist XML build/validate & injection defense OK\n");
+    }
+
+    /* 12.3 Atomic write, /private/var normalization, stale/corrupt detection & safe removal */
+    {
+        char apps_rw[512], jb_rw[640], ld_rw[768], pl_rw[896];
+        char bin_dir1[640], bin1[768], bin_dir2[640], bin2[768];
+        jp_jb_join2(apps_rw, sizeof(apps_rw), base, "apps_rw");
+        jp_jb_join2(jb_rw, sizeof(jb_rw), apps_rw, ".jbroot-TEST01");
+        jp_jb_join2(ld_rw, sizeof(ld_rw), jb_rw, "Library/LaunchDaemons");
+        jb_test_mkdir_p(ld_rw);
+        jp_jb_join2(pl_rw, sizeof(pl_rw), ld_rw, JP_JB_PLIST_FILENAME);
+
+        jp_jb_join2(bin_dir1, sizeof(bin_dir1), apps_rw, "UUID-OLD/JetPilot.app");
+        jb_test_mkdir_p(bin_dir1);
+        jp_jb_join2(bin1, sizeof(bin1), bin_dir1, "jetpilotd");
+        jb_test_write_file(bin1, "#!/bin/sh\n", 0755);
+
+        jp_jb_join2(bin_dir2, sizeof(bin_dir2), apps_rw, "UUID-NEW/JetPilot.app");
+        jb_test_mkdir_p(bin_dir2);
+        jp_jb_join2(bin2, sizeof(bin2), bin_dir2, "jetpilotd");
+        jb_test_write_file(bin2, "#!/bin/sh\n", 0755);
+
+        CHECK(jp_jb_write_plist_atomic_ex(pl_rw, bin1, 0, apps_rw, apps_rw) == 0,
+              "12.3 atomic write plist succeeds");
+
+        /* No leftover .com.lili.jetpilotd.plist.tmp.* */
+        int leftover_tmp = 0;
+        DIR *ldd = opendir(ld_rw);
+        if (ldd) {
+            struct dirent *e;
+            while ((e = readdir(ldd)) != NULL) {
+                if (strstr(e->d_name, ".tmp.") != NULL) leftover_tmp++;
+            }
+            closedir(ldd);
+        }
+        CHECK(leftover_tmp == 0, "12.3 zero leftover .tmp files in LaunchDaemons");
+
+        /* Synced check */
+        char actual[1024] = {0};
+        CHECK(jp_jb_inspect_plist(pl_rw, bin1, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED &&
+              strcmp(actual, bin1) == 0,
+              "12.3 inspect same path returns JP_JB_PLIST_SYNCED");
+
+        /* /private/var normalization equivalence */
+        const char *pv1 = "/private/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd";
+        const char *pv2 = "/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd";
+        CHECK(strcmp(jp_jb_strip_private_var(pv1), jp_jb_strip_private_var(pv2)) == 0,
+              "12.3 jp_jb_strip_private_var normalizes /private/var == /var");
+        {
+            char pl_pv[896], xml_pv[JP_JB_PLIST_MAX_BYTES];
+            jp_jb_join2(pl_pv, sizeof(pl_pv), base, "norm_test.plist");
+            CHECK(jp_jb_build_plist_xml(pv1, xml_pv, sizeof(xml_pv), NULL) == 0,
+                  "12.3 build plist with /private/var path");
+            jb_test_write_file(pl_pv, xml_pv, 0644);
+            CHECK(jp_jb_inspect_plist(pl_pv, pv2, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED,
+                  "12.3 inspect treats /private/var plist as SYNCED with /var expected path");
+        }
+
+        /* Stale path detection after simulated .tipa UUID change */
+        actual[0] = '\0';
+        CHECK(jp_jb_inspect_plist(pl_rw, bin2, actual, sizeof(actual)) == JP_JB_PLIST_STALE_PATH &&
+              strcmp(actual, bin1) == 0,
+              "12.3 inspect detects JP_JB_PLIST_STALE_PATH and returns old path");
+
+        /* Overwrite restores SYNCED */
+        CHECK(jp_jb_write_plist_atomic_ex(pl_rw, bin2, 0, apps_rw, apps_rw) == 0 &&
+              jp_jb_inspect_plist(pl_rw, bin2, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED &&
+              strcmp(actual, bin2) == 0,
+              "12.3 overwrite with new path restores JP_JB_PLIST_SYNCED");
+
+        /* Corrupt plist detection */
+        jb_test_write_file(pl_rw, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Label</key>", 0644);
+        CHECK(jp_jb_inspect_plist(pl_rw, bin2, actual, sizeof(actual)) == JP_JB_PLIST_CORRUPT,
+              "12.3 truncated XML detected as JP_JB_PLIST_CORRUPT");
+        /* Restore valid plist */
+        CHECK(jp_jb_write_plist_atomic_ex(pl_rw, bin2, 0, apps_rw, apps_rw) == 0,
+              "12.3 restore valid plist after corrupt test");
+
+        /* Out-of-bounds target & symlink attacks rejected + diagnostic step codes (10..19) */
+        int dstep_w = -1, dstep_r = -1;
+        CHECK(jp_jb_write_plist_atomic_diag("/System/Library/LaunchDaemons/com.lili.jetpilotd.plist",
+                                            bin2, 0, NULL, apps_rw, &dstep_w) == -1 &&
+              dstep_w == JP_JB_STEP_BAD_TARGET &&
+              jp_jb_remove_plist_diag("/System/Library/LaunchDaemons/com.lili.jetpilotd.plist",
+                                      0, NULL, &dstep_r) == -1 &&
+              dstep_r == JP_JB_STEP_BAD_TARGET,
+              "12.3 /System/Library/LaunchDaemons rejected with JP_JB_STEP_BAD_TARGET (10)");
+
+        int dstep_daemon = -1;
+        CHECK(jp_jb_write_plist_atomic_diag(pl_rw, "/usr/bin/jetpilotd", 0, apps_rw, apps_rw, &dstep_daemon) == -1 &&
+              dstep_daemon == JP_JB_STEP_BAD_DAEMON,
+              "12.3 invalid daemon path /usr/bin/jetpilotd rejected with JP_JB_STEP_BAD_DAEMON (13)");
+
+        char wrong_name[896];
+        jp_jb_join2(wrong_name, sizeof(wrong_name), ld_rw, "com.evil.other.plist");
+        CHECK(jp_jb_write_plist_atomic_ex(wrong_name, bin2, 0, apps_rw, apps_rw) == -1 &&
+              jp_jb_remove_plist_ex(wrong_name, 0, apps_rw) == -1,
+              "12.3 non-com.lili.jetpilotd.plist filename rejected for write & remove");
+
+        /* Symlinked Library/LaunchDaemons dir rejected */
+        char jb_symdir[640], lib_sym[768], ld_sym[896], real_out[768], pl_symdir[1024];
+        jp_jb_join2(jb_symdir, sizeof(jb_symdir), apps_rw, ".jbroot-SYMDIR");
+        jp_jb_join2(lib_sym, sizeof(lib_sym), jb_symdir, "Library");
+        jb_test_mkdir_p(lib_sym);
+        jp_jb_join2(real_out, sizeof(real_out), base, "outside_dir");
+        jb_test_mkdir_p(real_out);
+        jp_jb_join2(ld_sym, sizeof(ld_sym), lib_sym, "LaunchDaemons");
+        CHECK(symlink(real_out, ld_sym) == 0, "12.3 create symlink LaunchDaemons");
+        jp_jb_join2(pl_symdir, sizeof(pl_symdir), ld_sym, JP_JB_PLIST_FILENAME);
+        int dstep_ld_w = -1, dstep_ld_r = -1;
+        CHECK(jp_jb_write_plist_atomic_diag(pl_symdir, bin2, 0, apps_rw, apps_rw, &dstep_ld_w) == -1 &&
+              dstep_ld_w == JP_JB_STEP_BAD_LD_DIR &&
+              jp_jb_remove_plist_diag(pl_symdir, 0, apps_rw, &dstep_ld_r) == -1 &&
+              dstep_ld_r == JP_JB_STEP_BAD_LD_DIR,
+              "12.3 symlinked LaunchDaemons dir rejected with JP_JB_STEP_BAD_LD_DIR (12)");
+
+        /* Symlinked target plist rejected and sentinel file untouched */
+        char jb_sympl[640], ld_sympl[768], pl_sympl[896], sentinel[640];
+        jp_jb_join2(jb_sympl, sizeof(jb_sympl), apps_rw, ".jbroot-SYMPL");
+        jp_jb_join2(ld_sympl, sizeof(ld_sympl), jb_sympl, "Library/LaunchDaemons");
+        jb_test_mkdir_p(ld_sympl);
+        jp_jb_join2(sentinel, sizeof(sentinel), base, "sentinel_keep.txt");
+        jb_test_write_file(sentinel, "KEEP_SAFE\n", 0644);
+        jp_jb_join2(pl_sympl, sizeof(pl_sympl), ld_sympl, JP_JB_PLIST_FILENAME);
+        CHECK(symlink(sentinel, pl_sympl) == 0, "12.3 create symlink plist");
+        int dstep_ex_w = -1, dstep_ex_r = -1;
+        CHECK(jp_jb_write_plist_atomic_diag(pl_sympl, bin2, 0, apps_rw, apps_rw, &dstep_ex_w) == -1 &&
+              dstep_ex_w == JP_JB_STEP_BAD_EXISTING &&
+              jp_jb_remove_plist_diag(pl_sympl, 0, apps_rw, &dstep_ex_r) == -1 &&
+              dstep_ex_r == JP_JB_STEP_BAD_EXISTING,
+              "12.3 symlinked target plist rejected with JP_JB_STEP_BAD_EXISTING (16)");
+        {
+            FILE *sf = jp_real_fopen(sentinel, "r");
+            char sbuf[64] = {0};
+            if (sf) {
+                size_t rd = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+                sbuf[rd] = '\0';
+                fclose(sf);
+            }
+            CHECK(strcmp(sbuf, "KEEP_SAFE\n") == 0,
+                  "12.3 symlink target sentinel remains completely untouched");
+        }
+
+        /* Safe valid write & removal + idempotence with JP_JB_STEP_OK (0) */
+        int dstep_ok_w = -1, dstep_ok_r1 = -1, dstep_ok_r2 = -1;
+        CHECK(jp_jb_write_plist_atomic_diag(pl_rw, bin2, 0, apps_rw, apps_rw, &dstep_ok_w) == 0 &&
+              dstep_ok_w == JP_JB_STEP_OK,
+              "12.3 valid write returns 0 with JP_JB_STEP_OK (0)");
+        CHECK(jp_jb_remove_plist_diag(pl_rw, 0, apps_rw, &dstep_ok_r1) == 0 &&
+              dstep_ok_r1 == JP_JB_STEP_OK,
+              "12.3 remove valid plist returns 0 with JP_JB_STEP_OK (0)");
+        CHECK(jp_jb_remove_plist_diag(pl_rw, 0, apps_rw, &dstep_ok_r2) == 0 &&
+              dstep_ok_r2 == JP_JB_STEP_OK,
+              "12.3 second remove is idempotent and returns 0 with JP_JB_STEP_OK (0)");
+        CHECK(jp_jb_inspect_plist(pl_rw, bin2, actual, sizeof(actual)) == JP_JB_PLIST_NOT_INSTALLED,
+              "12.3 inspect after remove returns JP_JB_PLIST_NOT_INSTALLED");
+        printf("  [12.3] atomic write, /private/var norm, stale/corrupt, symlink guard, removal & diag steps OK (target=%d ld=%d daemon=%d existing=%d ok=%d/%d)\n",
+               dstep_w, dstep_ld_w, dstep_daemon, dstep_ex_w, dstep_ok_w, dstep_ok_r1);
+    }
+
+    jb_test_rm_rf(base);
+
+    /* 12.4 jp_launchd_exit_code() full 16-row truth table + START fingerprint compatibility */
+    {
+        int ones = 0;
+        for (int lm = 0; lm <= 1; lm++) {
+            for (int sig = 0; sig <= 1; sig++) {
+                for (int flg = 0; flg <= 1; flg++) {
+                    for (int cst = 0; cst <= 1; cst++) {
+                        int expect = (lm == 1 && sig == 1 && flg == 1 && cst == 0) ? 1 : 0;
+                        int got = jp_launchd_exit_code(lm, sig, flg, cst);
+                        CHECK(got == expect, "12.4 jp_launchd_exit_code 16-combo truth table");
+                        if (got == 1) ones++;
+                    }
+                }
+            }
+        }
+        CHECK(ones == 1, "12.4 exactly 1 of 16 combinations returns exit_code==1");
+        CHECK(strcmp(jp_stop_reason_str(1, 0, 0), "flag_removed") == 0 &&
+              strcmp(jp_stop_reason_str(0, 1, 1), "config_stop") == 0 &&
+              strcmp(jp_stop_reason_str(1, 1, 0), "sigterm") == 0 &&
+              strcmp(jp_stop_reason_str(0, 1, 0), "other") == 0,
+              "12.4 jp_stop_reason_str covers all 4 stop reasons");
+
+        test_logs_reset();
+        g_launchd_mode = 1;
+        g_fast_mode = FAST_MODE_PID1;
+        g_nprotect = 2;
+        g_ndemote = 1;
+        g_nrestart_rules = 1;
+        g_pulse_cfg_file_absent = 0;
+        g_npulse_rules = 1;
+        g_pulse_rules[0].enabled = 1;
+        g_bgkill_cfg_file_absent = 0;
+        g_bgkill_master = 1;
+        g_nbgkill_rules = 1;
+        g_bgkill_rules[0].enabled = 1;
+        jp_log_start_fingerprint();
+        g_launchd_mode = 0;
+        char start_line[1024] = {0};
+        CHECK(test_logs_find_last("START ", start_line, sizeof(start_line)),
+              "12.4 START line captured with g_launchd_mode=1");
+        CHECK(strstr(start_line, "fast_mode=") != NULL &&
+              strstr(start_line, "rules=") != NULL &&
+              strstr(start_line, "launchd=1") != NULL,
+              "12.4 START line preserves fast_mode/rules and appends launchd=1");
+        printf("  [12.4] 16-row exit_code truth table + START launchd=1 OK (%s)\n", start_line);
+    }
+
+    /* 12.5 Source-level static anchors across all controlled files */
+    {
+        char *jsrc = read_jetpilotd_source();
+        char *jbh  = read_repo_rel_file("src/app/jp_jb_launchd.h");
+        char *jbm  = read_repo_rel_file("src/app/JPLaunchDaemonManager.m");
+        char *dm   = read_repo_rel_file("src/app/JPDaemonManager.m");
+        char *slc  = read_repo_rel_file("src/app/JPSLCManager.m");
+        char *mt   = read_repo_rel_file("src/app/JPMainTabVC.m");
+        char *wf   = read_repo_rel_file(".github/workflows/build-jetpilot.yml");
+
+        CHECK(jsrc && jbh && jbm && dm && slc && mt && wf,
+              "12.5 read all controlled source files");
+        if (jsrc && jbh && jbm && dm && slc && mt && wf) {
+            /* jetpilotd.c main() */
+            const char *m_beg = strstr(jsrc, "int main(");
+            CHECK(m_beg != NULL &&
+                  strstr(m_beg, "--launchd") != NULL &&
+                  strstr(m_beg, "--jb-write-plist") != NULL &&
+                  strstr(m_beg, "--jb-remove-plist") != NULL &&
+                  strstr(m_beg, "jp_jb_write_plist_atomic_diag(") != NULL &&
+                  strstr(m_beg, "jp_jb_remove_plist_diag(") != NULL &&
+                  strstr(m_beg, "flag_absent") != NULL &&
+                  strstr(m_beg, "jp_launchd_exit_code(") != NULL,
+                  "12.5 jetpilotd.c main() has --launchd, --jb-write-plist, --jb-remove-plist, diag calls, flag_absent, jp_launchd_exit_code(");
+
+            /* jp_jb_launchd.h */
+            CHECK(strstr(jbh, "fopen(") == NULL &&
+                  strstr(jbh, "system(") == NULL &&
+                  strstr(jbh, "popen(") == NULL,
+                  "12.5 jp_jb_launchd.h has zero fopen/system/popen");
+            const char *bp_beg = strstr(jbh, "jp_jb_build_plist_xml(");
+            const char *bp_end = bp_beg ? strstr(bp_beg, "\n}\n") : NULL;
+            CHECK(bp_beg && bp_end, "12.5 locate jp_jb_build_plist_xml body");
+            if (bp_beg && bp_end) {
+                const char *ps = strstr(bp_beg, "PathState");
+                CHECK(ps == NULL || ps > bp_end,
+                      "12.5 jp_jb_build_plist_xml body contains zero PathState");
+            }
+
+            /* JPLaunchDaemonManager.m */
+            CHECK(strstr(jbm, "system(") == NULL &&
+                  strstr(jbm, "popen(") == NULL &&
+                  strstr(jbm, "/bin/sh") == NULL &&
+                  strstr(jbm, "launchctl disable") == NULL &&
+                  strstr(jbm, "disabled.plist") == NULL,
+                  "12.5 JPLaunchDaemonManager.m forbids system/popen/sh/launchctl disable/disabled.plist");
+            CHECK(strstr(jbm, "com.lili.jetpilot.jb.launchd") != NULL &&
+                  strstr(jbm, "bootout") != NULL &&
+                  strstr(jbm, "bootstrap") != NULL &&
+                  strstr(jbm, "--jb-write-plist") != NULL &&
+                  strstr(jbm, "--jb-remove-plist") != NULL &&
+                  strstr(jbm, "JB_LAUNCHD_OP") != NULL &&
+                  strstr(jbm, "JB_LAUNCHD_ENV") != NULL,
+                  "12.5 JPLaunchDaemonManager.m includes serial queue, bootout/bootstrap, plist CLI & logs");
+
+            /* r1 ordering & kickstart-not-fake-ok assertions in JPLaunchDaemonManager.m */
+            const char *ins_beg = strstr(jbm, "- (void)installOrSyncAndStart:");
+            const char *ins_end = ins_beg ? strstr(ins_beg, "\n}\n") : NULL;
+            const char *ins_wr  = ins_beg ? strstr(ins_beg, "--jb-write-plist") : NULL;
+            const char *ins_wt  = ins_beg ? strstr(ins_beg, "JPWaitForDaemonExit(") : NULL;
+            CHECK(ins_beg && ins_end && ins_wr && ins_wt &&
+                  ins_wr < ins_end && ins_wt < ins_end && ins_wr < ins_wt,
+                  "12.5 r1 installOrSyncAndStart writes plist strictly before stopping old daemon (JPWaitForDaemonExit)");
+
+            const char *bs_beg = strstr(jbm, "static int JPBootstrapWithRetry(");
+            const char *bs_end = bs_beg ? strstr(bs_beg, "\n}\n") : NULL;
+            const char *bs_ks  = bs_beg ? strstr(bs_beg, "\"kickstart\"") : NULL;
+            const char *bs_kf  = bs_beg ? strstr(bs_beg, "\"-k\"") : NULL;
+            const char *bs_fak = bs_beg ? strstr(bs_beg, "ex = 0;") : NULL;
+            CHECK(bs_beg && bs_end && bs_ks && bs_kf &&
+                  bs_ks < bs_end && bs_kf < bs_end &&
+                  (bs_fak == NULL || bs_fak > bs_end),
+                  "12.5 r1 JPBootstrapWithRetry uses kickstart -k instead of faking ex = 0");
+
+            const char *sm_beg = strstr(jbm, "- (int)startManagedDaemonWithBinaryPath:");
+            const char *sm_end = sm_beg ? strstr(sm_beg, "\n}\n") : NULL;
+            const char *sm_jl  = sm_beg ? strstr(sm_beg, "else if (finalSnap.jobLoaded)") : NULL;
+            CHECK(sm_beg && sm_end && (sm_jl == NULL || sm_jl > sm_end),
+                  "12.5 r1 startManagedDaemonWithBinaryPath removes else if (finalSnap.jobLoaded) fake-success branch");
+
+            /* JPDaemonManager.m */
+            const char *st_beg = strstr(dm, "+ (int)startDaemonWithLastSpawnTime:");
+            const char *st_end = st_beg ? strstr(st_beg, "\n}\n") : NULL;
+            const char *sp_beg = strstr(dm, "+ (void)stopDaemon");
+            const char *sp_end = sp_beg ? strstr(sp_beg, "\n}\n") : NULL;
+            CHECK(st_beg && st_end &&
+                  strstr(st_beg, "JPLaunchDaemonManager") != NULL &&
+                  strstr(st_beg, "JPLaunchDaemonManager") < st_end &&
+                  strstr(st_beg, "posix_spawn(") != NULL &&
+                  strstr(st_beg, "posix_spawn(") < st_end,
+                  "12.5 JPDaemonManager startDaemon wires JPLaunchDaemonManager and preserves TrollStore posix_spawn");
+            CHECK(sp_beg && sp_end &&
+                  strstr(sp_beg, "bootoutIfActiveAsync") != NULL &&
+                  strstr(sp_beg, "bootoutIfActiveAsync") < sp_end,
+                  "12.5 JPDaemonManager stopDaemon calls bootoutIfActiveAsync");
+
+            /* JPSLCManager.m */
+            const char *bg_beg = strstr(slc, "- (BOOL)handleBackgroundLocationLaunch");
+            const char *bg_end = bg_beg ? strstr(bg_beg, "\n}\n") : NULL;
+            const char *en_beg = strstr(slc, "- (BOOL)ensureDaemonAliveIfDeadWithReason:");
+            const char *en_end = en_beg ? strstr(en_beg, "\n}\n") : NULL;
+            CHECK(bg_beg && bg_end &&
+                  strstr(bg_beg, "SLC_SKIP") != NULL &&
+                  strstr(bg_beg, "SLC_SKIP") < bg_end,
+                  "12.5 JPSLCManager handleBackgroundLocationLaunch logs SLC_SKIP");
+            CHECK(en_beg && en_end &&
+                  strstr(en_beg, "SLC_SKIP") != NULL &&
+                  strstr(en_beg, "SLC_SKIP") < en_end &&
+                  strstr(en_beg, "SLC_RELAUNCH") != NULL &&
+                  strstr(en_beg, "SLC_RELAUNCH") < en_end,
+                  "12.5 JPSLCManager ensureDaemonAliveIfDeadWithReason logs SLC_SKIP and SLC_RELAUNCH");
+
+            /* JPMainTabVC.m */
+            const char *rs_beg = strstr(mt, "- (void)refreshStatus {");
+            const char *rs_end = rs_beg ? strstr(rs_beg, "\n}\n") : NULL;
+            CHECK(rs_beg && rs_end, "12.5 locate JPMainTabVC refreshStatus");
+            if (rs_beg && rs_end) {
+                const char *call_card = strstr(rs_beg, "refreshJBLaunchdCard");
+                const char *call_async = strstr(rs_beg, "refreshStatusAsyncWithCompletion:");
+                CHECK(call_card != NULL && call_card < rs_end &&
+                      (call_async == NULL || call_async > rs_end),
+                      "12.5 JPMainTabVC refreshStatus calls refreshJBLaunchdCard and NEVER refreshStatusAsyncWithCompletion:");
+            }
+            const char *jb_card_beg = strstr(mt, "- (UIView *)createJBLaunchdCard {");
+            const char *jb_card_end = jb_card_beg ? strstr(jb_card_beg, "\n}\n") : NULL;
+            CHECK(jb_card_beg && jb_card_end &&
+                  strstr(jb_card_beg, "self.jbLaunchdSyncButton = [JPExpandHitButton systemButton44];") != NULL &&
+                  strstr(jb_card_beg, "self.jbLaunchdSyncButton = [JPExpandHitButton systemButton44];") < jb_card_end &&
+                  strstr(jb_card_beg, "[self.jbLaunchdSyncButton.heightAnchor constraintGreaterThanOrEqualToConstant:44]") != NULL &&
+                  strstr(jb_card_beg, "[self.jbLaunchdSyncButton.heightAnchor constraintGreaterThanOrEqualToConstant:44]") < jb_card_end &&
+                  (strstr(jb_card_beg, "alpha = 0.5") == NULL || strstr(jb_card_beg, "alpha = 0.5") > jb_card_end),
+                  "12.5 JPMainTabVC jbLaunchdSyncButton uses systemButton44 >=44pt with zero 0.5 flicker");
+
+            /* workflow */
+            CHECK(strstr(wf, "app/JPLaunchDaemonManager.m") != NULL,
+                  "12.5 workflow build-jetpilot.yml compiles app/JPLaunchDaemonManager.m");
+        }
+        free(jsrc); free(jbh); free(jbm); free(dm); free(slc); free(mt); free(wf);
+        printf("  [12.5] source static anchors across all controlled files OK (r1 write-before-stop + kickstart -k + diag CLI)\n");
+    }
+
+    printf("[12] task-20270101-01 JB LaunchDaemon companion + SLC skip logs OK\n");
+}
+
 int main(void) {
     test_f1_config_stat_gate();
     test_f2_missing_config_preserve_and_logs();
@@ -2520,6 +3125,7 @@ int main(void) {
     test_task_20261225_pulse_gate_and_late();
     test_task_20261225_app_static_anchors();
     test_task_20261229_stability_pack();
+    test_task_20270101_jb_launchd_and_slc();
 
     unlink(CONFIG_PATH);
     unlink(FLAG_PATH);

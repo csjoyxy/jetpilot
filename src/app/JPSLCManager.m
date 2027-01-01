@@ -202,11 +202,15 @@ fromViewController:(UIViewController *)vc
 }
 
 - (BOOL)ensureDaemonAliveIfDeadWithReason:(NSString *)reason {
-    if (![self isEnabled]) return NO;
+    if (![self isEnabled]) {
+        JPAppLog(@"SLC_SKIP reason=%@ enabled=0 state=na throttled=0", reason ?: @"slc");
+        return NO;
+    }
 
     /* 30 秒内存节流，防止短时间多次定位回调并发尝试拉起 */
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (self.lastSpawnAttemptTime > 0 && (now - self.lastSpawnAttemptTime) < kJPSLCSpawnThrottleSec) {
+        JPAppLog(@"SLC_SKIP reason=%@ enabled=1 state=na throttled=1", reason ?: @"slc");
         return NO;
     }
 
@@ -214,12 +218,15 @@ fromViewController:(UIViewController *)vc
      * JPDaemonStateStopped（用户手动停止）与 JPDaemonStateRunning 一律直接返回。 */
     JPDaemonState state = [JPDaemonManager daemonStateWithLastSpawnTime:0];
     if (state != JPDaemonStateDead) {
+        const char *stStr = (state == JPDaemonStateRunning) ? "running" : "stopped";
+        JPAppLog(@"SLC_SKIP reason=%@ enabled=1 state=%s throttled=0", reason ?: @"slc", stStr);
         return NO;
     }
 
     self.lastSpawnAttemptTime = now;
     [NSFileManager.defaultManager removeItemAtPath:kPidFile error:nil];
     int rc = [JPDaemonManager startDaemonWithLastSpawnTime:NULL];
+    JPAppLog(@"SLC_RELAUNCH reason=%@ rc=%d", reason ?: @"slc", rc);
     if (rc == 0) {
         NSLog(@"[JetPilot SLC] silent relaunch succeeded (reason=%@)", reason ?: @"slc");
         return YES;
@@ -231,6 +238,7 @@ fromViewController:(UIViewController *)vc
 
 - (BOOL)handleBackgroundLocationLaunch {
     if (![self isEnabled]) {
+        JPAppLog(@"SLC_SKIP reason=launch_location enabled=0 state=na throttled=0");
         [self stopMonitoringAndTearDown];
         return NO;
     }

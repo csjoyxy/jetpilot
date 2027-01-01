@@ -57,6 +57,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <dlfcn.h>
 #include <math.h>
 #include <mach/mach_time.h>
+#include "app/jp_jb_launchd.h"
 
 /* kern.memorypressure_manual_trigger 相关定义
  * TEST_LOW_MEMORY_TRIGGER_ONE 来自 xnu-8796.101.5 kern_memorystatus_notify.c */
@@ -242,7 +243,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.9.10"
+#define JP_VERSION   "0.10.0"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -11641,6 +11642,30 @@ static int jp_restart_sm_wait_ms(int sm_state, const struct timespec *t_launch,
     return 0;
 }
 
+static int g_launchd_mode = 0;
+
+/* --launchd 模式下决定进程退出码：
+ *   - 非 launchd 模式：恒返回 0（完全保持 TrollStore 既有语义）；
+ *   - launchd 模式：
+ *       * running.flag 已删 或 config 写 stop（用户主动停）→ 返回 0（KeepAlive SuccessfulExit=false 绝不拉回）；
+ *       * running.flag 仍在 且 config 未停 且收到 SIGTERM/SIGINT（意外 kill）→ 返回 1（触发 KeepAlive 自动拉回）；
+ *       * 其余 → 返回 0。 */
+static int jp_launchd_exit_code(int launchd_mode, int got_sigterm,
+                                int flag_exists, int config_stop_requested) {
+    if (!launchd_mode) return 0;
+    if (!flag_exists || config_stop_requested) return 0;
+    if (got_sigterm) return 1;
+    return 0;
+}
+
+static const char *jp_stop_reason_str(int got_sigterm, int flag_exists,
+                                      int config_stop_requested) {
+    if (!flag_exists) return "flag_removed";
+    if (config_stop_requested) return "config_stop";
+    if (got_sigterm) return "sigterm";
+    return "other";
+}
+
 static void jp_log_start_fingerprint(void) {
     int n_pls_on = 0;
     if (!g_pulse_cfg_file_absent) {
@@ -11654,10 +11679,10 @@ static void jp_log_start_fingerprint(void) {
             if (g_bgkill_rules[i].enabled) n_bgk_on++;
         }
     }
-    JPLOG(JP_INFO, "%-6s v%s commit=%s pid=%d old_records=%d locked=%d appmon=%d fast_mode=%s rules=P%d/D%d/R%d/U%d/B%d",
+    JPLOG(JP_INFO, "%-6s v%s commit=%s pid=%d old_records=%d locked=%d appmon=%d fast_mode=%s rules=P%d/D%d/R%d/U%d/B%d launchd=%d",
           "START", JP_VERSION, JP_COMMIT, (int)getpid(), g_nold_targets,
           jp_locked_now(), g_appmon_active, jp_fast_mode_str(g_fast_mode),
-          g_nprotect, g_ndemote, g_nrestart_rules, n_pls_on, n_bgk_on);
+          g_nprotect, g_ndemote, g_nrestart_rules, n_pls_on, n_bgk_on, g_launchd_mode);
 }
 
 int main(int argc, char *argv[]) {
@@ -11708,11 +11733,52 @@ int main(int argc, char *argv[]) {
             printf("\n");
             exit((rc0 == 0 && rc1 == 0) ? 0 : 1);
         }
+        if (argv[i] && strcmp(argv[i], "--launchd") == 0) {
+            g_launchd_mode = 1;
+            continue;
+        }
+        if (argv[i] && strcmp(argv[i], "--jb-write-plist") == 0) {
+            if (geteuid() != 0) {
+                fprintf(stderr, "[JetPilot] --jb-write-plist 必须以 root 运行\n");
+                exit(1);
+            }
+            if (i + 2 >= argc || !argv[i + 1] || !argv[i + 2]) {
+                fprintf(stderr, "[JetPilot] --jb-write-plist 缺少参数\n");
+                exit(1);
+            }
+            int jb_step = JP_JB_STEP_OK;
+            if (jp_jb_write_plist_atomic_diag(argv[i + 1], argv[i + 2], 1, NULL, NULL, &jb_step) != 0) {
+                fprintf(stderr, "[JetPilot] --jb-write-plist 写入失败 (step=%d errno=%d)\n", jb_step, errno);
+                exit((jb_step >= 10 && jb_step <= 19) ? jb_step : 1);
+            }
+            exit(0);
+        }
+        if (argv[i] && strcmp(argv[i], "--jb-remove-plist") == 0) {
+            if (geteuid() != 0) {
+                fprintf(stderr, "[JetPilot] --jb-remove-plist 必须以 root 运行\n");
+                exit(1);
+            }
+            if (i + 1 >= argc || !argv[i + 1]) {
+                fprintf(stderr, "[JetPilot] --jb-remove-plist 缺少参数\n");
+                exit(1);
+            }
+            int jb_step = JP_JB_STEP_OK;
+            if (jp_jb_remove_plist_diag(argv[i + 1], 1, NULL, &jb_step) != 0) {
+                fprintf(stderr, "[JetPilot] --jb-remove-plist 删除失败 (step=%d errno=%d)\n", jb_step, errno);
+                exit((jb_step >= 10 && jb_step <= 19) ? jb_step : 1);
+            }
+            exit(0);
+        }
     }
 
     if (geteuid() != 0) {
         fprintf(stderr, "[JetPilot] 必须以 root 运行\n");
         return 1;
+    }
+    if (g_launchd_mode && access(FLAG_PATH, F_OK) != 0) {
+        init_loglevel();
+        JPLOG(JP_INFO, "STOP   reason=flag_absent launchd=1 exit=0");
+        return 0;
     }
     /* 单实例锁 (C1)：通过 flock 确保互斥，避免读写 pid 文件的竞态及 pid 复用误判 */
     /* INT1：CONFIG_DIR + lock 路径 lstat 校验（symlink/类型/root 属主/组或其他可写） */
@@ -11772,7 +11838,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    setsid();  /* 脱离拉起它的 App 会话 */
+    if (!g_launchd_mode) setsid();  /* 脱离拉起它的 App 会话 */
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = sigterm_handler;
@@ -12329,7 +12395,12 @@ int main(int argc, char *argv[]) {
     bgkill_nofreeze_restore_all("shutdown");
     appmon_close_pipe();
     act_dedup_flush_all();
-    JPLOG(JP_INFO, "STOP");
+    int flag_exists = (access(FLAG_PATH, F_OK) == 0) ? 1 : 0;
+    int exit_code = jp_launchd_exit_code(g_launchd_mode, (int)g_got_sigterm,
+                                         flag_exists, g_config_stop_requested);
+    const char *stop_reason = jp_stop_reason_str((int)g_got_sigterm, flag_exists,
+                                                 g_config_stop_requested);
+    JPLOG(JP_INFO, "STOP   reason=%s launchd=%d exit=%d", stop_reason, g_launchd_mode, exit_code);
     FILE *pf = fopen(PID_PATH, "r");
     if (pf) {
         int cur_pid = 0;
@@ -12341,5 +12412,5 @@ int main(int argc, char *argv[]) {
         }
     }
     fprintf(stderr, "[JetPilot] 收到停止信号，退出\n");
-    return 0;
+    return exit_code;
 }

@@ -63,5 +63,10 @@ extern BOOL JPWaitForDaemonExit(pid_t pid);
 @property (nonatomic, strong) UISwitch *slcSwitch;
 @property (nonatomic, strong) UILabel *slcStatusLabel;
 @property (nonatomic, strong) UIButton *slcSettingsButton;
+@property (nonatomic, strong) UIView *jbLaunchdCard;
+@property (nonatomic, strong) UISwitch *jbLaunchdSwitch;
+@property (nonatomic, strong) UILabel *jbLaunchdStatusLabel;
+@property (nonatomic, strong) UIButton *jbLaunchdSyncButton;
+@property (nonatomic, assign) BOOL jbOpInProgress;
 @end
 

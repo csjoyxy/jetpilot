@@ -1,4 +1,5 @@
 #import "JPDaemonManager.h"
+#import "JPLaunchDaemonManager.h"
 #include <spawn.h>
 #include <signal.h>
 #include <string.h>
@@ -177,9 +178,23 @@ BOOL JPWriteConfigAndPoke(NSString *content, NSError **errorOut) {
 }
 
 + (int)startDaemonWithLastSpawnTime:(CFAbsoluteTime *)lastSpawnTimeOut {
+    NSString *bin = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"jetpilotd"];
+    BOOL handledByLaunchd = NO;
+    CFAbsoluteTime launchdSpawnTime = 0;
+    int jbRc = [[JPLaunchDaemonManager sharedManager] startManagedDaemonWithBinaryPath:bin
+                                                                     lastSpawnTimeOut:&launchdSpawnTime
+                                                                           handledOut:&handledByLaunchd];
+    if (handledByLaunchd) {
+        if (jbRc == 0) {
+            s_sharedLastSpawnTime = launchdSpawnTime;
+            if (lastSpawnTimeOut) *lastSpawnTimeOut = launchdSpawnTime;
+        }
+        JPAppLog(@"DAEMON_OP op=start mode=launchd rc=%d pid=0", jbRc);
+        return jbRc;
+    }
+
     [@"run" writeToFile:kFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-    NSString *bin = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"jetpilotd"];
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
@@ -214,6 +229,7 @@ BOOL JPWriteConfigAndPoke(NSString *content, NSError **errorOut) {
     if (removed || ![NSFileManager.defaultManager fileExistsAtPath:kFlag]) {
         JPPokeDaemon();
     }
+    [[JPLaunchDaemonManager sharedManager] bootoutIfActiveAsync];
 }
 
 + (void)runProbeDiagnosticsFromViewController:(UIViewController *)vc {
