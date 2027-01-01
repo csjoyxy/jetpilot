@@ -162,7 +162,7 @@ jobs:
             -DJP_COMMIT=\"${{ env.JP_COMMIT }}\" \
             -Iapp \
             -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework CoreLocation \
-            app/JPModels.m app/JPDaemonManager.m app/JPSLCManager.m app/JPSharedViews.m \
+            app/JPModels.m app/JPDaemonManager.m app/JPLaunchDaemonManager.m app/JPSLCManager.m app/JPSharedViews.m \
             app/JPMainTabVC.m app/JPRestartPulseTabVC.m app/JPBgKillTabVC.m \
             app/main.m -o JetPilot
           ldid -Sentitlements-app.plist JetPilot
