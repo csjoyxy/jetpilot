@@ -766,11 +766,21 @@ static void test_3_candidate_revalidate_wait(void) {
     g_mock_pressure_rc = 0;
     CHECK(pulse_check_candidate(&g_pulse_rules[0], st, 534, 75, wx_bin, mono, &fp, &skip_ctrl) == 1,
           "wake=1 allows 0x7 in candidate");
-    /* Use real mono for revalidate since it calls clock_gettime(CLOCK_MONOTONIC) */
+    /* Use real mono for revalidate since it calls clock_gettime(CLOCK_MONOTONIC).
+     * Fresh CI runners may have CLOCK_MONOTONIC < 125s (short uptime), which
+     * would make bg_start_mono <= 0 and hit the not-tracked sentinel; shrink
+     * the delay/elapsed pair so bg_start stays positive on any uptime. */
     time_t real_mono = mono_now();
-    st->bg_start_mono = real_mono - 125;
-    st->last_fg_seen_mono = real_mono - 125;
-    st->first_bg_seen_mono = real_mono - 125;
+    time_t reval_elapsed = 125;
+    if (real_mono <= 200) {
+        write_file_str(PULSE_CONFIG_PATH,
+            "bid:com.tencent.xin on target=400 n=0 daymax=10 delay_s=10 wake=1\n");
+        CHECK(pulse_load_config() == 0, "load wake=1 delay_s=10 rule (small mono)");
+        reval_elapsed = 12;
+    }
+    st->bg_start_mono = real_mono - reval_elapsed;
+    st->last_fg_seen_mono = real_mono - reval_elapsed;
+    st->first_bg_seen_mono = real_mono - reval_elapsed;
     CHECK(pulse_revalidate_conditions(534, "com.tencent.xin", &fp) == 1,
           "wake=1 revalidate allows 0x7 under pressure=1");
 
