@@ -1,0 +1,191 @@
+name: build-b2-probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "review/b2-probe**"
+    paths:
+      - "tools/jp_rbs_probe/**"
+      - ".github/workflows/build-b2-probe.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test-probe-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang if missing
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+
+      - name: Syntax check & ASan/UBSan test (GCC & Clang)
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          mkdir -p /tmp/jp_test_bin
+
+          gcc -fsyntax-only -std=gnu11 -Wall -Wextra -Werror \
+            -Itools/jp_rbs_probe tools/jp_rbs_probe/test_rbs_probe_core.c
+          clang -fsyntax-only -std=gnu11 -Wall -Wextra -Werror \
+            -Itools/jp_rbs_probe tools/jp_rbs_probe/test_rbs_probe_core.c
+
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -std=gnu11 -Wall -Wextra -Werror -Itools/jp_rbs_probe \
+            tools/jp_rbs_probe/test_rbs_probe_core.c \
+            -o /tmp/jp_test_bin/rbs_probe_core_gcc_asan
+          /tmp/jp_test_bin/rbs_probe_core_gcc_asan
+
+          clang -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -std=gnu11 -Wall -Wextra -Werror -Itools/jp_rbs_probe \
+            tools/jp_rbs_probe/test_rbs_probe_core.c \
+            -o /tmp/jp_test_bin/rbs_probe_core_clang_asan
+          /tmp/jp_test_bin/rbs_probe_core_clang_asan
+
+      - name: Strict plist validation
+        run: |
+          python3 - <<'PY'
+          import plistlib, sys
+
+          full_req = [
+              "platform-application",
+              "com.apple.private.security.no-sandbox",
+              "com.apple.private.memorystatus",
+              "com.apple.private.jetsam.modify-priority",
+              "com.apple.private.security.storage.AppBundles",
+              "com.apple.runningboard.process-state",
+              "com.apple.runningboard.primitiveattribute",
+              "com.apple.runningboard.assertions.frontboard",
+              "com.apple.multitasking.systemappassertions",
+          ]
+          min_req = [
+              "platform-application",
+              "com.apple.private.security.no-sandbox",
+              "com.apple.private.memorystatus",
+              "com.apple.private.jetsam.modify-priority",
+              "com.apple.private.security.storage.AppBundles",
+              "com.apple.runningboard.process-state",
+              "com.apple.runningboard.primitiveattribute",
+          ]
+
+          def verify(path, required, forbidden):
+              with open(path, "rb") as f:
+                  data = plistlib.load(f)
+              assert isinstance(data, dict), f"{path}: root is not dict"
+              assert "get-task-allow" not in data, f"{path}: get-task-allow forbidden"
+              for k in required:
+                  assert data.get(k) is True, f"{path}: missing or non-True key {k}"
+              for k in forbidden:
+                  assert k not in data, f"{path}: unexpected extra key {k}"
+              assert set(data.keys()) == set(required), f"{path}: unexpected keys {set(data.keys()) - set(required)}"
+              print(f"[OK] {path}: {len(data)} keys verified")
+
+          verify("tools/jp_rbs_probe/entitlements-probe.plist", full_req, [])
+          verify(
+              "tools/jp_rbs_probe/entitlements-probe-min.plist",
+              min_req,
+              ["com.apple.runningboard.assertions.frontboard", "com.apple.multitasking.systemappassertions"],
+          )
+          PY
+
+      - name: Verify existing JetPilot release gate unaffected
+        run: bash scripts/check-release.sh --skip-artifact
+
+  build-probe-ios:
+    needs: test-probe-linux
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Compile arm64 ObjC CLI probe
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -O2 -Wall -Wextra -Werror -fobjc-arc \
+            -miphoneos-version-min=15.0 \
+            -Itools/jp_rbs_probe \
+            -framework Foundation \
+            tools/jp_rbs_probe/jp_rbs_probe.m \
+            -o /tmp/jp_rbs_probe_raw
+
+      - name: Sign full and minimal variants with ldid
+        run: |
+          mkdir -p dist/jp-rbs-probe-arm64
+          cp /tmp/jp_rbs_probe_raw dist/jp-rbs-probe-arm64/jp_rbs_probe
+          cp /tmp/jp_rbs_probe_raw dist/jp-rbs-probe-arm64/jp_rbs_probe_min
+          ldid -Stools/jp_rbs_probe/entitlements-probe.plist dist/jp-rbs-probe-arm64/jp_rbs_probe
+          ldid -Stools/jp_rbs_probe/entitlements-probe-min.plist dist/jp-rbs-probe-arm64/jp_rbs_probe_min
+          chmod 755 dist/jp-rbs-probe-arm64/jp_rbs_probe dist/jp-rbs-probe-arm64/jp_rbs_probe_min
+
+      - name: Verify Mach-O, dynamic linkage, and embedded entitlements
+        run: |
+          set -euo pipefail
+          for bin in dist/jp-rbs-probe-arm64/jp_rbs_probe dist/jp-rbs-probe-arm64/jp_rbs_probe_min; do
+            echo "=== Inspecting $bin ==="
+            file "$bin" | tee /tmp/file_out.txt
+            grep -q "Mach-O 64-bit executable arm64" /tmp/file_out.txt
+
+            otool -L "$bin" | tee /tmp/otool_out.txt
+            if grep -qi "RunningBoardServices" /tmp/otool_out.txt; then
+              echo "[FAIL] Unexpected static link to RunningBoardServices in $bin"
+              exit 1
+            fi
+          done
+
+          ldid -e dist/jp-rbs-probe-arm64/jp_rbs_probe > /tmp/ent_full.plist
+          ldid -e dist/jp-rbs-probe-arm64/jp_rbs_probe_min > /tmp/ent_min.plist
+
+          python3 - <<'PY'
+          import plistlib
+
+          full_req = [
+              "platform-application",
+              "com.apple.private.security.no-sandbox",
+              "com.apple.private.memorystatus",
+              "com.apple.private.jetsam.modify-priority",
+              "com.apple.private.security.storage.AppBundles",
+              "com.apple.runningboard.process-state",
+              "com.apple.runningboard.primitiveattribute",
+              "com.apple.runningboard.assertions.frontboard",
+              "com.apple.multitasking.systemappassertions",
+          ]
+          min_req = [
+              "platform-application",
+              "com.apple.private.security.no-sandbox",
+              "com.apple.private.memorystatus",
+              "com.apple.private.jetsam.modify-priority",
+              "com.apple.private.security.storage.AppBundles",
+              "com.apple.runningboard.process-state",
+              "com.apple.runningboard.primitiveattribute",
+          ]
+
+          for path, req in [("/tmp/ent_full.plist", full_req), ("/tmp/ent_min.plist", min_req)]:
+              with open(path, "rb") as f:
+                  data = plistlib.load(f)
+              assert "get-task-allow" not in data, f"{path}: get-task-allow present"
+              for k in req:
+                  assert data.get(k) is True, f"{path}: missing embedded key {k}"
+              assert set(data.keys()) == set(req), f"{path}: key mismatch {set(data.keys()) ^ set(req)}"
+              print(f"[OK] Embedded entitlements verified for {path} ({len(data)} keys)")
+          PY
+
+      - name: Generate SHA256SUMS.txt & stage README
+        run: |
+          cp tools/jp_rbs_probe/README.md dist/jp-rbs-probe-arm64/README.md
+          (cd dist/jp-rbs-probe-arm64 && shasum -a 256 jp_rbs_probe jp_rbs_probe_min > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jp-rbs-probe-arm64
+          path: |
+            dist/jp-rbs-probe-arm64/jp_rbs_probe
+            dist/jp-rbs-probe-arm64/jp_rbs_probe_min
+            dist/jp-rbs-probe-arm64/SHA256SUMS.txt
+            dist/jp-rbs-probe-arm64/README.md
