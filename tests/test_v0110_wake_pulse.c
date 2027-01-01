@@ -812,7 +812,13 @@ static void test_3_candidate_revalidate_wait(void) {
           "wake=1 revalidate hard-rejects 0x3 truly frozen");
     CHECK(st->suspended_this_bg == 1, "wake=1 revalidate sets suspended_this_bg=1 on 0x3");
 
-    /* pulse_next_wait_ms: wake=1 delay_s=120 does NOT shrink to 5s during wait period */
+    /* pulse_next_wait_ms: wake=1 delay_s=120 does NOT shrink to 5s during wait period.
+     * Restore the delay_s=120 rule first (small-mono path above may have
+     * swapped in delay_s=10); next_wait uses the fake mono clock, so the
+     * 120s delay is safe regardless of real uptime. */
+    write_file_str(PULSE_CONFIG_PATH,
+        "bid:com.tencent.xin on target=400 n=0 daymax=10 delay_s=120 wake=1\n");
+    CHECK(pulse_load_config() == 0, "reload wake=1 delay_s=120 for next_wait");
     st->suspended_this_bg = 0;
     g_appmon_active = 0; /* even without APPMON, wake=1 sleeps smoothly without 5s spam */
     st->bg_start_mono = mono - 20;
