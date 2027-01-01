@@ -498,6 +498,65 @@ static inline int jp_jb_build_plist_xml(const char *daemon_bin_path,
     return 0;
 }
 
+static inline int jp_jb_extract_jbroot_from_plist(const char *plist_path,
+                                                  char *jbroot_out,
+                                                  size_t jbroot_sz) {
+    if (jbroot_out && jbroot_sz > 0) jbroot_out[0] = '\0';
+    if (!plist_path || !jbroot_out || jbroot_sz < 3) return -1;
+    static const char kSuffix[] = "/" JP_JB_LAUNCHD_SUBDIR "/" JP_JB_PLIST_FILENAME;
+    const size_t slen = sizeof(kSuffix) - 1;
+    size_t plen = strlen(plist_path);
+    if (plen <= slen) return -1;
+    if (strcmp(plist_path + plen - slen, kSuffix) != 0) return -1;
+    size_t prefix_len = plen - slen;
+    while (prefix_len > 1 && plist_path[prefix_len - 1] == '/') {
+        prefix_len--;
+    }
+    if (prefix_len < 2 || prefix_len >= jbroot_sz) return -1;
+    memcpy(jbroot_out, plist_path, prefix_len);
+    jbroot_out[prefix_len] = '\0';
+    return 0;
+}
+
+static inline const char *jp_jb_normalize_program_path(const char *prog_path,
+                                                       const char *active_jbroot) {
+    const char *p = jp_jb_strip_private_var(prog_path);
+    if (active_jbroot && active_jbroot[0]) {
+        const char *jb_norm = jp_jb_strip_private_var(active_jbroot);
+        size_t jb_len = strlen(jb_norm);
+        while (jb_len > 1 && jb_norm[jb_len - 1] == '/') {
+            jb_len--;
+        }
+        if (jb_len > 1 && strncmp(p, jb_norm, jb_len) == 0 && p[jb_len] == '/') {
+            p += jb_len;
+            if (strncmp(p, "/rootfs/", 8) == 0) {
+                p += 7;
+            }
+            p = jp_jb_strip_private_var(p);
+        }
+    }
+    return p;
+}
+
+static inline int jp_jb_program_matches_expected(const char *plist_path,
+                                                 const char *prog0,
+                                                 const char *expected_daemon_bin) {
+    if (!prog0 || !expected_daemon_bin) return 0;
+
+    char real_prog[PATH_MAX];
+    char real_exp[PATH_MAX];
+    if (realpath(prog0, real_prog) != NULL && realpath(expected_daemon_bin, real_exp) != NULL) {
+        return (strcmp(real_prog, real_exp) == 0) ? 1 : 0;
+    }
+
+    char active_jbroot[1024];
+    active_jbroot[0] = '\0';
+    (void)jp_jb_extract_jbroot_from_plist(plist_path, active_jbroot, sizeof(active_jbroot));
+    const char *norm_actual = jp_jb_normalize_program_path(prog0, active_jbroot);
+    const char *norm_expect = jp_jb_strip_private_var(expected_daemon_bin);
+    return (strcmp(norm_actual, norm_expect) == 0) ? 1 : 0;
+}
+
 static inline jp_jb_plist_state_t jp_jb_inspect_plist(const char *plist_path,
                                                       const char *expected_daemon_bin,
                                                       char *actual_prog_out,
@@ -565,9 +624,8 @@ static inline jp_jb_plist_state_t jp_jb_inspect_plist(const char *plist_path,
     }
 
     if (expected_daemon_bin != NULL) {
-        const char *norm_actual = jp_jb_strip_private_var(prog0);
-        const char *norm_expect = jp_jb_strip_private_var(expected_daemon_bin);
-        return (strcmp(norm_actual, norm_expect) == 0) ? JP_JB_PLIST_SYNCED : JP_JB_PLIST_STALE_PATH;
+        return jp_jb_program_matches_expected(plist_path, prog0, expected_daemon_bin)
+            ? JP_JB_PLIST_SYNCED : JP_JB_PLIST_STALE_PATH;
     }
     return JP_JB_PLIST_SYNCED;
 }

@@ -2996,6 +2996,159 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
                dstep_lib775, dstep_lib777, dstep_ld775, dstep_jb775, nonroot_lstat_checked,
                dstep_symlib_w, dstep_symlib_r);
 
+        /* [12.3c] task-20270101-03: bidirectional /private/var norm, RootHide plistpatch.m rewrite, realpath mirror & stale controls */
+        {
+            static const char kPatchedPlistFmt[] =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\">\n"
+                "<dict>\n"
+                "\t<key>ExitTimeOut</key>\n"
+                "\t<integer>10</integer>\n"
+                "\t<key>GroupName</key>\n"
+                "\t<string>wheel</string>\n"
+                "\t<key>KeepAlive</key>\n"
+                "\t<dict>\n"
+                "\t\t<key>SuccessfulExit</key>\n"
+                "\t\t<false/>\n"
+                "\t</dict>\n"
+                "\t<key>Label</key>\n"
+                "\t<string>com.lili.jetpilotd</string>\n"
+                "\t<key>ProgramArguments</key>\n"
+                "\t<array>\n"
+                "\t\t<string>%s</string>\n"
+                "\t\t<string>--launchd</string>\n"
+                "\t</array>\n"
+                "\t<key>RunAtLoad</key>\n"
+                "\t<true/>\n"
+                "\t<key>ThrottleInterval</key>\n"
+                "\t<integer>5</integer>\n"
+                "\t<key>UserName</key>\n"
+                "\t<string>root</string>\n"
+                "\t<key>__Patched</key>\n"
+                "\t<true/>\n"
+                "</dict>\n"
+                "</plist>\n";
+            char xml_patched[JP_JB_PLIST_MAX_BYTES];
+            char prog_case[1024];
+            char jb_ext[1024];
+            const char *u1_var  = "/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd";
+            const char *u1_priv = "/private/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd";
+            const char *u2_var  = "/var/containers/Bundle/Application/U2/JetPilot.app/jetpilotd";
+            const char *other_var = "/var/containers/Bundle/Application/U1/Other.app/jetpilotd";
+
+            /* 1) Bidirectional /private/var <-> /var normalization */
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, u1_priv);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, u1_var, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED,
+                  "12.3c /private/var plist vs /var expect -> SYNCED");
+
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, u1_var);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, u1_priv, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED,
+                  "12.3c /var plist vs /private/var expect -> SYNCED");
+
+            /* 2) RootHide plistpatch.m rewritten plist (with __Patched + alphabetical keys) */
+            CHECK(jp_jb_extract_jbroot_from_plist(pl_rw, jb_ext, sizeof(jb_ext)) == 0 &&
+                  strcmp(jb_ext, jb_rw) == 0,
+                  "12.3c extract active jbroot from real pl_rw");
+
+            snprintf(prog_case, sizeof(prog_case), "%s%s", jb_rw, u1_var);
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, prog_case);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, u1_var, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED &&
+                  strcmp(actual, prog_case) == 0,
+                  "12.3c <active_jbroot>/var/... patched plist vs /var expect -> SYNCED");
+            CHECK(jp_jb_inspect_plist(pl_rw, u1_priv, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED,
+                  "12.3c <active_jbroot>/var/... patched plist vs /private/var expect -> SYNCED");
+
+            snprintf(prog_case, sizeof(prog_case), "%s%s", jb_rw, u1_priv);
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, prog_case);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, u1_var, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED,
+                  "12.3c <active_jbroot>/private/var/... patched plist vs /var expect -> SYNCED");
+            CHECK(jp_jb_inspect_plist(pl_rw, u1_priv, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED,
+                  "12.3c <active_jbroot>/private/var/... patched plist vs /private/var expect -> SYNCED");
+
+            snprintf(prog_case, sizeof(prog_case), "%s/rootfs%s", jb_rw, u1_var);
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, prog_case);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, u1_var, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED,
+                  "12.3c <active_jbroot>/rootfs/var/... patched plist vs /var expect -> SYNCED");
+
+            /* Cross-prefix combination: plist_path with /private/var/ vs prog0 with /var/ (and vice versa) */
+            const char *vpl_priv = "/private/var/containers/Bundle/Application/.jbroot-NEW111/Library/LaunchDaemons/com.lili.jetpilotd.plist";
+            const char *vpl_var  = "/var/containers/Bundle/Application/.jbroot-NEW111/Library/LaunchDaemons/com.lili.jetpilotd.plist";
+            const char *vprog_var_var   = "/var/containers/Bundle/Application/.jbroot-NEW111/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd";
+            const char *vprog_priv_var  = "/private/var/containers/Bundle/Application/.jbroot-NEW111/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd";
+            const char *vprog_var_priv  = "/var/containers/Bundle/Application/.jbroot-NEW111/private/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd";
+            const char *vprog_var_rfs   = "/var/containers/Bundle/Application/.jbroot-NEW111/rootfs/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd";
+            CHECK(jp_jb_program_matches_expected(vpl_priv, vprog_var_var, u1_var) == 1 &&
+                  jp_jb_program_matches_expected(vpl_priv, vprog_var_var, u1_priv) == 1 &&
+                  jp_jb_program_matches_expected(vpl_priv, vprog_var_priv, u1_var) == 1 &&
+                  jp_jb_program_matches_expected(vpl_priv, vprog_var_rfs, u1_var) == 1 &&
+                  jp_jb_program_matches_expected(vpl_var, vprog_priv_var, u1_var) == 1 &&
+                  jp_jb_program_matches_expected(vpl_var, vprog_priv_var, u1_priv) == 1,
+                  "12.3c cross /private/var plist_path and /var prog0 prefixes -> SYNCED");
+
+            /* 3) Real filesystem symlink mirror realpath() check (<jb_rw>/mirror_apps -> <apps_rw>) */
+            char mirror_link[768], mirror_bin_new[896], mirror_bin_old[896];
+            jp_jb_join2(mirror_link, sizeof(mirror_link), jb_rw, "mirror_apps");
+            CHECK(symlink(apps_rw, mirror_link) == 0,
+                  "12.3c create realpath mirror symlink <jb_rw>/mirror_apps -> <apps_rw>");
+            jp_jb_join2(mirror_bin_new, sizeof(mirror_bin_new), mirror_link, "UUID-NEW/JetPilot.app/jetpilotd");
+            jp_jb_join2(mirror_bin_old, sizeof(mirror_bin_old), mirror_link, "UUID-OLD/JetPilot.app/jetpilotd");
+
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, mirror_bin_new);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, bin2, actual, sizeof(actual)) == JP_JB_PLIST_SYNCED &&
+                  strcmp(actual, mirror_bin_new) == 0,
+                  "12.3c realpath mirror UUID-NEW vs bin2 -> SYNCED");
+
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, mirror_bin_old);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, bin2, actual, sizeof(actual)) == JP_JB_PLIST_STALE_PATH &&
+                  strcmp(actual, mirror_bin_old) == 0,
+                  "12.3c realpath mirror UUID-OLD vs bin2 -> STALE_PATH");
+            (void)unlink(mirror_link);
+
+            /* 4) Real upgrade & mismatch negative controls (MUST be STALE_PATH) */
+            snprintf(prog_case, sizeof(prog_case), "%s%s", jb_rw, u1_var);
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, prog_case);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, u2_var, actual, sizeof(actual)) == JP_JB_PLIST_STALE_PATH,
+                  "12.3c <active_jbroot>/.../U1/... vs .../U2/... -> STALE_PATH");
+
+            /* Mismatched stale .jbroot-OLD999 inside plist under .jbroot-NEW111 */
+            char jb_new111[640], ld_new111[768], pl_new111[896], prog_old999[1024];
+            jp_jb_join2(jb_new111, sizeof(jb_new111), apps_rw, ".jbroot-NEW111");
+            jp_jb_join2(ld_new111, sizeof(ld_new111), jb_new111, "Library/LaunchDaemons");
+            jb_test_mkdir_p(ld_new111);
+            jp_jb_join2(pl_new111, sizeof(pl_new111), ld_new111, JP_JB_PLIST_FILENAME);
+            snprintf(prog_old999, sizeof(prog_old999), "%s/.jbroot-OLD999%s", apps_rw, u1_var);
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, prog_old999);
+            jb_test_write_file(pl_new111, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_new111, u1_var, actual, sizeof(actual)) == JP_JB_PLIST_STALE_PATH &&
+                  jp_jb_program_matches_expected(
+                      vpl_var,
+                      "/var/containers/Bundle/Application/.jbroot-OLD999/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd",
+                      u1_var) == 0,
+                  "12.3c mismatched .jbroot-OLD999 under .jbroot-NEW111 -> STALE_PATH");
+
+            /* Same UUID but different app name Other.app vs JetPilot.app */
+            snprintf(prog_case, sizeof(prog_case), "%s%s", jb_rw, other_var);
+            snprintf(xml_patched, sizeof(xml_patched), kPatchedPlistFmt, prog_case);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, u1_var, actual, sizeof(actual)) == JP_JB_PLIST_STALE_PATH &&
+                  jp_jb_program_matches_expected(vpl_var, other_var, u1_var) == 0,
+                  "12.3c same UUID different app Other.app vs JetPilot.app -> STALE_PATH");
+
+            /* Restore pl_rw to clean bin2 before subsequent remove checks */
+            CHECK(jp_jb_write_plist_atomic_ex(pl_rw, bin2, 0, apps_rw, apps_rw) == 0,
+                  "12.3c restore pl_rw to bin2");
+            printf("  [12.3c] /private/var bi-norm, RootHide plistpatch rewrite, realpath mirror & stale controls OK\n");
+        }
+
         CHECK(jp_jb_remove_plist_diag(pl_rw, 0, apps_rw, &dstep_ok_r1) == 0 &&
               dstep_ok_r1 == JP_JB_STEP_OK,
               "12.3 remove valid plist returns 0 with JP_JB_STEP_OK (0)");
@@ -3107,6 +3260,24 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
                       c_ld != NULL && c_ld < vt_end,
                       "12.5 jp_jb_validate_plist_target_diag relaxes only lib_dir (1) and keeps jbroot/ld_dir strict (0)");
             }
+            const char *ip_beg = strstr(jbh, "jp_jb_inspect_plist(");
+            const char *ip_end = ip_beg ? strstr(ip_beg, "\n}\n") : NULL;
+            CHECK(ip_beg && ip_end, "12.5 locate jp_jb_inspect_plist body");
+            if (ip_beg && ip_end) {
+                const char *c_match = strstr(ip_beg, "jp_jb_program_matches_expected(");
+                CHECK(c_match != NULL && c_match < ip_end,
+                      "12.5 jp_jb_inspect_plist calls jp_jb_program_matches_expected(");
+            }
+            const char *pm_beg = strstr(jbh, "jp_jb_program_matches_expected(");
+            const char *pm_end = pm_beg ? strstr(pm_beg, "\n}\n") : NULL;
+            CHECK(pm_beg && pm_end, "12.5 locate jp_jb_program_matches_expected body");
+            if (pm_beg && pm_end) {
+                const char *c_rp = strstr(pm_beg, "realpath(");
+                const char *c_np = strstr(pm_beg, "jp_jb_normalize_program_path(");
+                CHECK(c_rp != NULL && c_rp < pm_end &&
+                      c_np != NULL && c_np < pm_end,
+                      "12.5 jp_jb_program_matches_expected contains realpath( and jp_jb_normalize_program_path(");
+            }
 
             /* JPLaunchDaemonManager.m */
             CHECK(strstr(jbm, "system(") == NULL &&
@@ -3121,8 +3292,9 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
                   strstr(jbm, "--jb-write-plist") != NULL &&
                   strstr(jbm, "--jb-remove-plist") != NULL &&
                   strstr(jbm, "JB_LAUNCHD_OP") != NULL &&
-                  strstr(jbm, "JB_LAUNCHD_ENV") != NULL,
-                  "12.5 JPLaunchDaemonManager.m includes serial queue, bootout/bootstrap, plist CLI & logs");
+                  strstr(jbm, "JB_LAUNCHD_ENV") != NULL &&
+                  strstr(jbm, "JB_LAUNCHD_PLIST state=") != NULL,
+                  "12.5 JPLaunchDaemonManager.m includes serial queue, bootout/bootstrap, plist CLI & logs (incl. JB_LAUNCHD_PLIST state=)");
 
             /* r1 ordering & kickstart-not-fake-ok assertions in JPLaunchDaemonManager.m */
             const char *ins_beg = strstr(jbm, "- (void)installOrSyncAndStart:");

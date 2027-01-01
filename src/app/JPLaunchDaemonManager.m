@@ -252,6 +252,16 @@ static NSString *JPCurrentDaemonBinaryPath(void) {
     });
 }
 
+- (void)logAbnormalPlistIfNeeded:(JPJBLaunchdSnapshot *)snap expectedBin:(NSString *)binPath {
+    if (!snap) return;
+    if (snap.plistState == JPJBPlistStalePath || snap.plistState == JPJBPlistCorrupt) {
+        JPAppLog(@"JB_LAUNCHD_PLIST state=%s prog=%@ expect=%@",
+                 JPJBPlistStateName(snap.plistState),
+                 snap.plistProgramPath ?: @"(none)",
+                 binPath ?: @"(none)");
+    }
+}
+
 /* 必须在 serialQueue 内调用，严禁重入或 dispatch_sync 回主线程 */
 - (JPJBLaunchdSnapshot *)probeLockedForce:(BOOL)force currentBin:(NSString *)daemonBin {
     double nowMono = JPJBMonoNowSec();
@@ -319,6 +329,7 @@ static NSString *JPCurrentDaemonBinaryPath(void) {
                      next.isRootHide ? 1 : 0,
                      JPJBPlistStateName(next.plistState),
                      next.jobLoaded ? 1 : 0);
+            [self logAbnormalPlistIfNeeded:next expectedBin:binPath];
         }
     }
 
@@ -441,6 +452,7 @@ static NSString *JPCurrentDaemonBinaryPath(void) {
         JPJBLaunchdSnapshot *finalSnap = [self probeLockedForce:YES currentBin:bin];
         JPAppLog(@"JB_LAUNCHD_OP op=start ok=%d rc=%d exit=%d sig=%d err=%d plist=%s",
                  bootOk ? 1 : 0, bRc, bExit, bSig, bErr, JPJBPlistStateName(finalSnap.plistState));
+        [self logAbnormalPlistIfNeeded:finalSnap expectedBin:bin];
 
         if (!bootOk) {
             NSString *msg = [NSString stringWithFormat:@"launchctl bootstrap 失败 (rc=%d, exit=%d, sig=%d, err=%d)",
@@ -554,6 +566,7 @@ static NSString *JPCurrentDaemonBinaryPath(void) {
         JPJBLaunchdSnapshot *finalSnap = [self probeLockedForce:YES currentBin:bin];
         JPAppLog(@"JB_LAUNCHD_OP op=start ok=%d rc=%d exit=%d sig=%d err=%d plist=%s",
                  bootOk ? 1 : 0, bRc, bExit, bSig, bErr, JPJBPlistStateName(finalSnap.plistState));
+        [self logAbnormalPlistIfNeeded:finalSnap expectedBin:bin];
 
         if (bootOk) {
             handled = YES;
