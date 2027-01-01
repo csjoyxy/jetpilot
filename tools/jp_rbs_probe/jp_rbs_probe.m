@@ -10,8 +10,8 @@
  *   - Runtime dlopen() of RunningBoardServices; zero static linkage to private frameworks.
  *   - Uses RBSDurationAttribute +invalidateAfterInterval: only (never kills target on expiry).
  *   - Never bypasses runningboardd via raw kernel suspend/resume syscalls.
- *   - Hard refuses FROZEN processes (JP_RBS_MEMSTAT_FROZEN), foreground processes (band >= 100),
- *     non-user-app paths, and critical system memory pressure (level >= 2).
+ *   - Hard refuses truly frozen processes (JP_RBS_MEMSTAT_FROZEN without JP_RBS_MEMSTAT_WAS_THAWED),
+ *     foreground processes (band >= 100), non-user-app paths, and critical system memory pressure (level >= 2).
  *   - Never writes MEMORYSTATUS_MEMLIMIT_ATTR_FATAL; enforces ceil(fp/0.85) & <95% hard guard.
  *   - Never modifies Jetsam band; unconditionally restores memlimit and invalidates assertion.
  *
@@ -722,8 +722,8 @@ static void jp_print_usage(const char *argv0) {
            "Options:\n"
            "  --mode <auto|inspect|primitive|domain|legacy>  Assertion mode (default: auto)\n"
            "  --role <0..255>                                Optional role for primitive grantWithRole:\n"
-           "  --domain <str>                                 Domain for domain mode (default: com.apple.common)\n"
-           "  --name <str>                                   Name for domain mode (default: FinishTaskInterruptable)\n"
+           "  --domain <str>                                 Domain for domain mode (default: com.apple.frontboard)\n"
+           "  --name <str>                                   Name for domain mode (default: Bootstrap-Background)\n"
            "  --duration <1..15>                             Assertion duration sec (default: 8)\n"
            "  --post <0..15>                                 Post-invalidate observe sec (default: 5)\n"
            "  --pulse <none|inactive|active-soft>            Optional non-fatal memlimit pulse (default: none)\n"
@@ -746,7 +746,7 @@ static int jp_do_list(const jp_rbs_rt_t *rt) {
     (void)jp_read_pressure_level(&pressure, &perr);
     printf("USER_APPS uid=%u euid=%u pressure=%d total_procs=%zu\n",
            (unsigned)getuid(), (unsigned)geteuid(), pressure, count);
-    printf("%-7s %-5s %-22s %-8s %-12s %-12s %-6s %-32s %s\n",
+    printf("%-7s %-5s %-26s %-8s %-12s %-12s %-6s %-32s %s\n",
            "PID", "BAND", "STATE", "FP_MB", "ACT_LIM", "INACT_LIM", "RBS_TS", "BUNDLE_ID", "EXEC");
 
     size_t shown = 0;
@@ -782,7 +782,7 @@ static int jp_do_list(const jp_rbs_rt_t *rt) {
         jp_rbs_fmt_state_flags(entries[i].state, st_buf, sizeof(st_buf));
         unsigned int rbs_ts = jp_query_rbs_state(rt, entries[i].pid, NULL, 0);
 
-        printf("%-7d %-5d %-22s %-8.1f %-12s %-12s %-6u %-32s %s\n",
+        printf("%-7d %-5d %-26s %-8.1f %-12s %-12s %-6u %-32s %s\n",
                (int)entries[i].pid, (int)entries[i].priority, st_buf,
                fp_mb, act_s, inact_s, rbs_ts,
                bid[0] ? bid : "-", exec_name[0] ? exec_name : "-");
@@ -994,8 +994,8 @@ int main(int argc, const char *argv[]) {
             return 0;
         }
 
-        /* Explicit defense-in-depth check against waking frozen processes */
-        if ((pre_entry.state & JP_RBS_MEMSTAT_FROZEN) != 0U) {
+        /* Explicit defense-in-depth check against waking truly frozen processes (0x002 without 0x004) */
+        if (jp_rbs_is_truly_frozen(pre_entry.state)) {
             grc = JP_RBS_GUARD_FROZEN;
         }
         if (grc != JP_RBS_GUARD_OK) {
@@ -1021,8 +1021,8 @@ int main(int argc, const char *argv[]) {
         jp_rbs_mode_t modes_to_try[3];
         int mode_count = 0;
         if (opts.mode == JP_RBS_MODE_AUTO) {
-            modes_to_try[0] = JP_RBS_MODE_PRIMITIVE;
-            modes_to_try[1] = JP_RBS_MODE_DOMAIN;
+            modes_to_try[0] = JP_RBS_MODE_DOMAIN;
+            modes_to_try[1] = JP_RBS_MODE_PRIMITIVE;
             modes_to_try[2] = JP_RBS_MODE_LEGACY;
             mode_count = 3;
         } else {
@@ -1181,10 +1181,11 @@ int main(int argc, const char *argv[]) {
             if (cur_entry.priority < band_wake_min) {
                 band_wake_min = cur_entry.priority;
             }
-            unsigned int s_bit   = (cur_entry.state & JP_RBS_MEMSTAT_SUSPENDED) ? 1U : 0U;
-            unsigned int f_bit   = (cur_entry.state & JP_RBS_MEMSTAT_FROZEN)    ? 1U : 0U;
-            unsigned int a_bit   = (cur_entry.state & JP_RBS_MEMSTAT_ASSERTION) ? 1U : 0U;
-            unsigned int act_bit = (cur_entry.state & JP_RBS_MEMSTAT_ACTIVE)    ? 1U : 0U;
+            unsigned int s_bit   = (cur_entry.state & JP_RBS_MEMSTAT_SUSPENDED)  ? 1U : 0U;
+            unsigned int f_bit   = (cur_entry.state & JP_RBS_MEMSTAT_FROZEN)     ? 1U : 0U;
+            unsigned int t_bit   = (cur_entry.state & JP_RBS_MEMSTAT_WAS_THAWED) ? 1U : 0U;
+            unsigned int a_bit   = (cur_entry.state & JP_RBS_MEMSTAT_ASSERTION)  ? 1U : 0U;
+            unsigned int act_bit = (cur_entry.state & JP_RBS_MEMSTAT_ACTIVE)     ? 1U : 0U;
             if (s_bit == 0U) woke_susp0 = 1;
             if (act_bit != 0U) act_during_wake = 1;
 
@@ -1197,9 +1198,9 @@ int main(int argc, const char *argv[]) {
             int valid_now = rt.has_is_valid ? ([active_assertion isValid] ? 1 : 0) : 1;
             uint64_t dcpu_ms = jp_calc_cpu_ms(cpu0_raw, cpu_last_raw);
 
-            printf("TICK t=%.1fs band=%d S=%u F=%u A=%u ACT=%u rbs_ts=%u "
+            printf("TICK t=%.1fs band=%d S=%u F=%u T=%u A=%u ACT=%u rbs_ts=%u "
                    "act=%d/0x%x inact=%d/0x%x fp=%.1fMB dfp=%+.1fMB dcpu=%llums valid=%d\n",
-                   t_sec, (int)cur_entry.priority, s_bit, f_bit, a_bit, act_bit, rbs_ts,
+                   t_sec, (int)cur_entry.priority, s_bit, f_bit, t_bit, a_bit, act_bit, rbs_ts,
                    cur_ml_ok ? cur_ml.memlimit_active : -1,
                    cur_ml_ok ? cur_ml.memlimit_active_attr : 0U,
                    cur_ml_ok ? cur_ml.memlimit_inactive : -1,
@@ -1220,7 +1221,7 @@ int main(int argc, const char *argv[]) {
                 fflush(stdout);
                 break;
             }
-            if ((cur_entry.state & JP_RBS_MEMSTAT_FROZEN) != 0U) {
+            if (jp_rbs_is_truly_frozen(cur_entry.state)) {
                 printf("ABORT_FROZEN t=%.1fs pid=%d state=0x%x\n",
                        t_sec, (int)target_pid, cur_entry.state);
                 fflush(stdout);
@@ -1415,10 +1416,11 @@ int main(int argc, const char *argv[]) {
                     }
                 }
                 band_post = pe.priority;
-                unsigned int ps   = (pe.state & JP_RBS_MEMSTAT_SUSPENDED) ? 1U : 0U;
-                unsigned int pf   = (pe.state & JP_RBS_MEMSTAT_FROZEN)    ? 1U : 0U;
-                unsigned int pa   = (pe.state & JP_RBS_MEMSTAT_ASSERTION) ? 1U : 0U;
-                unsigned int pact = (pe.state & JP_RBS_MEMSTAT_ACTIVE)    ? 1U : 0U;
+                unsigned int ps     = (pe.state & JP_RBS_MEMSTAT_SUSPENDED)  ? 1U : 0U;
+                unsigned int pf     = (pe.state & JP_RBS_MEMSTAT_FROZEN)     ? 1U : 0U;
+                unsigned int pt_bit = (pe.state & JP_RBS_MEMSTAT_WAS_THAWED) ? 1U : 0U;
+                unsigned int pa     = (pe.state & JP_RBS_MEMSTAT_ASSERTION)  ? 1U : 0U;
+                unsigned int pact   = (pe.state & JP_RBS_MEMSTAT_ACTIVE)     ? 1U : 0U;
                 if (ps == 1U && susp_back_s < 0.0) {
                     susp_back_s = pt;
                 }
@@ -1426,9 +1428,9 @@ int main(int argc, const char *argv[]) {
                 unsigned int prbs = jp_query_rbs_state(&rt, target_pid, NULL, 0);
                 uint64_t pcpu_ms = jp_calc_cpu_ms(cpu0_raw, cpu_last_raw);
 
-                printf("POST t=+%.1fs band=%d S=%u F=%u A=%u ACT=%u rbs_ts=%u "
+                printf("POST t=+%.1fs band=%d S=%u F=%u T=%u A=%u ACT=%u rbs_ts=%u "
                        "act=%d/0x%x inact=%d/0x%x fp=%.1fMB dfp=%+.1fMB dcpu=%llums\n",
-                       pt, (int)pe.priority, ps, pf, pa, pact, prbs,
+                       pt, (int)pe.priority, ps, pf, pt_bit, pa, pact, prbs,
                        pml_ok ? pml.memlimit_active : -1,
                        pml_ok ? pml.memlimit_active_attr : 0U,
                        pml_ok ? pml.memlimit_inactive : -1,

@@ -21,6 +21,7 @@
 
 #define JP_RBS_MEMSTAT_SUSPENDED    0x001U
 #define JP_RBS_MEMSTAT_FROZEN       0x002U
+#define JP_RBS_MEMSTAT_WAS_THAWED   0x004U
 #define JP_RBS_MEMSTAT_ASSERTION    0x040U
 #define JP_RBS_MEMSTAT_ACTIVE       0x080U
 
@@ -171,6 +172,17 @@ static inline int jp_rbs_is_user_app_path(const char *path) {
     return 1;
 }
 
+/* ---- True-frozen predicate ----
+ * In XNU (kern_memorystatus.h / kern_memorystatus_freeze.c), kMemorystatusFrozen (0x002)
+ * is sticky for the lifetime of a process once frozen, whereas kMemorystatusWasThawed (0x004)
+ * is set when thawed back into RAM and cleared when re-frozen to disk.
+ * Therefore a process is currently frozen on disk iff 0x002 is set AND 0x004 is clear.
+ */
+static inline int jp_rbs_is_truly_frozen(uint32_t state) {
+    return ((state & JP_RBS_MEMSTAT_FROZEN) != 0U) &&
+           ((state & JP_RBS_MEMSTAT_WAS_THAWED) == 0U);
+}
+
 /* ---- 5-layer pre-flight safety guard ---- */
 static inline jp_rbs_guard_rc_t jp_rbs_guard_check(const char *path,
                                                    int32_t band,
@@ -183,7 +195,7 @@ static inline jp_rbs_guard_rc_t jp_rbs_guard_check(const char *path,
     if (band >= JP_RBS_BAND_FOREGROUND || band < 0) {
         return JP_RBS_GUARD_FOREGROUND;
     }
-    if ((memstat_state & JP_RBS_MEMSTAT_FROZEN) != 0U) {
+    if (jp_rbs_is_truly_frozen(memstat_state)) {
         return JP_RBS_GUARD_FROZEN;
     }
     if (pressure_level >= 2) {
@@ -296,11 +308,12 @@ static inline int jp_rbs_fmt_state_flags(uint32_t state, char *buf, size_t sz) {
     if (!buf || sz == 0) {
         return 0;
     }
-    unsigned s   = (state & JP_RBS_MEMSTAT_SUSPENDED) ? 1U : 0U;
-    unsigned f   = (state & JP_RBS_MEMSTAT_FROZEN)    ? 1U : 0U;
-    unsigned a   = (state & JP_RBS_MEMSTAT_ASSERTION) ? 1U : 0U;
-    unsigned act = (state & JP_RBS_MEMSTAT_ACTIVE)    ? 1U : 0U;
-    return snprintf(buf, sz, "S=%u F=%u A=%u ACT=%u (0x%x)", s, f, a, act, state);
+    unsigned s   = (state & JP_RBS_MEMSTAT_SUSPENDED)  ? 1U : 0U;
+    unsigned f   = (state & JP_RBS_MEMSTAT_FROZEN)     ? 1U : 0U;
+    unsigned t   = (state & JP_RBS_MEMSTAT_WAS_THAWED) ? 1U : 0U;
+    unsigned a   = (state & JP_RBS_MEMSTAT_ASSERTION)  ? 1U : 0U;
+    unsigned act = (state & JP_RBS_MEMSTAT_ACTIVE)     ? 1U : 0U;
+    return snprintf(buf, sz, "S=%u F=%u T=%u A=%u ACT=%u (0x%x)", s, f, t, a, act, state);
 }
 
 /* ---- CLI argument parsing ---- */
@@ -376,8 +389,8 @@ static inline int jp_rbs_parse_args(int argc,
     opts->duration_sec = JP_RBS_DEFAULT_DURATION_SEC;
     opts->post_sec = JP_RBS_DEFAULT_POST_SEC;
     opts->pulse_kind = JP_RBS_PULSE_NONE;
-    snprintf(opts->domain, sizeof(opts->domain), "%s", "com.apple.common");
-    snprintf(opts->name, sizeof(opts->name), "%s", "FinishTaskInterruptable");
+    snprintf(opts->domain, sizeof(opts->domain), "%s", "com.apple.frontboard");
+    snprintf(opts->name, sizeof(opts->name), "%s", "Bootstrap-Background");
 
     if (argc <= 1 || !argv) {
         jp_rbs_set_err(err_buf, err_sz, "no arguments provided (use --help, --list, --pid, or --app)");

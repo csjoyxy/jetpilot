@@ -108,12 +108,31 @@ static void test_p2_guard_matrix(void) {
     CHECK(jp_rbs_guard_check(app, -1,  JP_RBS_MEMSTAT_SUSPENDED, 0, 0) == JP_RBS_GUARD_FOREGROUND);
     CHECK(strcmp(jp_rbs_guard_reason(JP_RBS_GUARD_FOREGROUND), "REFUSE_FOREGROUND") == 0);
 
-    /* FROZEN hard refused regardless of require_suspended (3) */
-    uint32_t frozen_susp = JP_RBS_MEMSTAT_SUSPENDED | JP_RBS_MEMSTAT_FROZEN;
-    CHECK(jp_rbs_guard_check(app, 75, frozen_susp, 0, 1) == JP_RBS_GUARD_FROZEN);
-    CHECK(jp_rbs_guard_check(app, 75, frozen_susp, 0, 0) == JP_RBS_GUARD_FROZEN);
-    CHECK(jp_rbs_guard_check(app, 90, JP_RBS_MEMSTAT_FROZEN, 1, 0) == JP_RBS_GUARD_FROZEN);
+    /* Truly frozen (0x002 without 0x004) hard refused regardless of require_suspended (3) */
+    uint32_t frozen_susp = JP_RBS_MEMSTAT_SUSPENDED | JP_RBS_MEMSTAT_FROZEN; /* 0x3 */
+    CHECK(frozen_susp == 0x3U);
+    CHECK(jp_rbs_is_truly_frozen(0x0U) == 0);
+    CHECK(jp_rbs_is_truly_frozen(JP_RBS_MEMSTAT_SUSPENDED) == 0);
+    CHECK(jp_rbs_is_truly_frozen(JP_RBS_MEMSTAT_WAS_THAWED) == 0);
+    CHECK(jp_rbs_is_truly_frozen(0x3U) == 1);
+    CHECK(jp_rbs_guard_check(app, 75, 0x3U, 0, 1) == JP_RBS_GUARD_FROZEN);
+    CHECK(jp_rbs_guard_check(app, 75, 0x3U, 0, 0) == JP_RBS_GUARD_FROZEN);
+    CHECK(jp_rbs_is_truly_frozen(0x2U) == 1);
+    CHECK(jp_rbs_guard_check(app, 90, 0x2U, 1, 0) == JP_RBS_GUARD_FROZEN);
+    CHECK(jp_rbs_guard_check(app, 90, 0x2U, 1, 1) == JP_RBS_GUARD_FROZEN);
     CHECK(strcmp(jp_rbs_guard_reason(JP_RBS_GUARD_FROZEN), "REFUSE_FROZEN") == 0);
+
+    /* Sticky FROZEN (0x002) with WAS_THAWED (0x004) is thawed in RAM, NOT truly frozen */
+    uint32_t thawed_susp = JP_RBS_MEMSTAT_SUSPENDED | JP_RBS_MEMSTAT_FROZEN | JP_RBS_MEMSTAT_WAS_THAWED; /* 0x7 */
+    CHECK(thawed_susp == 0x7U);
+    CHECK(jp_rbs_is_truly_frozen(0x7U) == 0);
+    CHECK(jp_rbs_guard_check(app, 75, 0x7U, 1, 1) == JP_RBS_GUARD_OK);
+
+    uint32_t thawed_assert = JP_RBS_MEMSTAT_FROZEN | JP_RBS_MEMSTAT_WAS_THAWED | JP_RBS_MEMSTAT_ASSERTION; /* 0x46 */
+    CHECK(thawed_assert == 0x46U);
+    CHECK(jp_rbs_is_truly_frozen(0x46U) == 0);
+    CHECK(jp_rbs_guard_check(app, 90, 0x46U, 1, 1) == JP_RBS_GUARD_NOT_SUSPENDED);
+    CHECK(jp_rbs_guard_check(app, 90, 0x46U, 1, 0) == JP_RBS_GUARD_OK);
 
     /* Critical memory pressure refused (4) */
     CHECK(jp_rbs_guard_check(app, 90, JP_RBS_MEMSTAT_SUSPENDED, 2, 1) == JP_RBS_GUARD_PRESSURE_CRIT);
@@ -128,7 +147,9 @@ static void test_p2_guard_matrix(void) {
     /* State flag formatter */
     char fbuf[64];
     jp_rbs_fmt_state_flags(JP_RBS_MEMSTAT_SUSPENDED | JP_RBS_MEMSTAT_ACTIVE, fbuf, sizeof(fbuf));
-    CHECK(strcmp(fbuf, "S=1 F=0 A=0 ACT=1 (0x81)") == 0);
+    CHECK(strcmp(fbuf, "S=1 F=0 T=0 A=0 ACT=1 (0x81)") == 0);
+    jp_rbs_fmt_state_flags(0x7U, fbuf, sizeof(fbuf));
+    CHECK(strcmp(fbuf, "S=1 F=1 T=1 A=0 ACT=0 (0x7)") == 0);
 
     printf("[P2] 5-layer safety guard matrix OK\n");
 }
@@ -268,6 +289,15 @@ static void test_p4_cli_parse_matrix(void) {
         const char *av[] = { "jp_rbs_probe", "--pid", "42", "--role", "255" };
         CHECK(jp_rbs_parse_args(5, av, &opts, err, sizeof(err)) == 0);
         CHECK(opts.has_role == 1 && opts.role == 255);
+        CHECK(strcmp(opts.domain, "com.apple.frontboard") == 0);
+        CHECK(strcmp(opts.name, "Bootstrap-Background") == 0);
+    }
+    {
+        const char *av[] = { "jp_rbs_probe", "--app", "Swiftgram" };
+        CHECK(jp_rbs_parse_args(3, av, &opts, err, sizeof(err)) == 0);
+        CHECK(opts.mode == JP_RBS_MODE_AUTO);
+        CHECK(strcmp(opts.domain, "com.apple.frontboard") == 0);
+        CHECK(strcmp(opts.name, "Bootstrap-Background") == 0);
     }
 
     /* Invalid / rejected cases */
@@ -356,6 +386,7 @@ static void test_p5_static_assertions(void) {
         "RunningBoardServices.framework/RunningBoardServices",
         "MEMORYSTATUS_CMD_GET_PRIORITY_LIST",
         "JP_RBS_MEMSTAT_FROZEN",
+        "jp_rbs_is_truly_frozen(",
         "ABORT_FOREGROUND",
         "MEMLIMIT_RESTORE",
         "invalidateSyncWithError:",
@@ -371,7 +402,7 @@ static void test_p5_static_assertions(void) {
         }
     }
 
-    /* Entitlement plists: zero get-task-allow, both include primitiveattribute */
+    /* Entitlement plists: zero get-task-allow; min matches workflow baseline */
     CHECK(strstr(pl_full, "get-task-allow") == NULL);
     CHECK(strstr(pl_min,  "get-task-allow") == NULL);
     CHECK(strstr(pl_full, "com.apple.runningboard.primitiveattribute") != NULL);
