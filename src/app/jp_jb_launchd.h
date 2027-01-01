@@ -586,14 +586,30 @@ enum {
     JP_JB_STEP_RENAME_UNLINK = 19, /* rename 或 unlink 失败 */
 };
 
-static inline int jp_jb_check_dir_node(const char *path, int require_root_owner) {
+static inline int jp_jb_dir_stat_allowed(mode_t mode, uid_t uid, gid_t gid,
+                                         int require_root_owner,
+                                         int allow_root_group_write) {
+    if (!S_ISDIR(mode) || S_ISLNK(mode)) return -1;
+    if ((mode & 0002) != 0) return -1; /* 世界可写永远拒绝 */
+    if ((mode & 0020) != 0) {
+        if (!allow_root_group_write) return -1;
+        if (require_root_owner && gid != 0) return -1;
+    }
+    if (require_root_owner && uid != 0) return -1;
+    return 0;
+}
+
+static inline int jp_jb_check_dir_node_ex(const char *path,
+                                          int require_root_owner,
+                                          int allow_root_group_write) {
     struct stat st;
     if (lstat(path, &st) != 0) return -1;
-    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) return -1;
-    if (require_root_owner) {
-        if (st.st_uid != 0 || (st.st_mode & 0022) != 0) return -1;
-    }
-    return 0;
+    return jp_jb_dir_stat_allowed(st.st_mode, st.st_uid, st.st_gid,
+                                  require_root_owner, allow_root_group_write);
+}
+
+static inline int jp_jb_check_dir_node(const char *path, int require_root_owner) {
+    return jp_jb_check_dir_node_ex(path, require_root_owner, 0);
 }
 
 static inline int jp_jb_validate_plist_target_diag(const char *plist_path,
@@ -676,12 +692,12 @@ static inline int jp_jb_validate_plist_target_diag(const char *plist_path,
         return -1;
     }
 
-    if (jp_jb_check_dir_node(jbroot, require_root_owner) != 0) {
+    if (jp_jb_check_dir_node_ex(jbroot, require_root_owner, 0) != 0) {
         if (step_out) *step_out = JP_JB_STEP_BAD_JBROOT;
         return -1;
     }
-    if (jp_jb_check_dir_node(lib_dir, require_root_owner) != 0 ||
-        jp_jb_check_dir_node(ld_dir, require_root_owner) != 0) {
+    if (jp_jb_check_dir_node_ex(lib_dir, require_root_owner, 1) != 0 ||
+        jp_jb_check_dir_node_ex(ld_dir, require_root_owner, 0) != 0) {
         if (step_out) *step_out = JP_JB_STEP_BAD_LD_DIR;
         return -1;
     }

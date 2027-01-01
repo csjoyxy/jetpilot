@@ -2908,6 +2908,94 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
         CHECK(jp_jb_write_plist_atomic_diag(pl_rw, bin2, 0, apps_rw, apps_rw, &dstep_ok_w) == 0 &&
               dstep_ok_w == JP_JB_STEP_OK,
               "12.3 valid write returns 0 with JP_JB_STEP_OK (0)");
+
+        /* task-20270101-02: jp_jb_dir_stat_allowed() pure metadata permission matrix */
+        /* Library rules (require_root_owner=1, allow_root_group_write=1) */
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0755, 0, 0, 1, 1) == 0,
+              "12.3 matrix Library (0755 root:wheel) allowed");
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0775, 0, 0, 1, 1) == 0,
+              "12.3 matrix Library (0775 root:wheel) allowed");
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0777, 0, 0, 1, 1) == -1,
+              "12.3 matrix Library (0777 root:wheel) rejected");
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0775, 0, 501, 1, 1) == -1,
+              "12.3 matrix Library (0775 root:non-wheel) rejected");
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0755, 501, 501, 1, 1) == -1,
+              "12.3 matrix Library (0755 non-root) rejected");
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0775, 501, 0, 1, 1) == -1,
+              "12.3 matrix Library (0775 non-root even gid=0) rejected");
+        CHECK(jp_jb_dir_stat_allowed(S_IFLNK | 0755, 0, 0, 1, 1) == -1,
+              "12.3 matrix Library (symlink) rejected");
+        CHECK(jp_jb_dir_stat_allowed(S_IFREG | 0755, 0, 0, 1, 1) == -1,
+              "12.3 matrix Library (regular file) rejected");
+        /* jbroot & LaunchDaemons strict rules (require_root_owner=1, allow_root_group_write=0) */
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0755, 0, 0, 1, 0) == 0,
+              "12.3 matrix strict (0755 root:wheel) allowed");
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0775, 0, 0, 1, 0) == -1,
+              "12.3 matrix strict (0775 root:wheel) rejected");
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0777, 0, 0, 1, 0) == -1,
+              "12.3 matrix strict (0777 root:wheel) rejected");
+        CHECK(jp_jb_dir_stat_allowed(S_IFDIR | 0755, 501, 0, 1, 0) == -1,
+              "12.3 matrix strict (0755 non-root) rejected");
+        printf("  [12.3a] jp_jb_dir_stat_allowed() 12-case permission matrix OK (Library 0775 wheel=allow, strict 0775=deny)\n");
+
+        /* task-20270101-02: real temp directory tree layered mode & symlink checks */
+        char lib_rw[768];
+        jp_jb_join2(lib_rw, sizeof(lib_rw), jb_rw, "Library");
+        CHECK(chmod(jb_rw, 0755) == 0 && chmod(lib_rw, 0775) == 0 && chmod(ld_rw, 0755) == 0,
+              "12.3 chmod Library=0775 while jbroot/LaunchDaemons=0755");
+        int dstep_lib775 = -1;
+        CHECK(jp_jb_write_plist_atomic_diag(pl_rw, bin2, 0, apps_rw, apps_rw, &dstep_lib775) == 0 &&
+              dstep_lib775 == JP_JB_STEP_OK,
+              "12.3 Library 0775 write succeeds with JP_JB_STEP_OK (0)");
+
+        CHECK(chmod(lib_rw, 0777) == 0, "12.3 chmod Library=0777");
+        int dstep_lib777 = -1;
+        CHECK(jp_jb_write_plist_atomic_diag(pl_rw, bin2, 0, apps_rw, apps_rw, &dstep_lib777) == -1 &&
+              dstep_lib777 == JP_JB_STEP_BAD_LD_DIR,
+              "12.3 Library 0777 rejected with JP_JB_STEP_BAD_LD_DIR (12)");
+        CHECK(chmod(lib_rw, 0755) == 0, "12.3 restore Library=0755");
+
+        CHECK(chmod(ld_rw, 0775) == 0, "12.3 chmod LaunchDaemons=0775");
+        int dstep_ld775 = -1;
+        CHECK(jp_jb_write_plist_atomic_diag(pl_rw, bin2, 0, apps_rw, apps_rw, &dstep_ld775) == -1 &&
+              dstep_ld775 == JP_JB_STEP_BAD_LD_DIR,
+              "12.3 LaunchDaemons 0775 still rejected with JP_JB_STEP_BAD_LD_DIR (12)");
+        CHECK(chmod(ld_rw, 0755) == 0, "12.3 restore LaunchDaemons=0755");
+
+        CHECK(chmod(jb_rw, 0775) == 0, "12.3 chmod jbroot=0775");
+        int dstep_jb775 = -1;
+        CHECK(jp_jb_write_plist_atomic_diag(pl_rw, bin2, 0, apps_rw, apps_rw, &dstep_jb775) == -1 &&
+              dstep_jb775 == JP_JB_STEP_BAD_JBROOT,
+              "12.3 jbroot 0775 still rejected with JP_JB_STEP_BAD_JBROOT (11)");
+        CHECK(chmod(jb_rw, 0755) == 0, "12.3 restore jbroot=0755");
+
+        int nonroot_lstat_checked = 0;
+        if (geteuid() != 0) {
+            CHECK(jp_jb_check_dir_node_ex(lib_rw, 1, 1) == -1,
+                  "12.3 real lstat rejects non-root owner even with allow_root_group_write=1");
+            nonroot_lstat_checked = 1;
+        }
+
+        /* Symlinked <jbroot>/Library pointing to external dir rejected for write & remove */
+        char jb_symlib[640], ext_lib[768], ext_lib_ld[896], symlib_link[768], pl_symlib[1024];
+        jp_jb_join2(jb_symlib, sizeof(jb_symlib), apps_rw, ".jbroot-SYMLIB");
+        jb_test_mkdir_p(jb_symlib);
+        jp_jb_join2(ext_lib, sizeof(ext_lib), base, "outside_lib_dir");
+        jp_jb_join2(ext_lib_ld, sizeof(ext_lib_ld), ext_lib, "LaunchDaemons");
+        jb_test_mkdir_p(ext_lib_ld);
+        jp_jb_join2(symlib_link, sizeof(symlib_link), jb_symlib, "Library");
+        CHECK(symlink(ext_lib, symlib_link) == 0, "12.3 create symlink <jbroot>/Library");
+        jp_jb_join2(pl_symlib, sizeof(pl_symlib), symlib_link, "LaunchDaemons/" JP_JB_PLIST_FILENAME);
+        int dstep_symlib_w = -1, dstep_symlib_r = -1;
+        CHECK(jp_jb_write_plist_atomic_diag(pl_symlib, bin2, 0, apps_rw, apps_rw, &dstep_symlib_w) == -1 &&
+              dstep_symlib_w == JP_JB_STEP_BAD_LD_DIR &&
+              jp_jb_remove_plist_diag(pl_symlib, 0, apps_rw, &dstep_symlib_r) == -1 &&
+              dstep_symlib_r == JP_JB_STEP_BAD_LD_DIR,
+              "12.3 symlinked <jbroot>/Library rejected with JP_JB_STEP_BAD_LD_DIR (12)");
+        printf("  [12.3b] real temp dir mode/owner/symlink checks OK (lib775=%d lib777=%d ld775=%d jb775=%d nonroot=%d symlib=%d/%d)\n",
+               dstep_lib775, dstep_lib777, dstep_ld775, dstep_jb775, nonroot_lstat_checked,
+               dstep_symlib_w, dstep_symlib_r);
+
         CHECK(jp_jb_remove_plist_diag(pl_rw, 0, apps_rw, &dstep_ok_r1) == 0 &&
               dstep_ok_r1 == JP_JB_STEP_OK,
               "12.3 remove valid plist returns 0 with JP_JB_STEP_OK (0)");
@@ -3006,6 +3094,18 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
                 const char *ps = strstr(bp_beg, "PathState");
                 CHECK(ps == NULL || ps > bp_end,
                       "12.5 jp_jb_build_plist_xml body contains zero PathState");
+            }
+            const char *vt_beg = strstr(jbh, "jp_jb_validate_plist_target_diag(");
+            const char *vt_end = vt_beg ? strstr(vt_beg, "\n}\n") : NULL;
+            CHECK(vt_beg && vt_end, "12.5 locate jp_jb_validate_plist_target_diag body");
+            if (vt_beg && vt_end) {
+                const char *c_jb  = strstr(vt_beg, "jp_jb_check_dir_node_ex(jbroot, require_root_owner, 0)");
+                const char *c_lib = strstr(vt_beg, "jp_jb_check_dir_node_ex(lib_dir, require_root_owner, 1)");
+                const char *c_ld  = strstr(vt_beg, "jp_jb_check_dir_node_ex(ld_dir, require_root_owner, 0)");
+                CHECK(c_jb != NULL && c_jb < vt_end &&
+                      c_lib != NULL && c_lib < vt_end &&
+                      c_ld != NULL && c_ld < vt_end,
+                      "12.5 jp_jb_validate_plist_target_diag relaxes only lib_dir (1) and keeps jbroot/ld_dir strict (0)");
             }
 
             /* JPLaunchDaemonManager.m */
