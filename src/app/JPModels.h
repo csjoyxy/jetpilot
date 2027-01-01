@@ -41,6 +41,7 @@ extern const NSInteger kPulseMinNMin;
 extern const NSInteger kPulseMaxNMin;
 extern const NSInteger kPulseMinDelayS;
 extern const NSInteger kPulseMaxDelayS;
+extern const NSInteger kPulseMaxDelaySWake;
 
 extern const NSInteger kBgKillMinMin;
 extern const NSInteger kBgKillMaxMin;
@@ -214,7 +215,8 @@ extern uint64_t JPGetDeviceMemcapMB(void);
 @property (nonatomic, assign) NSInteger target;  // MB: 100 ~ 1500
 @property (nonatomic, assign) NSInteger n;       // min: 0 ~ 60
 @property (nonatomic, assign) NSInteger daymax;  // times: 1 ~ 100
-@property (nonatomic, assign) NSInteger delay;   // 秒: 0 ~ 20 (默认 10)，0 = 一进后台就判定
+@property (nonatomic, assign) NSInteger delay;   // 秒: 0 ~ 20 (默认 10；wake=1 时 0 ~ 600)
+@property (nonatomic, assign) BOOL wake;         // YES: 延时唤醒释放 (wake=1)
 @property (nonatomic, copy) NSString *displayName;
 @property (nonatomic, assign) NSInteger lineIndex;
 @property (nonatomic, assign) BOOL isDuplicate;     // 重复规则标记

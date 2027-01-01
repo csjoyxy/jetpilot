@@ -725,6 +725,7 @@ const NSInteger kPulseMinNMin = 0;
 const NSInteger kPulseMaxNMin = 60;
 const NSInteger kPulseMinDelayS = 0;
 const NSInteger kPulseMaxDelayS = 20;
+const NSInteger kPulseMaxDelaySWake = 600;
 
 
 @implementation JPPulseRule
@@ -737,6 +738,7 @@ const NSInteger kPulseMaxDelayS = 20;
         _n = 10;
         _daymax = 30;
         _delay = 10;
+        _wake = NO;
     }
     return self;
 }
@@ -810,8 +812,8 @@ const NSInteger kPulseMaxDelayS = 20;
             if (t.length > 0) [tokens addObject:t];
         }
 
-        // pulse.txt 格式: bid:<bid> on|off target=<MB> n=<分钟> daymax=<次> delay_s=<秒> (恰好 6 个 token)
-        if (tokens.count != 6 || ![tokens[0] hasPrefix:@"bid:"]) {
+        // pulse.txt 格式: bid:<bid> on|off target=<MB> n=<分钟> daymax=<次> delay_s=<秒> [wake=0|1] (6 或 7 个 token)
+        if ((tokens.count != 6 && tokens.count != 7) || ![tokens[0] hasPrefix:@"bid:"]) {
             JPPulseLine *l = [JPPulseLine new];
             l.isUnknownOrComment = YES;
             l.rawText = rawLine;
@@ -842,11 +844,12 @@ const NSInteger kPulseMaxDelayS = 20;
             continue;
         }
 
-        BOOL hasTarget = NO, hasN = NO, hasDaymax = NO, hasDelay = NO;
+        BOOL hasTarget = NO, hasN = NO, hasDaymax = NO, hasDelay = NO, hasWake = NO;
         NSInteger valTarget = 0, valN = 0, valDaymax = 0, valDelay = 0;
+        BOOL valWake = NO;
         BOOL bad = NO;
 
-        for (int k = 2; k < 6; k++) {
+        for (NSUInteger k = 2; k < tokens.count; k++) {
             NSString *tok = tokens[k];
             NSRange eq = [tok rangeOfString:@"="];
             if (eq.location == NSNotFound || eq.location == 0 || eq.location == tok.length - 1) {
@@ -876,7 +879,7 @@ const NSInteger kPulseMaxDelayS = 20;
                 valDaymax = (NSInteger)v;
                 hasDaymax = YES;
             } else if ([key isEqualToString:@"delay_s"]) {
-                if (hasDelay || v < kPulseMinDelayS || v > kPulseMaxDelayS) { bad = YES; break; }
+                if (hasDelay || v < kPulseMinDelayS || v > kPulseMaxDelaySWake) { bad = YES; break; }
                 valDelay = (NSInteger)v;
                 hasDelay = YES;
             } else if ([key isEqualToString:@"delay"]) {
@@ -884,9 +887,20 @@ const NSInteger kPulseMaxDelayS = 20;
                 // 旧的 delay=<分钟> 照样能解析，但数值忽略，按 10 秒执行 (C2-T)
                 valDelay = 10;
                 hasDelay = YES;
+            } else if ([key isEqualToString:@"wake"]) {
+                if (hasWake || (v != 0 && v != 1)) { bad = YES; break; }
+                valWake = (v == 1);
+                hasWake = YES;
             } else {
                 bad = YES;
                 break;
+            }
+        }
+
+        if (!bad && hasDelay) {
+            NSInteger maxDelay = valWake ? kPulseMaxDelaySWake : kPulseMaxDelayS;
+            if (valDelay < kPulseMinDelayS || valDelay > maxDelay) {
+                bad = YES;
             }
         }
 
@@ -905,6 +919,7 @@ const NSInteger kPulseMaxDelayS = 20;
         r.n = valN;
         r.daymax = valDaymax;
         r.delay = valDelay;
+        r.wake = valWake;
         r.lineIndex = (NSInteger)cfg.lines.count;
 
         JPPulseLine *l = [JPPulseLine new];
@@ -1041,9 +1056,13 @@ const NSInteger kPulseMaxDelayS = 20;
             [outputLines addObject:l.rawText ?: @""];
         } else {
             JPPulseRule *r = l.rule;
-            NSString *rLine = [NSString stringWithFormat:@"bid:%@ %@ target=%ld n=%ld daymax=%ld delay_s=%ld",
-                               r.bid, r.enabled ? @"on" : @"off",
-                               (long)r.target, (long)r.n, (long)r.daymax, (long)r.delay];
+            NSString *rLine = r.wake
+                ? [NSString stringWithFormat:@"bid:%@ %@ target=%ld n=%ld daymax=%ld delay_s=%ld wake=1",
+                   r.bid, r.enabled ? @"on" : @"off",
+                   (long)r.target, (long)r.n, (long)r.daymax, (long)r.delay]
+                : [NSString stringWithFormat:@"bid:%@ %@ target=%ld n=%ld daymax=%ld delay_s=%ld",
+                   r.bid, r.enabled ? @"on" : @"off",
+                   (long)r.target, (long)r.n, (long)r.daymax, (long)r.delay];
             [outputLines addObject:rLine];
             l.rawText = rLine;
         }

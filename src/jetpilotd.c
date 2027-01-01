@@ -58,6 +58,7 @@ extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 #include <math.h>
 #include <mach/mach_time.h>
 #include "app/jp_jb_launchd.h"
+#include "jp_rbs_wake.h"
 
 /* kern.memorypressure_manual_trigger 相关定义
  * TEST_LOW_MEMORY_TRIGGER_ONE 来自 xnu-8796.101.5 kern_memorystatus_notify.c */
@@ -194,10 +195,16 @@ extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buf
 #define BAND_SYSTEM_ELEVATED 120 /* 系统抬升档（原字面量 120） */
 
 /* XNU bsd/sys/kern_memorystatus.h entry.state 位掩码（真机 121 进程全集核实） */
-#define JP_MEMSTAT_SUSPENDED 0x001U /* kMemorystatusSuspended */
-#define JP_MEMSTAT_FROZEN    0x002U /* kMemorystatusFrozen */
-#define JP_MEMSTAT_ASSERTION 0x040U /* kMemorystatusAssertion */
-#define JP_MEMSTAT_ACTIVE    0x080U /* kMemorystatusActive */
+#define JP_MEMSTAT_SUSPENDED  0x001U /* kMemorystatusSuspended */
+#define JP_MEMSTAT_FROZEN     0x002U /* kMemorystatusFrozen */
+#define JP_MEMSTAT_WAS_THAWED 0x004U /* kMemorystatusWasThawed */
+#define JP_MEMSTAT_ASSERTION  0x040U /* kMemorystatusAssertion */
+#define JP_MEMSTAT_ACTIVE     0x080U /* kMemorystatusActive */
+
+static inline int jp_memstat_is_truly_frozen(uint32_t state) {
+    return ((state & JP_MEMSTAT_FROZEN) != 0U) &&
+           ((state & JP_MEMSTAT_WAS_THAWED) == 0U);
+}
 
 /* 常量关系固化，防后续模块漂移 */
 _Static_assert(BAND_BACKGROUND < BAND_FREEZER &&
@@ -243,7 +250,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.10.0"
+#define JP_VERSION   "0.11.0"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -3013,6 +3020,18 @@ static void rst_clear_rule_state(rst_rule_state_t *st) {
 #define PULSE_MAX_DELAY_S     20
 #define PULSE_DEFAULT_DELAY_S 10
 #define PULSE_DEADLINE_BG_SEC 25
+#define PULSE_MAX_DELAY_S_WAKE       600
+#define PULSE_WAKE_DEADLINE_PAD_SEC  30
+#define PULSE_WAKE_POLL_STEP_MS      500
+#define PULSE_WAKE_WINDOW_MAX_MS     10000
+#define PULSE_WAKE_UNSUSP_TIMEOUT_MS 1500
+#define PULSE_WAKE_STABLE_FLAT_MS    2000
+#define PULSE_WAKE_STABLE_MIN_DROP   2
+#define PULSE_WAKE_ESCALATE_MS       3000
+#define PULSE_WAKE_NODROP_EARLY_MS   6000
+#define PULSE_WAKE_NOFREEZE_TTL_SEC  (PULSE_MAX_DELAY_S_WAKE + 60)
+#define PULSE_WAKE_NOFREEZE_RETRY_COOLDOWN_SEC 30
+#define JP_VM_PRESSURE_CRITICAL      4   /* XNU NOTE_MEMORYSTATUS_PRESSURE_CRITICAL */
 #define PULSE_REASSERT_MAX_SEC 30   /* 卡 P-2: 窗口前 30 秒内允许重设限额 */
 #define PULSE_REASSERT_MAX_COUNT 3  /* v0.8.9 Build 34: 前 30s 内允许最多重设 3 次以扛过退后台连续切档 */
 #define PULSE_ESCALATE_SEC       5  /* v0.8.9 Build 34: 第 5s 仍活跃但降幅 <=5MB 时试探收紧至 90% CRITICAL */
@@ -3032,8 +3051,18 @@ typedef struct {
     int32_t target_mb;      /* 100..1500 */
     int32_t n_min;          /* 0..60 */
     int32_t daymax;         /* 1..100 */
-    int32_t delay_s;        /* 0..20 秒 (默认 10)；0 = 一进后台就判定 */
+    int32_t delay_s;        /* 0..20 秒 (默认 10；wake=1 时 0..600)；0 = 一进后台就判定 */
+    int     wake;           /* 0: 默认常规模式(0..20s), 1: 延时RBS唤醒模式(0..600s) */
 } pulse_rule_t;
+
+_Static_assert(PULSE_DEADLINE_BG_SEC == 25 && PULSE_MAX_DELAY_S < PULSE_DEADLINE_BG_SEC,
+               "pulse wake=0 deadline invariant");
+static inline time_t pulse_rule_deadline_sec(const pulse_rule_t *rule) {
+    if (rule && rule->wake) {
+        return (time_t)rule->delay_s + (time_t)PULSE_WAKE_DEADLINE_PAD_SEC;
+    }
+    return (time_t)PULSE_DEADLINE_BG_SEC;
+}
 
 #ifndef MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES
 #define MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES  7
@@ -3168,8 +3197,12 @@ static jp_file_stamp_t s_bgkill_cfg_stamp = {0};
 
 static bgkill_rule_state_t g_bgkill_rule_states[BGKILL_MAX_RULES];
 static int g_nbgkill_rule_states = 0;
+static pthread_mutex_t s_nofreeze_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bgkill_nofreeze_state_t g_bgkill_nofreeze[BGKILL_MAX_RULES];
 static int g_nbgkill_nofreeze = 0;
+static bgkill_nofreeze_state_t g_pulse_wake_nofreeze[PULSE_MAX_RULES];
+static int g_npulse_wake_nofreeze = 0;
+static _Atomic int64_t g_pulse_wake_fail_log_mono = 0;
 
 static int g_memp_level_first_logged = 0;
 
@@ -4307,6 +4340,7 @@ static int pulse_rule_cfg_equal(const pulse_rule_t *a, const pulse_rule_t *b) {
     if (a->n_min != b->n_min) return 0;
     if (a->daymax != b->daymax) return 0;
     if (a->delay_s != b->delay_s) return 0;
+    if (a->wake != b->wake) return 0;
     return 1;
 }
 
@@ -4358,6 +4392,15 @@ static int pulse_find_rule(const char *bid, pulse_rule_t *out) {
 /* v0.8.9 R1 P1-1 阶段② helper 前声明：定义晚于本函数（在 pulse_get_app_state 之后），
  * 写锁完全释放后才可调用（两锁不嵌套，见 :1989-1994 注释）。 */
 static void pulse_clear_unresponsive_bids(const char (*bids)[128], int nclear);
+static void pulse_wake_nofreeze_apply(const char *bid, pid_t pid,
+                                      int32_t cur_band, uint32_t cur_state,
+                                      int state_known, time_t now_mono);
+static void pulse_wake_nofreeze_restore_bid(const char *bid, const char *reason);
+static void pulse_wake_nofreeze_restore_bid_pid(const char *bid, pid_t pid, const char *reason);
+static void pulse_wake_nofreeze_clear_bid_pid(const char *bid, pid_t pid);
+static void pulse_wake_nofreeze_restore_all(const char *reason);
+static void pulse_wake_nofreeze_reconcile_cfg(const char *reason);
+static void pulse_wake_nofreeze_reap_expired(time_t now_mono);
 
 static int s_pulse_last_changed = 0;
 
@@ -4426,8 +4469,8 @@ static int pulse_load_config(void) {
                 tok = strtok_r(NULL, " \t", &saveptr);
             }
 
-            /* 格式: bid:<bid> on|off target=<MB> n=<分钟> daymax=<次> delay_s=<秒> (6 个 token) */
-            if (ntokens != 6) {
+            /* 格式: bid:<bid> on|off target=<MB> n=<分钟> daymax=<次> delay_s=<秒> [wake=0|1] (6 或 7 个 token) */
+            if (ntokens != 6 && ntokens != 7) {
                 bad_line_count++;
                 JPLOG(JP_ERR, "PULSE cfg_bad line=%d text=%s", line_no, raw_text);
                 continue;
@@ -4470,12 +4513,13 @@ static int pulse_load_config(void) {
                 continue;
             }
 
-            int has_target = 0, has_n = 0, has_daymax = 0, has_delay = 0;
+            int has_target = 0, has_n = 0, has_daymax = 0, has_delay = 0, has_wake = 0;
             int32_t val_target = 0, val_n = 0, val_daymax = 0, val_delay_s = 0;
+            int val_wake = 0;
             int is_legacy_delay = 0;
             int bad = 0;
 
-            for (int k = 2; k < 6; k++) {
+            for (int k = 2; k < ntokens; k++) {
                 char *eq = strchr(tokens[k], '=');
                 if (!eq || eq == tokens[k] || *(eq + 1) == '\0') {
                     bad = 1;
@@ -4510,7 +4554,7 @@ static int pulse_load_config(void) {
                     has_daymax = 1;
                 } else if (strcmp(key, "delay_s") == 0) {
                     if (has_delay) { bad = 1; break; }
-                    if (v < PULSE_MIN_DELAY_S || v > PULSE_MAX_DELAY_S) { bad = 1; break; }
+                    if (v < PULSE_MIN_DELAY_S || v > PULSE_MAX_DELAY_S_WAKE) { bad = 1; break; }
                     val_delay_s = (int32_t)v;
                     has_delay = 1;
                 } else if (strcmp(key, "delay") == 0) {
@@ -4519,9 +4563,22 @@ static int pulse_load_config(void) {
                     val_delay_s = PULSE_DEFAULT_DELAY_S;
                     has_delay = 1;
                     is_legacy_delay = 1;
+                } else if (strcmp(key, "wake") == 0) {
+                    if (has_wake) { bad = 1; break; }
+                    if (v != 0 && v != 1) { bad = 1; break; }
+                    val_wake = (int)v;
+                    has_wake = 1;
                 } else {
                     bad = 1;
                     break;
+                }
+            }
+
+            if (!bad && has_delay) {
+                if (!val_wake && val_delay_s > PULSE_MAX_DELAY_S) {
+                    bad = 1;
+                } else if (val_wake && val_delay_s > PULSE_MAX_DELAY_S_WAKE) {
+                    bad = 1;
                 }
             }
 
@@ -4549,6 +4606,7 @@ static int pulse_load_config(void) {
             pr->n_min = val_n;
             pr->daymax = val_daymax;
             pr->delay_s = val_delay_s;
+            pr->wake = val_wake;
         }
         fclose(f);
     }
@@ -4580,10 +4638,11 @@ static int pulse_load_config(void) {
                 "DIAG event=PLS_CFG reason=cfg_change file=%s rules=%d dedup_key=-|-|cfg diag_dropped=%d diag_latch=%d diag_budget=%d",
                 file_absent ? "absent" : "ok", nparsed, diag_dropped_now(), diag_latch_now(), diag_budget_now());
         for (int i = 0; i < nparsed; i++) {
-            JPLOG(JP_DEBUG, "%-6s cfg_rule i=%d bid=%s on=%d target=%d n=%d daymax=%d delay_s=%d",
+            JPLOG(JP_DEBUG, "%-6s cfg_rule i=%d bid=%s on=%d target=%d n=%d daymax=%d delay_s=%d wake=%d",
                   "PLS", i, parsed_rules[i].bid, parsed_rules[i].enabled,
                   (int)parsed_rules[i].target_mb, (int)parsed_rules[i].n_min,
-                  (int)parsed_rules[i].daymax, (int)parsed_rules[i].delay_s);
+                  (int)parsed_rules[i].daymax, (int)parsed_rules[i].delay_s,
+                  parsed_rules[i].wake);
         }
         /* H2: 整块替换规则数组必须在写锁内完成（worker 可能正在读）。
          * v0.8.9 R1 P1-1 阶段①: wrlock 内、memcpy 前只比较 OLD(g_pulse_rules)
@@ -4603,7 +4662,8 @@ static int pulse_load_config(void) {
                 or->enabled  != nr->enabled  ||
                 or->target_mb != nr->target_mb ||
                 or->delay_s  != nr->delay_s  ||
-                or->n_min    != nr->n_min;
+                or->n_min    != nr->n_min    ||
+                or->wake     != nr->wake;
             if (need_clear && nclear < PULSE_MAX_RULES) {
                 snprintf(clear_bids[nclear], sizeof(clear_bids[nclear]), "%s", nr->bid);
                 nclear++;
@@ -4615,6 +4675,7 @@ static int pulse_load_config(void) {
         /* 阶段②: 写锁完全释放后才取 s_pulse_mutex（两锁不嵌套，:1989-1994）。 */
         if (nclear > 0) pulse_clear_unresponsive_bids(clear_bids, nclear);
         g_pulse_cfg_file_absent = file_absent;
+        pulse_wake_nofreeze_reconcile_cfg(file_absent ? "cfg_absent" : "cfg_change");
     }
 
     return file_absent ? -1 : 0;
@@ -5135,16 +5196,30 @@ static int pulse_check_candidate(const pulse_rule_t *rule, pulse_app_state_t *st
         return 0;
     }
 
-    /* v0.8.7: 目标进程已被内核挂起 (kMemorystatusSuspended=0x1) 时用户态线程停摆，
-     * 注入内存压力水位无法触发 UIKit 释放缓存（只会空转 60s cpu_ms=1）；当场跳过并关门控。 */
+    /* v0.8.7 / v0.11.0:
+     * wake=0: 目标进程被内核挂起 (0x1) 时用户态停摆，直接跳过并关门控；
+     * wake=1: 仅硬拒前台 (>=100) 与真冻结 (0x3: FROZEN && !WAS_THAWED)，放行 0x1/0x7 挂起态。 */
     {
         int32_t live_prio = cur;
         uint32_t live_state = 0;
-        if (jp_read_current_entry(pid, &live_prio, &live_state) == 0 &&
-            (live_state & JP_MEMSTAT_SUSPENDED) != 0) {
-            st->suspended_this_bg = 1;
-            diag_skip_note(dbid, dseq, DSK_SUSPENDED, drnd, delp, (int)live_prio);
-            return 0;
+        if (jp_read_current_entry(pid, &live_prio, &live_state) == 0) {
+            if (!rule->wake) {
+                if ((live_state & JP_MEMSTAT_SUSPENDED) != 0) {
+                    st->suspended_this_bg = 1;
+                    diag_skip_note(dbid, dseq, DSK_SUSPENDED, drnd, delp, (int)live_prio);
+                    return 0;
+                }
+            } else {
+                if (jp_is_foreground(live_prio)) {
+                    diag_skip_note(dbid, dseq, DSK_NOT_CANDIDATE_BAND, drnd, delp, (int)live_prio);
+                    return 0;
+                }
+                if (jp_memstat_is_truly_frozen(live_state)) {
+                    st->suspended_this_bg = 1;
+                    diag_skip_note(dbid, dseq, "frozen", drnd, delp, (int)live_prio);
+                    return 0;
+                }
+            }
         }
     }
 
@@ -5180,9 +5255,10 @@ static int pulse_check_candidate(const pulse_rule_t *rule, pulse_app_state_t *st
         }
     }
 
-    /* 截止时间检查 (Place 1 入队前检查)：bg_start + 25 秒之前才能真正开始 (C2-T / D1-a) */
-    if (elapsed_sec >= PULSE_DEADLINE_BG_SEC) {
-        time_t deadline_mono = st->bg_start_mono + PULSE_DEADLINE_BG_SEC;
+    /* 截止时间检查 (Place 1 入队前检查)：bg_start + deadline_sec 之前才能真正开始 (C2-T / D1-a / v0.11.0) */
+    time_t deadline_sec = pulse_rule_deadline_sec(rule);
+    if (elapsed_sec >= deadline_sec) {
+        time_t deadline_mono = st->bg_start_mono + deadline_sec;
         int win_cooldown = (rule->n_min > 0 && st->last_pulse_mono > 0 &&
                             st->last_pulse_mono <= deadline_mono &&
                             (deadline_mono - st->last_pulse_mono) < (time_t)rule->n_min * 60);
@@ -5281,14 +5357,15 @@ static int pulse_revalidate_conditions(pid_t pid, const char *bid, uint64_t *out
         return 0;
     }
 
-    /* 截止时间检查 (Place 2 出队复核)：bg_start + 25 秒之前才能真正开始 (C2-T / D1-a) */
+    /* 截止时间检查 (Place 2 出队复核)：bg_start + deadline_sec 之前才能真正开始 (C2-T / D1-a / v0.11.0) */
     if (!st->in_bg || st->tracked_pid != pid || st->bg_start_mono <= 0) {
         diag_skip_note(dbid, dseq, DSK_BG_NOT_TRACKED, drnd, delp, -1);
         pthread_mutex_unlock(&s_pulse_mutex);
         return 0;
     }
+    time_t deadline_sec = pulse_rule_deadline_sec(&rule_snap);
     time_t elapsed_sec = now_mono - st->bg_start_mono;
-    if (elapsed_sec >= PULSE_DEADLINE_BG_SEC) {
+    if (elapsed_sec >= deadline_sec) {
         if (!st->pulse_late_this_bg) {
             st->pulse_late_this_bg = 1;
             JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", bid, (int)pid, (long)elapsed_sec, jp_locked_now());
@@ -5299,20 +5376,46 @@ static int pulse_revalidate_conditions(pid_t pid, const char *bid, uint64_t *out
     }
     pthread_mutex_unlock(&s_pulse_mutex);
 
-    /* v0.8.7: 出队/worker 启动前复核内核挂起态，防入队后瞬间挂起导致空转 60s */
+    /* v0.8.7 / v0.11.0: 出队/worker 启动前复核内核挂起态与真冻结/内存压力闸 */
     {
         int32_t live_prio = -1;
         uint32_t live_state = 0;
-        if (jp_read_current_entry(pid, &live_prio, &live_state) == 0 &&
-            (live_state & JP_MEMSTAT_SUSPENDED) != 0) {
-            pthread_mutex_lock(&s_pulse_mutex);
-            pulse_app_state_t *st_s = pulse_get_app_state(bid, today_str);
-            if (st_s && st_s->tracked_pid == pid) {
-                st_s->suspended_this_bg = 1;
+        if (jp_read_current_entry(pid, &live_prio, &live_state) == 0) {
+            if (!rule_snap.wake) {
+                if ((live_state & JP_MEMSTAT_SUSPENDED) != 0) {
+                    pthread_mutex_lock(&s_pulse_mutex);
+                    pulse_app_state_t *st_s = pulse_get_app_state(bid, today_str);
+                    if (st_s && st_s->tracked_pid == pid) {
+                        st_s->suspended_this_bg = 1;
+                    }
+                    pthread_mutex_unlock(&s_pulse_mutex);
+                    diag_skip_note(dbid, dseq, DSK_SUSPENDED, drnd, delp, (int)live_prio);
+                    return 0;
+                }
+            } else {
+                if (jp_is_foreground(live_prio)) {
+                    diag_skip_note(dbid, dseq, DSK_NOT_CANDIDATE_BAND, drnd, delp, (int)live_prio);
+                    return 0;
+                }
+                if (jp_memstat_is_truly_frozen(live_state)) {
+                    pthread_mutex_lock(&s_pulse_mutex);
+                    pulse_app_state_t *st_s = pulse_get_app_state(bid, today_str);
+                    if (st_s && st_s->tracked_pid == pid) {
+                        st_s->suspended_this_bg = 1;
+                    }
+                    pthread_mutex_unlock(&s_pulse_mutex);
+                    diag_skip_note(dbid, dseq, "frozen", drnd, delp, (int)live_prio);
+                    return 0;
+                }
+                if ((live_state & JP_MEMSTAT_SUSPENDED) != 0) {
+                    int plvl = 0, perr = 0;
+                    int prc = memp_read_level(&plvl, &perr);
+                    if (prc != 0 || plvl >= JP_VM_PRESSURE_CRITICAL) {
+                        diag_skip_note(dbid, dseq, "pressure_crit", drnd, delp, (int)live_prio);
+                        return 0;
+                    }
+                }
             }
-            pthread_mutex_unlock(&s_pulse_mutex);
-            diag_skip_note(dbid, dseq, DSK_SUSPENDED, drnd, delp, (int)live_prio);
-            return 0;
         }
     }
 
@@ -6553,10 +6656,28 @@ static pulse_drop_judge_t pulse_no_drop_judge(uint64_t fp0, uint64_t fp_final,
     return PD_VALID_DROP;
 }
 
+static inline useconds_t pulse_test_sleep_us(useconds_t def_us, int is_wake_tick) {
+#ifdef JP_RBS_WAKE_TEST_HOOKS
+    if (is_wake_tick && jp_rbs_test_wake_tick_us > 0) return (useconds_t)jp_rbs_test_wake_tick_us;
+    if (!is_wake_tick && jp_rbs_test_poll_step_us > 0) return (useconds_t)jp_rbs_test_poll_step_us;
+#else
+    (void)is_wake_tick;
+#endif
+    return def_us;
+}
+
 static void *pulse_worker_thread(void *arg) {
     struct timespec ts_wk_enter;
     clock_gettime(CLOCK_MONOTONIC, &ts_wk_enter);
     pulse_queue_entry_t *target = (pulse_queue_entry_t *)arg;
+    jp_rbs_wake_handle_t wake_handle;
+    memset(&wake_handle, 0, sizeof(wake_handle));
+    char wake_err[128] = {0};
+    int wake_used = 0;
+    int64_t wake_ms = 0;
+    struct timespec ts_wake_start = {0, 0};
+    pid_t done_pid = 0;
+    char done_bid[128] = {0};
     /* 复审 P3：判空失败也要走收尾——直接 return 会绕过 thread_done，
      * running 恒 1 使 spawn 守卫永久 defer（free(NULL) 安全） */
     if (!target) goto thread_done;
@@ -6564,6 +6685,8 @@ static void *pulse_worker_thread(void *arg) {
     pid_t pid = target->pid;
     const char *bid = target->bid;
     int was_locked = target->locked;
+    done_pid = pid;
+    rst_str_copy(done_bid, sizeof(done_bid), bid);
 
     /* DIAG2: worker 局部观测快照（纯内存，绝不写 pulse.state 磁盘结构） */
     int diag_bg_seq = -1, diag_round = 0, diag_band_in = -1;
@@ -6575,7 +6698,11 @@ static void *pulse_worker_thread(void *arg) {
     uint64_t diag_ovr_fp = 0;
     int fg_interrupted = 0;
 
-    /* 截止时间检查 (Place 3 worker 开头)：bg_start + 25 秒之前才能真正开始 (C2-T / D1-a) */
+    /* 截止时间检查 (Place 3 worker 开头)：先在锁外查规则算 deadline_sec，杜绝 s_rule_lock 与 s_pulse_mutex 嵌套 */
+    pulse_rule_t init_rule_snap;
+    int have_init_rule = pulse_find_rule(bid, &init_rule_snap);
+    time_t init_deadline_sec = pulse_rule_deadline_sec(have_init_rule ? &init_rule_snap : NULL);
+
     char today_str[16] = {0};
     pulse_get_local_date_str(today_str, sizeof(today_str));
 
@@ -6598,7 +6725,7 @@ static void *pulse_worker_thread(void *arg) {
     diag_gate_t_s = st_init->diag_gate_t_s;
     diag_bg_start_mono = st_init->bg_start_mono;
     time_t elapsed_start = now_mono - st_init->bg_start_mono;
-    if (elapsed_start >= PULSE_DEADLINE_BG_SEC) {
+    if (elapsed_start >= init_deadline_sec) {
         if (!st_init->pulse_late_this_bg) {
             st_init->pulse_late_this_bg = 1;
             JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", bid, (int)pid, (long)elapsed_start, jp_locked_now());
@@ -6648,14 +6775,6 @@ static void *pulse_worker_thread(void *arg) {
         goto thread_done;
     }
 
-    uint64_t fp0 = 0;
-    if (pulse_get_footprint_mb(pid, &fp0) != 0) {
-        JPLOG(JP_INFO, "RESTORE_REFUSED app=%s pid=%d reason=fp_unreadable", bid, (int)pid);
-        pulse_note_restore_failed(bid, pid, "fp_unreadable");
-        pulse_clear_state_file(pid);
-        goto thread_done;
-    }
-
     /* target_mb 作后台触发门槛，实际水位 L = ceil(fp0 / 0.85) 命中 XNU [80%,100%) 警告带 */
     pulse_rule_t pulse_rule_snap;
     uint64_t pulse_target_mb = 0;
@@ -6665,6 +6784,112 @@ static void *pulse_worker_thread(void *arg) {
     if (pulse_target_mb == 0) {
         /* 规则在 worker 期间被删除/关闭：不写任何水位，清理快照后收尾 */
         JPLOG(JP_INFO, "PULSE_RULE_GONE app=%s pid=%d", bid, (int)pid);
+        pulse_clear_state_file(pid);
+        goto thread_done;
+    }
+
+    /* v0.11.0: wake=1 按需零注入短时唤醒（已活跃 S=0 则免唤醒，真冻结 0x3 硬拒） */
+    if (pulse_rule_snap.wake) {
+        int32_t pre_band = -1;
+        uint32_t pre_state = 0;
+        if (jp_read_current_entry(pid, &pre_band, &pre_state) == 0) {
+            if (jp_is_foreground(pre_band)) {
+                pulse_clear_state_file(pid);
+                goto thread_done;
+            }
+            if (jp_memstat_is_truly_frozen(pre_state)) {
+                pthread_mutex_lock(&s_pulse_mutex);
+                pulse_app_state_t *st_frz = pulse_get_app_state(bid, today_str);
+                if (st_frz && st_frz->tracked_pid == pid) {
+                    st_frz->suspended_this_bg = 1;
+                }
+                pthread_mutex_unlock(&s_pulse_mutex);
+                pulse_clear_state_file(pid);
+                goto thread_done;
+            }
+            if ((pre_state & JP_MEMSTAT_SUSPENDED) != 0) {
+                int plvl = 0, perr = 0;
+                int prc = memp_read_level(&plvl, &perr);
+                if (prc != 0 || plvl >= JP_VM_PRESSURE_CRITICAL) {
+                    JPLOG(JP_INFO, "PULSE_WAKE_SKIP app=%s pid=%d reason=pressure level=%d",
+                          bid, (int)pid, (prc == 0) ? plvl : -1);
+                    pulse_clear_state_file(pid);
+                    goto thread_done;
+                }
+                if (jp_rbs_wake_acquire(pid, &wake_handle, wake_err, sizeof(wake_err)) != 0) {
+                    time_t wf_now = mono_now();
+                    int64_t prev_wf = atomic_load_explicit(&g_pulse_wake_fail_log_mono, memory_order_relaxed);
+                    if (prev_wf == 0 || (int64_t)wf_now - prev_wf >= 60LL) {
+                        atomic_store_explicit(&g_pulse_wake_fail_log_mono, (int64_t)wf_now, memory_order_relaxed);
+                        JPLOG(JP_WARN, "PULSE_WAKE_FAIL app=%s pid=%d err=%s",
+                              bid, (int)pid, wake_err[0] ? wake_err : "unknown");
+                    }
+                    pulse_clear_state_file(pid);
+                    goto thread_done;
+                }
+                clock_gettime(CLOCK_MONOTONIC, &ts_wake_start);
+
+                int unsusp_ok = 0;
+                int max_unsusp_steps = PULSE_WAKE_UNSUSP_TIMEOUT_MS / 100;
+                for (int wstep = 0; wstep <= max_unsusp_steps; wstep++) {
+                    if (wstep > 0) {
+                        usleep(pulse_test_sleep_us(100 * 1000, 0));
+                    }
+                    if (jp_pulse_stop_requested()) {
+                        (void)jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err));
+                        pulse_clear_state_file(pid);
+                        goto thread_done;
+                    }
+                    proc_identity_t w_ident;
+                    if (pulse_get_proc_identity(pid, &w_ident) != 0 ||
+                        !pulse_compare_proc_identity(&ident, &w_ident)) {
+                        (void)jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err));
+                        pulse_clear_state_file(pid);
+                        goto thread_done;
+                    }
+                    int32_t b_now = -1;
+                    uint32_t st_now = 0;
+                    if (jp_read_current_entry(pid, &b_now, &st_now) != 0) {
+                        (void)jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err));
+                        pulse_clear_state_file(pid);
+                        goto thread_done;
+                    }
+                    if (jp_is_foreground(b_now)) {
+                        (void)jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err));
+                        pulse_clear_state_file(pid);
+                        goto thread_done;
+                    }
+                    if (jp_memstat_is_truly_frozen(st_now)) {
+                        pthread_mutex_lock(&s_pulse_mutex);
+                        pulse_app_state_t *st_frz = pulse_get_app_state(bid, today_str);
+                        if (st_frz && st_frz->tracked_pid == pid) {
+                            st_frz->suspended_this_bg = 1;
+                        }
+                        pthread_mutex_unlock(&s_pulse_mutex);
+                        (void)jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err));
+                        pulse_clear_state_file(pid);
+                        goto thread_done;
+                    }
+                    if ((st_now & JP_MEMSTAT_SUSPENDED) == 0) {
+                        unsusp_ok = 1;
+                        break;
+                    }
+                }
+                if (!unsusp_ok) {
+                    JPLOG(JP_WARN, "PULSE_WAKE_TIMEOUT app=%s pid=%d", bid, (int)pid);
+                    (void)jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err));
+                    pulse_clear_state_file(pid);
+                    goto thread_done;
+                }
+                wake_used = 1;
+            }
+        }
+    }
+
+    uint64_t fp0 = 0;
+    if (pulse_get_footprint_mb(pid, &fp0) != 0) {
+        JPLOG(JP_INFO, "RESTORE_REFUSED app=%s pid=%d reason=fp_unreadable", bid, (int)pid);
+        pulse_note_restore_failed(bid, pid, "fp_unreadable");
         pulse_clear_state_file(pid);
         goto thread_done;
     }
@@ -6745,8 +6970,13 @@ static void *pulse_worker_thread(void *arg) {
         goto thread_done;
     }
 
-    JPLOG(JP_INFO, "PULSE_ARMED pid=%d fp=%llu L=%llu window=60s",
-          pid, (unsigned long long)fp0, (unsigned long long)L);
+    if (wake_used) {
+        JPLOG(JP_INFO, "PULSE_ARMED pid=%d fp=%llu L=%llu window=10s wake=1",
+              pid, (unsigned long long)fp0, (unsigned long long)L);
+    } else {
+        JPLOG(JP_INFO, "PULSE_ARMED pid=%d fp=%llu L=%llu window=60s",
+              pid, (unsigned long long)fp0, (unsigned long long)L);
+    }
     /* DIAG2: arm_t 相对本段 bg_start_mono 的非负秒（未 arm 保持 -1=NA） */
     if (diag_bg_start_mono > 0 && now_mono >= diag_bg_start_mono) {
         diag_arm_t_s = (int)(now_mono - diag_bg_start_mono);
@@ -6780,8 +7010,351 @@ static void *pulse_worker_thread(void *arg) {
     struct timespec ts_arm;
     clock_gettime(CLOCK_MONOTONIC, &ts_arm);
 
-    for (int sec = 1; sec <= 60; sec++) {
-        usleep(1000 * 1000);
+    if (wake_used) {
+        uint64_t best_fp = fp0;
+        int64_t last_drop_ms = 0;
+        int seen_sig_drop = 0;
+        int max_ticks = PULSE_WAKE_WINDOW_MAX_MS / PULSE_WAKE_POLL_STEP_MS;
+        for (int tick = 1; tick <= max_ticks; tick++) {
+            usleep(pulse_test_sleep_us(PULSE_WAKE_POLL_STEP_MS * 1000, 1));
+            struct timespec ts_loop;
+            clock_gettime(CLOCK_MONOTONIC, &ts_loop);
+            int64_t elapsed_ms = (int64_t)tick * (int64_t)PULSE_WAKE_POLL_STEP_MS;
+#ifdef JP_RBS_WAKE_TEST_HOOKS
+            if (jp_rbs_test_wake_tick_us <= 0)
+#endif
+            {
+                int64_t real_ms = jp_timespec_diff_ms(&ts_arm, &ts_loop);
+                if (real_ms > elapsed_ms) elapsed_ms = real_ms;
+            }
+            int real_sec = (int)((elapsed_ms + 999LL) / 1000LL);
+            if (real_sec < 1) real_sec = 1;
+            if (jp_locked_now()) was_locked = 1;
+
+            if (jp_pulse_stop_requested()) {
+                end_reason = "WINDOW_END";
+                should_restore = 1;
+                break;
+            }
+
+            proc_identity_t loop_ident;
+            if (pulse_get_proc_identity(pid, &loop_ident) != 0) {
+                struct proc_bsdinfo bi;
+                if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) != sizeof(bi)) {
+                    JPLOG(JP_INFO, "PULSE_GONE app=%s pid=%d", bid, (int)pid);
+                    if (wake_handle.acquired) {
+                        struct timespec ts_wake_end;
+                        clock_gettime(CLOCK_MONOTONIC, &ts_wake_end);
+                        wake_ms = jp_timespec_diff_ms(&ts_wake_start, &ts_wake_end);
+                        if (wake_ms < 0) wake_ms = 0;
+                        if (jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err)) != 0) {
+                            JPLOG(JP_WARN, "PULSE_WAKE_INV_FAIL app=%s pid=%d err=%s",
+                                  bid, (int)pid, wake_err[0] ? wake_err : "unknown");
+                        }
+                    }
+                    end_reason = "GONE";
+                    should_restore = 0;
+                    break;
+                }
+                JPLOG(JP_WARN, "PULSE_ID_UNKNOWN pid=%d t=%d", (int)pid, real_sec);
+                end_reason = "ABORT";
+                should_restore = 1;
+                break;
+            } else if (!pulse_compare_proc_identity(&ident, &loop_ident)) {
+                memorystatus_memlimit_properties_t cur_p;
+                int cur_inact = -1, cur_inact_attr = 0;
+                if (pulse_get_memlimit_props(pid, &cur_p) == 0) {
+                    cur_inact = cur_p.memlimit_inactive;
+                    cur_inact_attr = cur_p.memlimit_inactive_attr;
+                }
+                JPLOG(JP_INFO, "PID_REUSED app=%s pid=%d inactive=%d/0x%x",
+                      bid, (int)pid, cur_inact, cur_inact_attr);
+                if (wake_handle.acquired) {
+                    struct timespec ts_wake_end;
+                    clock_gettime(CLOCK_MONOTONIC, &ts_wake_end);
+                    wake_ms = jp_timespec_diff_ms(&ts_wake_start, &ts_wake_end);
+                    if (wake_ms < 0) wake_ms = 0;
+                    if (jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err)) != 0) {
+                        JPLOG(JP_WARN, "PULSE_WAKE_INV_FAIL app=%s pid=%d err=%s",
+                              bid, (int)pid, wake_err[0] ? wake_err : "unknown");
+                    }
+                }
+                end_reason = "PID_REUSED";
+                should_restore = 0;
+                break;
+            }
+
+            int32_t cur_band = -1;
+            uint32_t cur_state = 0;
+            if (jp_read_current_entry(pid, &cur_band, &cur_state) == 0) {
+                if (jp_is_foreground(cur_band)) {
+                    fg_interrupted = 1;
+                    end_reason = "ABORT_FG";
+                    t_reach = real_sec;
+                    should_restore = 1;
+                    break;
+                }
+                if (jp_memstat_is_truly_frozen(cur_state)) {
+                    end_reason = "ABORT";
+                    t_reach = real_sec;
+                    should_restore = 1;
+                    break;
+                }
+            }
+
+            uint64_t cur_fp = 0;
+            int rerr = pulse_get_footprint_mb(pid, &cur_fp);
+            if (rerr != 0) {
+                struct proc_bsdinfo bi;
+                if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) != sizeof(bi)) {
+                    JPLOG(JP_INFO, "PULSE_GONE app=%s pid=%d", bid, (int)pid);
+                    if (wake_handle.acquired) {
+                        struct timespec ts_wake_end;
+                        clock_gettime(CLOCK_MONOTONIC, &ts_wake_end);
+                        wake_ms = jp_timespec_diff_ms(&ts_wake_start, &ts_wake_end);
+                        if (wake_ms < 0) wake_ms = 0;
+                        if (jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err)) != 0) {
+                            JPLOG(JP_WARN, "PULSE_WAKE_INV_FAIL app=%s pid=%d err=%s",
+                                  bid, (int)pid, wake_err[0] ? wake_err : "unknown");
+                        }
+                    }
+                    end_reason = "GONE";
+                    should_restore = 0;
+                    break;
+                }
+                JPLOG(JP_WARN, "PULSE_FP_FAIL pid=%d t=%d", (int)pid, real_sec);
+                end_reason = "ABORT";
+                t_reach = real_sec;
+                should_restore = 1;
+                break;
+            }
+
+            last_fp = cur_fp;
+            last_sec = real_sec;
+            if (cur_fp < best_fp) {
+                best_fp = cur_fp;
+                last_drop_ms = elapsed_ms;
+            }
+            if (fp0 >= best_fp + (uint64_t)PULSE_WAKE_STABLE_MIN_DROP) {
+                seen_sig_drop = 1;
+            }
+            if (!has_fp1 && elapsed_ms >= 1000LL) { fp1 = cur_fp; has_fp1 = 1; }
+
+            memorystatus_memlimit_properties_t loop_props;
+            memset(&loop_props, 0, sizeof(loop_props));
+            int loop_err = pulse_get_memlimit_props(pid, &loop_props);
+            int loop_props_ok = (loop_err == 0);
+            int reasserted_this_tick = 0;
+            if (!loop_props_ok) {
+                if (loop_err == ESRCH) {
+                    JPLOG(JP_INFO, "PULSE_GONE app=%s pid=%d", bid, (int)pid);
+                    if (wake_handle.acquired) {
+                        struct timespec ts_wake_end;
+                        clock_gettime(CLOCK_MONOTONIC, &ts_wake_end);
+                        wake_ms = jp_timespec_diff_ms(&ts_wake_start, &ts_wake_end);
+                        if (wake_ms < 0) wake_ms = 0;
+                        if (jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err)) != 0) {
+                            JPLOG(JP_WARN, "PULSE_WAKE_INV_FAIL app=%s pid=%d err=%s",
+                                  bid, (int)pid, wake_err[0] ? wake_err : "unknown");
+                        }
+                    }
+                    end_reason = "GONE";
+                    should_restore = 0;
+                    break;
+                }
+                if (loop_err == EPERM && !eperm_warned) {
+                    eperm_warned = 1;
+                    JPLOG(JP_WARN, "PULSE_MEMLIMIT_EPERM app=%s pid=%d err=%d", bid, (int)pid, loop_err);
+                }
+                ovr_read_fail++;
+            } else if (loop_props.memlimit_inactive != expected_inactive) {
+                ovr_t = real_sec;
+                ovr_val = loop_props.memlimit_inactive;
+                ovr_attr = loop_props.memlimit_inactive_attr;
+                fp_ovr = cur_fp;
+
+                int32_t band = -1;
+                uint32_t live_state = 0;
+                int entry_ok = (jp_read_current_entry(pid, &band, &live_state) == 0);
+                int band_ok = entry_ok;
+                if (!band_ok) {
+                    band_ok = (pulse_get_cur_priority(pid, &band) == 0);
+                }
+
+                JPLOG(JP_INFO, "PULSE_OVERRIDE app=%s pid=%d t=%d inactive=%d/0x%x fp=%llu band=%d",
+                      bid, (int)pid, ovr_t, ovr_val, ovr_attr,
+                      (unsigned long long)fp_ovr, (int)band);
+                diag_ovr_seen = 1;
+                diag_ovr_t = ovr_t;
+                diag_ovr_val = ovr_val;
+                diag_ovr_attr = (int)ovr_attr;
+                diag_ovr_fp = fp_ovr;
+                diag_ovr_band = (int)band;
+                diag_reassert_ok = 0;
+
+                if (band_ok && jp_is_foreground(band)) {
+                    fg_interrupted = 1;
+                    end_reason = "ABORT_FG";
+                    should_restore = 0;
+                    break;
+                }
+                if (cur_fp <= pulse_target_mb) {
+                    JPLOG(JP_INFO, "TARGET_REACHED fp=%llu <= target=%llu",
+                          (unsigned long long)cur_fp, (unsigned long long)pulse_target_mb);
+                    end_reason = "TARGET_REACHED";
+                    t_reach = real_sec;
+                    should_restore = 0;
+                    break;
+                }
+                pulse_rule_t rule_snap;
+                int have_rule = pulse_find_rule(bid, &rule_snap);
+                uint64_t target_mb = have_rule ? (uint64_t)rule_snap.target_mb : 0;
+                int is_suspended = (!entry_ok || (live_state & JP_MEMSTAT_SUSPENDED) != 0);
+                if (have_rule && rule_snap.enabled &&
+                    reassert_count < PULSE_REASSERT_MAX_COUNT &&
+                    !is_suspended &&
+                    band_ok &&
+                    jp_is_candidate(band) &&
+                    fp_ovr > target_mb) {
+                    reassert_count++;
+                    proc_identity_t check_reassert_ident;
+                    int reassert_ok = 0;
+                    uint64_t r_L = escalated ? calc_pulse_limit_stage2(fp_ovr) : calc_pulse_limit(fp_ovr);
+                    uint64_t r_guard = calc_hard_guard_limit(fp_ovr);
+                    if (r_L < r_guard) r_L = r_guard;
+                    if (loop_props.memlimit_active > 0 && r_L > (uint64_t)loop_props.memlimit_active) {
+                        r_L = (uint64_t)loop_props.memlimit_active;
+                    }
+                    if (fp_ovr * 100 < (uint64_t)PULSE_GUARD_PCT * r_L &&
+                        pulse_get_proc_identity(pid, &check_reassert_ident) == 0 &&
+                        pulse_compare_proc_identity(&ident, &check_reassert_ident)) {
+                        memorystatus_memlimit_properties_t r_props = loop_props;
+                        r_props.memlimit_inactive = (int32_t)r_L;
+                        r_props.memlimit_inactive_attr &= ~MEMORYSTATUS_MEMLIMIT_ATTR_FATAL;
+                        if (pulse_set_memlimit_props(pid, &r_props) == 0) {
+                            memorystatus_memlimit_properties_t rb;
+                            if (pulse_get_memlimit_props(pid, &rb) == 0) {
+                                int rb_act_fatal = (rb.memlimit_active_attr & MEMORYSTATUS_MEMLIMIT_ATTR_FATAL) ? 1 : 0;
+                                int exp_act_fatal = (r_props.memlimit_active_attr & MEMORYSTATUS_MEMLIMIT_ATTR_FATAL) ? 1 : 0;
+                                int rb_inact_fatal = (rb.memlimit_inactive_attr & MEMORYSTATUS_MEMLIMIT_ATTR_FATAL) ? 1 : 0;
+                                if (rb.memlimit_active == r_props.memlimit_active &&
+                                    rb_act_fatal == exp_act_fatal &&
+                                    rb.memlimit_inactive == (int32_t)r_L &&
+                                    rb_inact_fatal == 0) {
+                                    reassert_ok = 1;
+                                }
+                            }
+                        }
+                    }
+                    JPLOG(JP_INFO, "PULSE_REASSERT ok=%d t=%d n=%d", reassert_ok, real_sec, reassert_count);
+                    diag_reassert_ok = reassert_ok;
+                    if (reassert_ok) {
+                        reasserted_this_tick = 1;
+                        reassert_val = 1;
+                        L = r_L;
+                        expected_inactive = (int32_t)r_L;
+                        if (ovr_val != state.orig_inactive || ovr_attr != state.orig_inactive_attr) {
+                            state.orig_inactive = ovr_val;
+                            state.orig_inactive_attr = ovr_attr;
+                            pulse_save_state_file(&state);
+                        }
+                    } else {
+                        reassert_val = 0;
+                        end_reason = "OVERRIDDEN";
+                        should_restore = 0;
+                        break;
+                    }
+                } else {
+                    end_reason = "OVERRIDDEN";
+                    should_restore = 0;
+                    break;
+                }
+            }
+
+            if (cur_fp * 100 >= (uint64_t)PULSE_GUARD_PCT * L) {
+                JPLOG(JP_INFO, "ABORT guard95 fp=%llu L=%llu",
+                      (unsigned long long)cur_fp, (unsigned long long)L);
+                end_reason = "ABORT";
+                t_reach = real_sec;
+                should_restore = 1;
+                break;
+            }
+
+            if (cur_fp <= pulse_target_mb) {
+                JPLOG(JP_INFO, "TARGET_REACHED fp=%llu <= target=%llu",
+                      (unsigned long long)cur_fp, (unsigned long long)pulse_target_mb);
+                end_reason = "TARGET_REACHED";
+                t_reach = real_sec;
+                should_restore = 1;
+                break;
+            }
+
+            if (seen_sig_drop && (elapsed_ms - last_drop_ms) >= (int64_t)PULSE_WAKE_STABLE_FLAT_MS) {
+                end_reason = "WAKE_STABLE";
+                t_reach = real_sec;
+                should_restore = 1;
+                break;
+            }
+
+            if (!escalated && escalate_attempts < 3 && loop_props_ok && !reasserted_this_tick &&
+                !seen_sig_drop && elapsed_ms >= (int64_t)PULSE_WAKE_ESCALATE_MS &&
+                ((int64_t)fp0 - (int64_t)cur_fp <= 5)) {
+                int32_t wesc_band = -1;
+                uint32_t wesc_state = 0;
+                int wesc_entry_ok = (jp_read_current_entry(pid, &wesc_band, &wesc_state) == 0);
+                if (wesc_entry_ok && jp_is_candidate(wesc_band) &&
+                    !jp_memstat_is_truly_frozen(wesc_state)) {
+                    uint64_t L2 = calc_pulse_limit_stage2(cur_fp);
+                    if (loop_props.memlimit_active > 0 && L2 > (uint64_t)loop_props.memlimit_active) {
+                        L2 = (uint64_t)loop_props.memlimit_active;
+                    }
+                    if (L2 < L && cur_fp * 100 < (uint64_t)PULSE_GUARD_PCT * L2) {
+                        proc_identity_t wake_esc_ident;
+                        escalate_attempts++;
+                        if (pulse_get_proc_identity(pid, &wake_esc_ident) == 0 &&
+                            pulse_compare_proc_identity(&ident, &wake_esc_ident)) {
+                            memorystatus_memlimit_properties_t wake_esc_props = loop_props;
+                            wake_esc_props.memlimit_inactive = (int32_t)L2;
+                            wake_esc_props.memlimit_inactive_attr &= ~MEMORYSTATUS_MEMLIMIT_ATTR_FATAL;
+                            if (pulse_set_memlimit_props(pid, &wake_esc_props) == 0) {
+                                memorystatus_memlimit_properties_t wake_rb2;
+                                if (pulse_get_memlimit_props(pid, &wake_rb2) == 0) {
+                                    int rb2_af = (wake_rb2.memlimit_active_attr & MEMORYSTATUS_MEMLIMIT_ATTR_FATAL) ? 1 : 0;
+                                    int exp2_af = (wake_esc_props.memlimit_active_attr & MEMORYSTATUS_MEMLIMIT_ATTR_FATAL) ? 1 : 0;
+                                    int rb2_if = (wake_rb2.memlimit_inactive_attr & MEMORYSTATUS_MEMLIMIT_ATTR_FATAL) ? 1 : 0;
+                                    if (wake_rb2.memlimit_active == wake_esc_props.memlimit_active &&
+                                        rb2_af == exp2_af &&
+                                        wake_rb2.memlimit_inactive == (int32_t)L2 &&
+                                        rb2_if == 0) {
+                                        escalated = 1;
+                                        L = L2;
+                                        expected_inactive = (int32_t)L2;
+                                        JPLOG(JP_INFO, "PULSE_ESCALATE app=%s pid=%d t=%d fp=%llu L=%llu",
+                                              bid, (int)pid, real_sec,
+                                              (unsigned long long)cur_fp, (unsigned long long)L2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!seen_sig_drop && elapsed_ms >= (int64_t)PULSE_WAKE_NODROP_EARLY_MS &&
+                ((int64_t)fp0 - (int64_t)cur_fp <= 5)) {
+                end_reason = "WINDOW_END";
+                should_restore = 1;
+                break;
+            }
+
+            if (tick == max_ticks || elapsed_ms >= (int64_t)PULSE_WAKE_WINDOW_MAX_MS) {
+                end_reason = "WINDOW_END";
+                should_restore = 1;
+                break;
+            }
+        }
+    } else for (int sec = 1; sec <= 60; sec++) {
+        usleep(pulse_test_sleep_us(1000 * 1000, 0));
         struct timespec ts_loop;
         clock_gettime(CLOCK_MONOTONIC, &ts_loop);
         int real_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&ts_arm, &ts_loop), sec);
@@ -7086,7 +7659,8 @@ static void *pulse_worker_thread(void *arg) {
         cpu_ms = pulse_calc_cpu_ms(cpu_start, cpu_end);
         cpu_calc_ok = 1;
     }
-    if (strcmp(end_reason, "GONE") != 0 && strcmp(end_reason, "PID_REUSED") != 0) {
+    if (strcmp(end_reason, "GONE") != 0 && strcmp(end_reason, "PID_REUSED") != 0 &&
+        strcmp(end_reason, "ABORT_FG") != 0) {
         if (!cpu_calc_ok) {
             end_reason = "CPU_FAIL";
         } else if (cpu_ms == 0) {
@@ -7119,7 +7693,9 @@ static void *pulse_worker_thread(void *arg) {
             diag_ovr_fp = fp_ovr;
             diag_ovr_band = (int)band;
             diag_reassert_ok = 0;
-            if (cpu_calc_ok && cpu_ms == 0) {
+            if (strcmp(end_reason, "ABORT_FG") == 0) {
+                fg_interrupted = 1;
+            } else if (cpu_calc_ok && cpu_ms == 0) {
                 end_reason = "SUSPENDED";
             } else {
                 if (jp_is_foreground(diag_ovr_band)) fg_interrupted = 1;
@@ -7140,6 +7716,20 @@ static void *pulse_worker_thread(void *arg) {
             snprintf(restore_verdict_str, sizeof(restore_verdict_str), "OVERRIDDEN");
         } else if (strcmp(end_reason, "SUSPENDED") == 0) {
             snprintf(restore_verdict_str, sizeof(restore_verdict_str), "SUSPENDED");
+        } else if (strcmp(end_reason, "ABORT_FG") == 0) {
+            snprintf(restore_verdict_str, sizeof(restore_verdict_str), "ABORT_FG");
+        }
+    }
+
+    /* v0.11.0 铁律顺序 ②：恢复 memlimit 后、进入 post-restore 存活观察前立即同步释放 RBS 断言 */
+    if (wake_handle.acquired) {
+        struct timespec ts_wake_end;
+        clock_gettime(CLOCK_MONOTONIC, &ts_wake_end);
+        wake_ms = jp_timespec_diff_ms(&ts_wake_start, &ts_wake_end);
+        if (wake_ms < 0) wake_ms = 0;
+        if (jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err)) != 0) {
+            JPLOG(JP_WARN, "PULSE_WAKE_INV_FAIL app=%s pid=%d err=%s",
+                  bid, (int)pid, wake_err[0] ? wake_err : "unknown");
         }
     }
 
@@ -7148,11 +7738,12 @@ static void *pulse_worker_thread(void *arg) {
     struct timespec ts_post_start;
     clock_gettime(CLOCK_MONOTONIC, &ts_post_start);
 
-    /* 提前结束 (TARGET_REACHED 或 ABORT) 时，restore 完成后继续只读采样到 60 秒 (C2-4 / Q4) */
-    if ((strcmp(end_reason, "TARGET_REACHED") == 0 || strcmp(end_reason, "ABORT") == 0) &&
+    /* 提前结束 (TARGET_REACHED 或 ABORT) 时，restore 完成后继续只读采样到 60 秒 (C2-4 / Q4；仅 wake=0) */
+    if (!wake_used &&
+        (strcmp(end_reason, "TARGET_REACHED") == 0 || strcmp(end_reason, "ABORT") == 0) &&
         t_reach > 0 && t_reach < 60 && !jp_pulse_stop_requested()) {
         for (int sec = t_reach + 1; sec <= 60; sec++) {
-            usleep(1000 * 1000);
+            usleep(pulse_test_sleep_us(1000 * 1000, 0));
             struct timespec ts_post_now;
             clock_gettime(CLOCK_MONOTONIC, &ts_post_now);
             int real_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&ts_arm, &ts_post_now), sec);
@@ -7197,11 +7788,14 @@ static void *pulse_worker_thread(void *arg) {
         }
     }
 
-    /* restore 之后 10 秒内监控进程存活 (C2-6 熔断) */
-    if (should_restore && strcmp(end_reason, "GONE") != 0 && !gone_post_restore && !jp_pulse_stop_requested()) {
+    /* restore 之后 10 秒内监控进程存活 (C2-6 熔断)；wake ABORT_FG 跳过 10s 等待 */
+    if (should_restore && strcmp(end_reason, "GONE") != 0 &&
+        strcmp(end_reason, "PID_REUSED") != 0 &&
+        !(wake_used && strcmp(end_reason, "ABORT_FG") == 0) &&
+        !gone_post_restore && !jp_pulse_stop_requested()) {
         for (int psec = elapsed_post_restore; psec < 10; psec++) {
             if (jp_pulse_stop_requested()) break;
-            usleep(1000 * 1000);
+            usleep(pulse_test_sleep_us(1000 * 1000, 0));
             struct timespec ts_chk_now;
             clock_gettime(CLOCK_MONOTONIC, &ts_chk_now);
             int post_sec = pulse_elapsed_sec_from_ms(jp_timespec_diff_ms(&ts_post_start, &ts_chk_now), psec + 1);
@@ -7211,6 +7805,12 @@ static void *pulse_worker_thread(void *arg) {
                 struct proc_bsdinfo bi;
                 if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) != sizeof(bi)) {
                     gone_post_restore = 1;
+                    break;
+                }
+            }
+            if (wake_used) {
+                int32_t post_prio = -1;
+                if (pulse_get_cur_priority(pid, &post_prio) == 0 && jp_is_foreground(post_prio)) {
                     break;
                 }
             }
@@ -7254,7 +7854,11 @@ static void *pulse_worker_thread(void *arg) {
 
     if (jp_locked_now()) was_locked = 1;
 
-    /* DIAG2: off 保留 v=1 行逐字不变；basic 及以上改写 v=2（v=1 不再重复输出） */
+    /* DIAG2: off 保留 v=1 行逐字不变；basic 及以上改写 v=2；wake=1 仅在末尾追加 wake=1 wake_ms=%lld */
+    char wake_tail[48] = {0};
+    if (wake_used) {
+        snprintf(wake_tail, sizeof(wake_tail), " wake=1 wake_ms=%lld", (long long)wake_ms);
+    }
     int cur_diag_lv = diag_level_now();
     if (cur_diag_lv >= DIAG_BASIC) {
         char s_first[16], s_gate[16], s_arm[16], s_band[16];
@@ -7263,16 +7867,16 @@ static void *pulse_worker_thread(void *arg) {
         diag_sec_str(s_arm, sizeof(s_arm), (time_t)diag_arm_t_s);
         diag_sec_str(s_band, sizeof(s_band), (diag_band_in >= 0) ? (time_t)diag_band_in : (time_t)-1);
         DIAGLOG(DIAG_BASIC,
-                "DIAG event=PULSE v=2 bid=%s round=%d band_in=%s bg_lag=%s bg_lag_max=%s first_observe=%s gate_t=%s arm_t=%s L=%llu t_reach=%s cpu_ms=%s end=%s restore=%s diag_dropped=%d diag_latch=%d diag_budget=%d",
+                "DIAG event=PULSE v=2 bid=%s round=%d band_in=%s bg_lag=%s bg_lag_max=%s first_observe=%s gate_t=%s arm_t=%s L=%llu t_reach=%s cpu_ms=%s end=%s restore=%s diag_dropped=%d diag_latch=%d diag_budget=%d%s",
                 bid, diag_round, s_band, bg_lag_str, bg_lag_max_str, s_first, s_gate, s_arm,
                 (unsigned long long)L, t_reach_str, cpu_ms_str, end_reason,
-                restore_verdict_str, diag_dropped_now(), diag_latch_now(), diag_budget_now());
+                restore_verdict_str, diag_dropped_now(), diag_latch_now(), diag_budget_now(), wake_tail);
     } else {
-        JPLOG(JP_INFO, "PULSE app=%s pid=%d fp0=%llu L=%llu t_reach=%s fp15=%s fp30=%s fp60=%s cpu_ms=%s end=%s restore=%s bg_lag=%s locked=%d ovr_t=%s fp_ovr=%s reassert=%s ovr_rf=%d",
+        JPLOG(JP_INFO, "PULSE app=%s pid=%d fp0=%llu L=%llu t_reach=%s fp15=%s fp30=%s fp60=%s cpu_ms=%s end=%s restore=%s bg_lag=%s locked=%d ovr_t=%s fp_ovr=%s reassert=%s ovr_rf=%d%s",
               bid, (int)pid, (unsigned long long)fp0, (unsigned long long)L,
               t_reach_str, fp15_str, fp30_str, fp60_str, cpu_ms_str, end_reason, restore_verdict_str,
               bg_lag_str, was_locked,
-              ovr_t_str, fp_ovr_str, reassert_str, ovr_read_fail);
+              ovr_t_str, fp_ovr_str, reassert_str, ovr_read_fail, wake_tail);
     }
 
     /* DIAG2: full 级 PLS_OVERRIDE / PLS_STAGE / PLS_SAMPLE 在 worker 收尾一次性
@@ -7303,16 +7907,20 @@ static void *pulse_worker_thread(void *arg) {
                 bid, s_fp1, s_fp15, s_fp30, s_fp60, cpu_ms_str, bid, diag_dropped_now(), diag_latch_now(), diag_budget_now());
     }
 
-    /* 计次与状态更新 (M6: 持锁保护) */
+    /* 计次与状态更新 (M6: 持锁保护；P3-2: ABORT_FG 不耗配额与 n_min 冷却) */
+    int is_abort_fg = (strcmp(end_reason, "ABORT_FG") == 0 && fg_interrupted);
     pulse_get_local_date_str(today_str, sizeof(today_str));
     pthread_mutex_lock(&s_pulse_mutex);
     pulse_app_state_t *st = pulse_get_app_state(bid, today_str);
     if (st) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        st->last_pulse_mono = ts.tv_sec;
-        st->day_count++;
-        int fg_ovr = (strcmp(end_reason, "OVERRIDDEN") == 0 && fg_interrupted);
+        if (!is_abort_fg) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            st->last_pulse_mono = ts.tv_sec;
+            st->day_count++;
+        }
+        int fg_ovr = ((strcmp(end_reason, "OVERRIDDEN") == 0 ||
+                       strcmp(end_reason, "ABORT_FG") == 0) && fg_interrupted);
         int short_sys_ovr = (strcmp(end_reason, "OVERRIDDEN") == 0 && ovr_t > 0 && ovr_t < PULSE_MIN_EFFECTIVE_SEC);
         if (strcmp(end_reason, "SUSPENDED") != 0 && strcmp(end_reason, "CPU_FAIL") != 0 && !fg_ovr) {
             st->total_pulses++;
@@ -7379,10 +7987,19 @@ static void *pulse_worker_thread(void *arg) {
             /* PD_NEAR_TARGET: 中性，no_drop_pulses 与 unresponsive 都不动 */
         }
     }
-    g_pulse_global_today_count++;
+    if (!is_abort_fg) {
+        g_pulse_global_today_count++;
+    }
     pthread_mutex_unlock(&s_pulse_mutex);
 
 thread_done:
+    /* v0.11.0 兜底释放 RBS 断言与等待期 pulse_wake_nofreeze（须在 running=0 之前完成） */
+    if (wake_handle.acquired) {
+        (void)jp_rbs_wake_invalidate(&wake_handle, wake_err, sizeof(wake_err));
+    }
+    if (done_pid > 0 && done_bid[0] != '\0') {
+        pulse_wake_nofreeze_restore_bid_pid(done_bid, done_pid, "pulse_done");
+    }
     /* H1: 先清逻辑态，最后清 running；running=0(release) 是 worker 完成的
      * 唯一权威信号，此后本线程不再写任何共享 pulse 状态 */
     {
@@ -7426,7 +8043,11 @@ static void *pulse_ctrl_worker_thread(void *arg) {
     int was_locked = carg->locked;
     free(carg);
 
-    /* 截止时间检查 (对照组同等截止时间：bg_start + 25 秒之前才能开始采样) (C2-T / D1-a) */
+    /* 截止时间检查 (对照组同等截止时间：先锁外读规则算 deadline_sec，杜绝嵌套持锁) */
+    pulse_rule_t ctrl_rule_snap;
+    int have_ctrl_rule = pulse_find_rule(bid, &ctrl_rule_snap);
+    time_t ctrl_deadline_sec = pulse_rule_deadline_sec(have_ctrl_rule ? &ctrl_rule_snap : NULL);
+
     char today_str[16] = {0};
     pulse_get_local_date_str(today_str, sizeof(today_str));
 
@@ -7442,7 +8063,7 @@ static void *pulse_ctrl_worker_thread(void *arg) {
         goto ctrl_done;
     }
     time_t elapsed_ctrl = now_mono - st_ctrl_chk->bg_start_mono;
-    if (elapsed_ctrl >= PULSE_DEADLINE_BG_SEC) {
+    if (elapsed_ctrl >= ctrl_deadline_sec) {
         if (!st_ctrl_chk->pulse_late_this_bg) {
             st_ctrl_chk->pulse_late_this_bg = 1;
             JPLOG(JP_INFO, "PULSE_LATE app=%s pid=%d elapsed=%ld locked=%d", bid, (int)pid, (long)elapsed_ctrl, jp_locked_now());
@@ -7694,7 +8315,20 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
         }
     }
 
-    /* 2. 状态推进与候选 App 入队 (持锁保护共享状态) */
+    /* 2. 状态推进与候选 App 入队 (持锁保护共享状态)；v0.11.0 收集等待期 nofreeze 动作到局部数组、锁外执行 */
+    typedef struct {
+        int         action; /* 1=apply, 2=restore_bid, 3=restore_bid_pid */
+        char        bid[128];
+        pid_t       pid;
+        int32_t     band;
+        uint32_t    state;
+        int32_t     target_mb;
+        const char *reason;
+    } pulse_wake_nf_op_t;
+    pulse_wake_nf_op_t wake_nf_ops[PULSE_MAX_RULES * 2];
+    int nwake_nf_ops = 0;
+    time_t now_wall = time(NULL);
+
     pthread_mutex_lock(&s_pulse_mutex);
     for (int i = 0; i < g_npulse_rules; i++) {
         pulse_rule_t *rule = &g_pulse_rules[i];
@@ -7706,6 +8340,13 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
          * pulse_check_candidate 的 !enabled 防御与 worker 出队重检均保留，
          * 已入队的历史条目仍会被拦下；持锁位置不变（s_pulse_mutex）。 */
         if (!rule->enabled) {
+            if (nwake_nf_ops < PULSE_MAX_RULES * 2) {
+                wake_nf_ops[nwake_nf_ops].action = 2;
+                rst_str_copy(wake_nf_ops[nwake_nf_ops].bid, sizeof(wake_nf_ops[nwake_nf_ops].bid), rule->bid);
+                wake_nf_ops[nwake_nf_ops].pid = 0;
+                wake_nf_ops[nwake_nf_ops].reason = "rule_off";
+                nwake_nf_ops++;
+            }
             pulse_set_tracked_pid(st, 0);
             st->in_bg = 0;
             st->bg_start_mono = 0;
@@ -7729,17 +8370,26 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
         /* 在 s_app_procs 中查找该 rule 的运行进程 */
         pid_t main_pid = 0;
         int32_t main_cur = -1;
+        uint32_t main_state = 0;
         const char *main_path = NULL;
         for (int j = 0; j < s_napp_procs; j++) {
             if (strcmp(s_app_procs[j].bid, rule->bid) == 0) {
                 main_pid = s_app_procs[j].pid;
                 main_cur = s_app_procs[j].priority;
+                main_state = s_app_procs[j].state;
                 main_path = s_app_procs[j].path;
                 break;
             }
         }
 
         if (main_pid <= 0) {
+            if (nwake_nf_ops < PULSE_MAX_RULES * 2) {
+                wake_nf_ops[nwake_nf_ops].action = 2;
+                rst_str_copy(wake_nf_ops[nwake_nf_ops].bid, sizeof(wake_nf_ops[nwake_nf_ops].bid), rule->bid);
+                wake_nf_ops[nwake_nf_ops].pid = 0;
+                wake_nf_ops[nwake_nf_ops].reason = "gone";
+                nwake_nf_ops++;
+            }
             pulse_set_tracked_pid(st, 0);
             st->in_bg = 0;
             st->bg_start_mono = 0;
@@ -7763,7 +8413,15 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
         /* v0.8.9 R3 P2-3: R2 的 pid_changed 快照保留，但不再直接写 tracked_pid —— 改调 helper。
          * 覆盖 100/120/候选/其他四档；同 pid 回前台 pid_changed==0 → helper 提前 return 不清。
          * 位置在 s_pulse_mutex 临界区内，无新锁、无锁序变化（S8 不变量不变）。 */
+        pid_t prev_pid = st->tracked_pid;
         int pid_changed = (st->tracked_pid != main_pid);
+        if (pid_changed && prev_pid > 0 && nwake_nf_ops < PULSE_MAX_RULES * 2) {
+            wake_nf_ops[nwake_nf_ops].action = 3;
+            rst_str_copy(wake_nf_ops[nwake_nf_ops].bid, sizeof(wake_nf_ops[nwake_nf_ops].bid), rule->bid);
+            wake_nf_ops[nwake_nf_ops].pid = prev_pid;
+            wake_nf_ops[nwake_nf_ops].reason = "pid_change";
+            nwake_nf_ops++;
+        }
         pulse_set_tracked_pid(st, main_pid);
 
         /* 档位状态推进与 delay 计时 (Q2 / delay 裁定 / D1-a) */
@@ -7932,8 +8590,90 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
                 best_ctrl_lag_max = st->bg_lag_max;   /* v0.8.6 B0 */
             }
         }
+
+        /* v0.11.0: 记录等待期 pulse_wake_nofreeze 的施加/恢复动作（锁外执行） */
+        if (nwake_nf_ops < PULSE_MAX_RULES * 2) {
+            if (!jp_is_candidate(main_cur)) {
+                wake_nf_ops[nwake_nf_ops].action = 2;
+                rst_str_copy(wake_nf_ops[nwake_nf_ops].bid, sizeof(wake_nf_ops[nwake_nf_ops].bid), rule->bid);
+                wake_nf_ops[nwake_nf_ops].pid = main_pid;
+                wake_nf_ops[nwake_nf_ops].reason = "fg";
+                nwake_nf_ops++;
+            } else if (rule->wake && rule->delay_s > 0 && !eligible) {
+                time_t nf_elapsed = (st->bg_start_mono > 0) ? (now_mono - st->bg_start_mono) : -1;
+                time_t nf_delay_el = nf_elapsed;
+                if (st->last_fg_seen_mono > 0 && st->first_bg_seen_mono >= st->last_fg_seen_mono) {
+                    nf_delay_el = now_mono - st->last_fg_seen_mono;
+                }
+                int nf_cd = (rule->n_min > 0 && st->last_pulse_mono > 0 &&
+                             (now_mono - st->last_pulse_mono) < (time_t)rule->n_min * 60);
+                int nf_dm = (st->day_count >= rule->daymax);
+                int nf_gl = (g_pulse_global_today_count >= PULSE_GLOBAL_DAYMAX);
+                int nf_unresp = (st->unresponsive && now_wall < st->unresponsive_until);
+                int nf_cir = (pulse_circuit_skip_reason(st, now_wall, now_mono) != NULL);
+                int nf_waiting = (st->in_bg && st->tracked_pid == main_pid && st->bg_start_mono > 0 &&
+                                  nf_delay_el >= 0 && nf_delay_el < (time_t)rule->delay_s &&
+                                  !st->pulsed_this_bg && !st->ctrl_this_bg && !st->pulse_late_this_bg &&
+                                  !st->suspended_this_bg && !st->below_target_this_bg &&
+                                  !st->restore_tripped_today && !nf_cir && !nf_unresp &&
+                                  !nf_cd && !nf_dm && !nf_gl &&
+                                  !jp_memstat_is_truly_frozen(main_state) &&
+                                  pulse_is_supported_app(main_pid, main_path, rule->bid));
+                if (nf_waiting) {
+                    wake_nf_ops[nwake_nf_ops].action = 1;
+                    rst_str_copy(wake_nf_ops[nwake_nf_ops].bid, sizeof(wake_nf_ops[nwake_nf_ops].bid), rule->bid);
+                    wake_nf_ops[nwake_nf_ops].pid = main_pid;
+                    wake_nf_ops[nwake_nf_ops].band = main_cur;
+                    wake_nf_ops[nwake_nf_ops].state = main_state;
+                    wake_nf_ops[nwake_nf_ops].target_mb = rule->target_mb;
+                    wake_nf_ops[nwake_nf_ops].reason = NULL;
+                    nwake_nf_ops++;
+                } else {
+                    int in_worker = (atomic_load_explicit(&g_pulse_in_progress, memory_order_acquire) &&
+                                     atomic_load_explicit(&g_pulse_current_pid, memory_order_acquire) == main_pid);
+                    int in_q = 0;
+                    for (int q = 0; q < g_npulse_queue; q++) {
+                        if (g_pulse_queue[q].pid == main_pid) { in_q = 1; break; }
+                    }
+                    if (!in_worker && !in_q) {
+                        wake_nf_ops[nwake_nf_ops].action = 2;
+                        rst_str_copy(wake_nf_ops[nwake_nf_ops].bid, sizeof(wake_nf_ops[nwake_nf_ops].bid), rule->bid);
+                        wake_nf_ops[nwake_nf_ops].pid = main_pid;
+                        wake_nf_ops[nwake_nf_ops].reason = "wait_end";
+                        nwake_nf_ops++;
+                    }
+                }
+            } else if (!rule->wake || rule->delay_s <= 0) {
+                wake_nf_ops[nwake_nf_ops].action = 2;
+                rst_str_copy(wake_nf_ops[nwake_nf_ops].bid, sizeof(wake_nf_ops[nwake_nf_ops].bid), rule->bid);
+                wake_nf_ops[nwake_nf_ops].pid = main_pid;
+                wake_nf_ops[nwake_nf_ops].reason = "wait_end";
+                nwake_nf_ops++;
+            }
+        }
     }
     pthread_mutex_unlock(&s_pulse_mutex);
+
+    /* v0.11.0: 释放 s_pulse_mutex 后批量执行等待期防冻结与过期孤儿槽位回收 */
+    for (int i = 0; i < nwake_nf_ops; i++) {
+        if (wake_nf_ops[i].action == 1) {
+            uint64_t nf_fp = 0;
+            if (pulse_get_footprint_mb(wake_nf_ops[i].pid, &nf_fp) == 0 &&
+                nf_fp > (uint64_t)wake_nf_ops[i].target_mb) {
+                pulse_wake_nofreeze_apply(wake_nf_ops[i].bid, wake_nf_ops[i].pid,
+                                          wake_nf_ops[i].band, wake_nf_ops[i].state,
+                                          1, now_mono);
+            } else {
+                pulse_wake_nofreeze_restore_bid(wake_nf_ops[i].bid, "wait_end");
+            }
+        } else if (wake_nf_ops[i].action == 2) {
+            pulse_wake_nofreeze_restore_bid(wake_nf_ops[i].bid, wake_nf_ops[i].reason);
+        } else if (wake_nf_ops[i].action == 3) {
+            pulse_wake_nofreeze_restore_bid_pid(wake_nf_ops[i].bid, wake_nf_ops[i].pid,
+                                                wake_nf_ops[i].reason);
+        }
+    }
+    pulse_wake_nofreeze_reap_expired(now_mono);
 
     /* 3. 对队列按 fp 从大到小排序 */
     pulse_sort_queue();
@@ -7960,6 +8700,7 @@ static void pulse_round(memorystatus_priority_entry_t *list, int count) {
         /* 出队启动线程时重新检查条件 (M2) */
         uint64_t reval_fp = 0;
         if (!pulse_revalidate_conditions(target.pid, target.bid, &reval_fp)) {
+            pulse_wake_nofreeze_restore_bid_pid(target.bid, target.pid, "wait_end");
             continue; /* 条件不满足，放弃这次 pulse，尝试队列中下一个 */
         }
         target.fp_mb = reval_fp;
@@ -8101,8 +8842,9 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
             st->appmon_bg_pending_mono = 0;
             continue;
         }
-        if (pulse_circuit_skip_reason(st, wall_now + PULSE_DEADLINE_BG_SEC,
-                                      now_mono + PULSE_DEADLINE_BG_SEC) != NULL) {
+        time_t rule_deadline = pulse_rule_deadline_sec(rule);
+        if (pulse_circuit_skip_reason(st, wall_now + rule_deadline,
+                                      now_mono + rule_deadline) != NULL) {
             st->appmon_bg_pending_mono = 0;
             continue;
         }
@@ -8113,8 +8855,8 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
             continue;
         }
         time_t max_eval_mono = (st->in_bg && st->bg_start_mono > 0)
-                               ? (st->bg_start_mono + PULSE_DEADLINE_BG_SEC)
-                               : (now_mono + PULSE_DEADLINE_BG_SEC);
+                               ? (st->bg_start_mono + rule_deadline)
+                               : (now_mono + rule_deadline);
         int eff_day_count = app_same_day ? st->day_count : 0;
         int eff_ctrl_day_count = app_same_day ? st->ctrl_day_count : 0;
         int cooldown_hit = (st->last_pulse_mono > 0 &&
@@ -8143,12 +8885,12 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
             continue;
         }
 
-        /* 分支 B: 已处于候选档区间且在 25s 死线内 */
+        /* 分支 B: 已处于候选档区间且在规则死线内 */
         if (!st->in_bg || st->tracked_pid <= 0 || st->bg_start_mono <= 0) continue;
 
         time_t elapsed = now_mono - st->bg_start_mono;
         /* elapsed<0 视为时钟异常回拨，保守不打开门控 */
-        if (elapsed >= 0 && elapsed < (time_t)PULSE_DEADLINE_BG_SEC) {
+        if (elapsed >= 0 && elapsed < rule_deadline) {
             if (st->diag_gate_t_s < 0) {
                 st->diag_gate_t_s = elapsed;
             }
@@ -8160,16 +8902,17 @@ static int pulse_next_wait_ms(time_t now_mono, int default_secs, int *gate_open_
             int cand_wait_ms = PULSE_FAST_GATE_POLL_SEC * 1000;
             if (delay_elapsed >= 0 && delay_elapsed < (time_t)rule->delay_s) {
                 time_t rem_s = (time_t)rule->delay_s - delay_elapsed;
-                time_t deadline_rem_s = (time_t)PULSE_DEADLINE_BG_SEC - elapsed;
-                if (g_appmon_active) {
-                    /* v0.9.5: APPMON 启用时回前台会毫秒级打断 select()，
-                     * delay 未满时直睡到 delay 到期（不超过 25s 死线），消除 delay_s=10 的多余 5s 空醒。 */
+                time_t deadline_rem_s = rule_deadline - elapsed;
+                if (g_appmon_active || rule->wake) {
+                    /* v0.9.5 / v0.11.0: APPMON 启用或 wake=1 时直睡到 delay 到期（不超过规则死线），
+                     * 消除 60..600s 等待期的多余 5s 空醒；外层自然钳制在 [1, default_secs*1000]。 */
                     if (rem_s > deadline_rem_s) rem_s = deadline_rem_s;
-                    if (rem_s > 0 && rem_s < 600) {
+                    if (rem_s > 0 && rem_s <= (time_t)PULSE_MAX_DELAY_S_WAKE) {
                         cand_wait_ms = (int)(rem_s * 1000);
                     }
                 } else {
-                    int rem_ms = (rem_s > 0 && rem_s < 600) ? (int)(rem_s * 1000) : cand_wait_ms;
+                    int rem_ms = (rem_s > 0 && rem_s <= (time_t)PULSE_MAX_DELAY_S_WAKE)
+                                 ? (int)(rem_s * 1000) : cand_wait_ms;
                     if (rem_ms < cand_wait_ms) {
                         cand_wait_ms = rem_ms;
                     }
@@ -9331,7 +10074,8 @@ static int jp_set_process_freezable(pid_t pid, int freezable) {
                                 pid, freezable ? 1 : 0, NULL, 0);
 }
 
-static int bgkill_nofreeze_find_idx(const char *bid) {
+/* ---- 内部持 s_nofreeze_mutex 辅助（严格叶锁：锁内仅做内存表操作与轻量 cmd 18 syscall，绝不嵌套其它锁或调用 JPLOG） ---- */
+static int bgkill_nofreeze_find_idx_locked(const char *bid) {
     if (!bid || bid[0] == '\0') return -1;
     for (int i = 0; i < g_nbgkill_nofreeze; i++) {
         if (strcmp(g_bgkill_nofreeze[i].bid, bid) == 0) {
@@ -9341,7 +10085,7 @@ static int bgkill_nofreeze_find_idx(const char *bid) {
     return -1;
 }
 
-static void bgkill_nofreeze_remove_idx(int idx) {
+static void bgkill_nofreeze_remove_idx_locked(int idx) {
     if (idx < 0 || idx >= g_nbgkill_nofreeze) return;
     for (int i = idx; i + 1 < g_nbgkill_nofreeze; i++) {
         g_bgkill_nofreeze[i] = g_bgkill_nofreeze[i + 1];
@@ -9350,95 +10094,314 @@ static void bgkill_nofreeze_remove_idx(int idx) {
     memset(&g_bgkill_nofreeze[g_nbgkill_nofreeze], 0, sizeof(g_bgkill_nofreeze[0]));
 }
 
-static void bgkill_nofreeze_clear_bid(const char *bid) {
-    int idx = bgkill_nofreeze_find_idx(bid);
-    if (idx >= 0) {
-        bgkill_nofreeze_remove_idx(idx);
+static int pulse_wake_nofreeze_find_idx_locked(const char *bid) {
+    if (!bid || bid[0] == '\0') return -1;
+    for (int i = 0; i < g_npulse_wake_nofreeze; i++) {
+        if (strcmp(g_pulse_wake_nofreeze[i].bid, bid) == 0) {
+            return i;
+        }
     }
+    return -1;
+}
+
+static void pulse_wake_nofreeze_remove_idx_locked(int idx) {
+    if (idx < 0 || idx >= g_npulse_wake_nofreeze) return;
+    for (int i = idx; i + 1 < g_npulse_wake_nofreeze; i++) {
+        g_pulse_wake_nofreeze[i] = g_pulse_wake_nofreeze[i + 1];
+    }
+    g_npulse_wake_nofreeze--;
+    memset(&g_pulse_wake_nofreeze[g_npulse_wake_nofreeze], 0, sizeof(g_pulse_wake_nofreeze[0]));
+}
+
+static int bgkill_nofreeze_holds_bid_pid_locked(const char *bid, pid_t pid) {
+    if (!bid || bid[0] == '\0' || pid <= 0) return 0;
+    for (int i = 0; i < g_nbgkill_nofreeze; i++) {
+        if (g_bgkill_nofreeze[i].nf_applied &&
+            g_bgkill_nofreeze[i].nf_pid == pid &&
+            strcmp(g_bgkill_nofreeze[i].bid, bid) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pulse_wake_nofreeze_holds_bid_pid_locked(const char *bid, pid_t pid) {
+    if (!bid || bid[0] == '\0' || pid <= 0) return 0;
+    for (int i = 0; i < g_npulse_wake_nofreeze; i++) {
+        if (g_pulse_wake_nofreeze[i].nf_applied &&
+            g_pulse_wake_nofreeze[i].nf_pid == pid &&
+            strcmp(g_pulse_wake_nofreeze[i].bid, bid) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int bgkill_nofreeze_should_skip_locked(const bgkill_nofreeze_state_t *existing,
+                                              pid_t pid, time_t now_mono) {
+    if (!existing || existing->nf_pid != pid) return 0;
+    if (!existing->nf_was_fg &&
+        (existing->nf_applied || existing->nf_fail_logged)) {
+        return 1; /* 稳态后台无跃迁，零 syscall / 零 os_log */
+    }
+    if (existing->nf_last_apply_mono > 0 &&
+        now_mono >= existing->nf_last_apply_mono &&
+        (now_mono - existing->nf_last_apply_mono) < (time_t)BGKILL_NOFREEZE_COOLDOWN_SEC) {
+        return 1; /* 同 PID 30s 冷却期内跳过重设（保留 nf_was_fg，满冷却后再补） */
+    }
+    return 0;
+}
+
+static int pulse_wake_nofreeze_should_skip_locked(const bgkill_nofreeze_state_t *existing,
+                                                  pid_t pid, time_t now_mono) {
+    if (!existing || existing->nf_pid != pid) return 0;
+    if (existing->nf_applied) return 1;
+    if (existing->nf_fail_logged &&
+        existing->nf_last_apply_mono > 0 &&
+        now_mono >= existing->nf_last_apply_mono &&
+        (now_mono - existing->nf_last_apply_mono) < (time_t)PULSE_WAKE_NOFREEZE_RETRY_COOLDOWN_SEC) {
+        return 1;
+    }
+    return 0;
+}
+
+typedef enum {
+    JP_NF_RES_NONE = 0,
+    JP_NF_RES_OTHER_HOLD,
+    JP_NF_RES_SELF_HOLD,
+    JP_NF_RES_ESRCH,
+    JP_NF_RES_ID_ERR,
+    JP_NF_RES_IDENTITY,
+    JP_NF_RES_PATH,
+    JP_NF_RES_BID,
+    JP_NF_RES_OK,
+    JP_NF_RES_SYSCALL_ERR
+} jp_nf_restore_res_t;
+
+/* P2-1 统一恢复核验与原子复查核心：锁外完成 4 重身份核验，二次持 s_nofreeze_mutex 原子复查双方 holds 并落盘 flags=1 */
+static jp_nf_restore_res_t jp_nofreeze_verify_and_restore_core(
+    const bgkill_nofreeze_state_t *ns, int is_pulse_wake,
+    int pre_other_holds, int *out_err) {
+    if (out_err) *out_err = 0;
+    if (!ns || !ns->nf_applied || ns->nf_pid <= 0) return JP_NF_RES_NONE;
+    if (pre_other_holds) return JP_NF_RES_OTHER_HOLD;
+
+    proc_identity_t cur_ident;
+    errno = 0;
+    if (pulse_get_proc_identity(ns->nf_pid, &cur_ident) != 0) {
+        int id_err = errno;
+        if (id_err == ESRCH) return JP_NF_RES_ESRCH;
+        if (out_err) *out_err = id_err;
+        return JP_NF_RES_ID_ERR;
+    }
+    if (!pulse_compare_proc_identity(&ns->nf_ident, &cur_ident)) {
+        return JP_NF_RES_IDENTITY;
+    }
+    if (!memp_is_main_app_binary(cur_ident.path)) {
+        return JP_NF_RES_PATH;
+    }
+    const char *actual_bid = app_bid_for_path(cur_ident.path);
+    if (!actual_bid || strcmp(actual_bid, ns->bid) != 0) {
+        return JP_NF_RES_BID;
+    }
+
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int bgk_holds = bgkill_nofreeze_holds_bid_pid_locked(ns->bid, ns->nf_pid);
+    int wake_holds = pulse_wake_nofreeze_holds_bid_pid_locked(ns->bid, ns->nf_pid);
+    int other_holds = is_pulse_wake ? bgk_holds : wake_holds;
+    int self_holds  = is_pulse_wake ? wake_holds : bgk_holds;
+    if (other_holds) {
+        pthread_mutex_unlock(&s_nofreeze_mutex);
+        return JP_NF_RES_OTHER_HOLD;
+    }
+    if (self_holds) {
+        pthread_mutex_unlock(&s_nofreeze_mutex);
+        return JP_NF_RES_SELF_HOLD;
+    }
+    errno = 0;
+    int rc = jp_set_process_freezable(ns->nf_pid, 1);
+    int err = (rc != 0) ? (errno ? errno : EIO) : 0;
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+
+    if (rc == 0) return JP_NF_RES_OK;
+    if (out_err) *out_err = err;
+    return JP_NF_RES_SYSCALL_ERR;
+}
+
+static void bgkill_nofreeze_clear_bid(const char *bid) {
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int idx = bgkill_nofreeze_find_idx_locked(bid);
+    if (idx >= 0) {
+        bgkill_nofreeze_remove_idx_locked(idx);
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
 }
 
 /* v0.9.5 Build 45: 按 (bid, pid) 精确清理；pid > 0 时仅在槽位记录与退出 PID 一致时移除，
  * 防止旧进程迟到的 APPMON TERMINATED 事件误抹新拉起进程的 nofreeze 记录导致漏恢复 flags=1。 */
 static void bgkill_nofreeze_clear_bid_pid(const char *bid, pid_t pid) {
-    int idx = bgkill_nofreeze_find_idx(bid);
-    if (idx < 0) return;
-    if (pid > 0 && g_bgkill_nofreeze[idx].nf_pid != pid) {
-        return;
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int idx = bgkill_nofreeze_find_idx_locked(bid);
+    if (idx >= 0 && (pid <= 0 || g_bgkill_nofreeze[idx].nf_pid == pid)) {
+        bgkill_nofreeze_remove_idx_locked(idx);
     }
-    bgkill_nofreeze_remove_idx(idx);
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+}
+
+static void bgkill_nofreeze_log_and_restore_snap(const bgkill_nofreeze_state_t *ns,
+                                                 int wake_holds, const char *reason) {
+    if (!ns) return;
+    const char *trig = reason ? reason : "unknown";
+    int err = 0;
+    jp_nf_restore_res_t res = jp_nofreeze_verify_and_restore_core(ns, 0, wake_holds, &err);
+    switch (res) {
+        case JP_NF_RES_NONE:
+            return;
+        case JP_NF_RES_OTHER_HOLD:
+            JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=pulse_wake_hold pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_SELF_HOLD:
+            JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=self_reapplied pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_ESRCH:
+            JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=esrch pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_ID_ERR:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=identity_err errno=%d pid=%d bid=%s trigger=%s",
+                  "BGK", err, (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_IDENTITY:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=identity pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_PATH:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=path pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_BID:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=bid pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_OK:
+            JPLOG(JP_INFO, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=0",
+                  "BGK", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_SYSCALL_ERR:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=-1 errno=%d",
+                  "BGK", (int)ns->nf_pid, ns->bid, trig, err);
+            return;
+    }
 }
 
 /* 恢复 flags=1 前严格核验实时进程身份（uniqueid + start_sec/usec + main_app_binary + bid），
- * 防止 PID 退出复用给系统守护进程后误把系统进程改成可冻结！ */
+ * 防止 PID 退出复用给系统守护进程后误把系统进程改成可冻结！
+ * v0.11.0: idx==-1 原子弹队尾；通过 jp_nofreeze_verify_and_restore_core 二次加锁复查双方 holds。 */
 static void bgkill_nofreeze_restore_idx(int idx, const char *reason) {
-    if (idx < 0 || idx >= g_nbgkill_nofreeze) return;
-    bgkill_nofreeze_state_t ns = g_bgkill_nofreeze[idx];
-    bgkill_nofreeze_remove_idx(idx);
-
-    if (!ns.nf_applied || ns.nf_pid <= 0) return;
-
-    proc_identity_t cur_ident;
-    errno = 0;
-    if (pulse_get_proc_identity(ns.nf_pid, &cur_ident) != 0) {
-        int id_err = errno;
-        if (id_err == ESRCH) {
-            JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=esrch pid=%d bid=%s trigger=%s",
-                  "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
-        } else {
-            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=identity_err errno=%d pid=%d bid=%s trigger=%s",
-                  "BGK", id_err, (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
+    bgkill_nofreeze_state_t ns;
+    int wake_holds = 0;
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    if (idx == -1) {
+        if (g_nbgkill_nofreeze <= 0) {
+            pthread_mutex_unlock(&s_nofreeze_mutex);
+            return;
         }
+        idx = g_nbgkill_nofreeze - 1;
+    } else if (idx < 0 || idx >= g_nbgkill_nofreeze) {
+        pthread_mutex_unlock(&s_nofreeze_mutex);
         return;
     }
-    if (!pulse_compare_proc_identity(&ns.nf_ident, &cur_ident)) {
-        JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=identity pid=%d bid=%s trigger=%s",
-              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
-        return;
+    ns = g_bgkill_nofreeze[idx];
+    bgkill_nofreeze_remove_idx_locked(idx);
+    if (ns.nf_applied && ns.nf_pid > 0) {
+        wake_holds = pulse_wake_nofreeze_holds_bid_pid_locked(ns.bid, ns.nf_pid);
     }
-    if (!memp_is_main_app_binary(cur_ident.path)) {
-        JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=path pid=%d bid=%s trigger=%s",
-              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
-        return;
-    }
-    const char *actual_bid = app_bid_for_path(cur_ident.path);
-    if (!actual_bid || strcmp(actual_bid, ns.bid) != 0) {
-        JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=bid pid=%d bid=%s trigger=%s",
-              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
-        return;
-    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
 
-    errno = 0;
-    int rc = jp_set_process_freezable(ns.nf_pid, 1);
-    if (rc == 0) {
-        JPLOG(JP_INFO, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=0",
-              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown");
-    } else {
-        int err = errno;
-        if (err == 0) err = EIO;
-        JPLOG(JP_WARN, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=-1 errno=%d",
-              "BGK", (int)ns.nf_pid, ns.bid, reason ? reason : "unknown", err);
+    const char *trig = reason ? reason : "unknown";
+    int err = 0;
+    jp_nf_restore_res_t res = jp_nofreeze_verify_and_restore_core(&ns, 0, wake_holds, &err);
+    switch (res) {
+        case JP_NF_RES_NONE:
+            return;
+        case JP_NF_RES_OTHER_HOLD:
+            JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=pulse_wake_hold pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns.nf_pid, ns.bid, trig);
+            return;
+        case JP_NF_RES_SELF_HOLD:
+            JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=self_reapplied pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns.nf_pid, ns.bid, trig);
+            return;
+        case JP_NF_RES_ESRCH:
+            JPLOG(JP_DEBUG, "%-6s nofreeze_restore_skip reason=esrch pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns.nf_pid, ns.bid, trig);
+            return;
+        case JP_NF_RES_ID_ERR:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=identity_err errno=%d pid=%d bid=%s trigger=%s",
+                  "BGK", err, (int)ns.nf_pid, ns.bid, trig);
+            return;
+        case JP_NF_RES_IDENTITY:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=identity pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns.nf_pid, ns.bid, trig);
+            return;
+        case JP_NF_RES_PATH:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=path pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns.nf_pid, ns.bid, trig);
+            return;
+        case JP_NF_RES_BID:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore_skip reason=bid pid=%d bid=%s trigger=%s",
+                  "BGK", (int)ns.nf_pid, ns.bid, trig);
+            return;
+        case JP_NF_RES_OK:
+            JPLOG(JP_INFO, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=0",
+                  "BGK", (int)ns.nf_pid, ns.bid, trig);
+            return;
+        case JP_NF_RES_SYSCALL_ERR:
+            JPLOG(JP_WARN, "%-6s nofreeze_restore pid=%d bid=%s trigger=%s rc=-1 errno=%d",
+                  "BGK", (int)ns.nf_pid, ns.bid, trig, err);
+            return;
     }
 }
 
 static void bgkill_nofreeze_restore_bid(const char *bid, const char *reason) {
-    int idx = bgkill_nofreeze_find_idx(bid);
+    bgkill_nofreeze_state_t ns;
+    int found = 0, wake_holds = 0;
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int idx = bgkill_nofreeze_find_idx_locked(bid);
     if (idx >= 0) {
-        bgkill_nofreeze_restore_idx(idx, reason);
+        ns = g_bgkill_nofreeze[idx];
+        bgkill_nofreeze_remove_idx_locked(idx);
+        found = 1;
+        if (ns.nf_applied && ns.nf_pid > 0) {
+            wake_holds = pulse_wake_nofreeze_holds_bid_pid_locked(ns.bid, ns.nf_pid);
+        }
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+    if (found) {
+        bgkill_nofreeze_log_and_restore_snap(&ns, wake_holds, reason);
     }
 }
 
 static void bgkill_nofreeze_restore_all(const char *reason) {
-    while (g_nbgkill_nofreeze > 0) {
-        bgkill_nofreeze_restore_idx(g_nbgkill_nofreeze - 1, reason);
+    for (;;) {
+        pthread_mutex_lock(&s_nofreeze_mutex);
+        int empty = (g_nbgkill_nofreeze <= 0);
+        pthread_mutex_unlock(&s_nofreeze_mutex);
+        if (empty) break;
+        bgkill_nofreeze_restore_idx(-1, reason);
     }
 }
 
 static void bgkill_nofreeze_mark_fg(const char *bid, pid_t pid) {
     if (!bid || bid[0] == '\0' || pid <= 0) return;
-    int idx = bgkill_nofreeze_find_idx(bid);
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int idx = bgkill_nofreeze_find_idx_locked(bid);
     if (idx >= 0 && g_bgkill_nofreeze[idx].nf_pid == pid) {
         g_bgkill_nofreeze[idx].nf_was_fg = 1;
     }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
 }
 
 static void bgkill_nofreeze_apply(const char *bid, pid_t pid,
@@ -9447,21 +10410,14 @@ static void bgkill_nofreeze_apply(const char *bid, pid_t pid,
     if (!bid || bid[0] == '\0' || pid <= 0) return;
     if (now_mono <= 0) now_mono = mono_now();
 
-    int idx = bgkill_nofreeze_find_idx(bid);
-    if (idx >= 0) {
-        bgkill_nofreeze_state_t *existing = &g_bgkill_nofreeze[idx];
-        if (existing->nf_pid == pid) {
-            if (!existing->nf_was_fg &&
-                (existing->nf_applied || existing->nf_fail_logged)) {
-                return; /* 稳态后台无跃迁，零 syscall / 零 os_log */
-            }
-            if (existing->nf_last_apply_mono > 0 &&
-                now_mono >= existing->nf_last_apply_mono &&
-                (now_mono - existing->nf_last_apply_mono) < (time_t)BGKILL_NOFREEZE_COOLDOWN_SEC) {
-                return; /* 同 PID 30s 冷却期内跳过重设（保留 nf_was_fg，满冷却后再补） */
-            }
-        }
+    int skip_fast = 0;
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int idx = bgkill_nofreeze_find_idx_locked(bid);
+    if (idx >= 0 && bgkill_nofreeze_should_skip_locked(&g_bgkill_nofreeze[idx], pid, now_mono)) {
+        skip_fast = 1;
     }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+    if (skip_fast) return;
 
     /* v0.9.5 Build 45: 已在 75 档冷冻室（或带 FROZEN 位的 >=75 进程）调用 cmd 18 flags=0
      * 虽返回 0 但 XNU 不会立即解冻，直接跳过避免白写内核 os_log 与无意义循环。 */
@@ -9491,37 +10447,54 @@ static void bgkill_nofreeze_apply(const char *bid, pid_t pid,
         return;
     }
 
+    int rc = 0, err = 0, log_fail = 0;
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    idx = bgkill_nofreeze_find_idx_locked(bid);
+    if (idx >= 0 && bgkill_nofreeze_should_skip_locked(&g_bgkill_nofreeze[idx], pid, now_mono)) {
+        pthread_mutex_unlock(&s_nofreeze_mutex);
+        return;
+    }
     bgkill_nofreeze_state_t *ns = NULL;
     if (idx >= 0) {
         ns = &g_bgkill_nofreeze[idx];
-    } else {
-        if (g_nbgkill_nofreeze >= BGKILL_MAX_RULES) return;
+    } else if (g_nbgkill_nofreeze < BGKILL_MAX_RULES) {
         ns = &g_bgkill_nofreeze[g_nbgkill_nofreeze++];
         memset(ns, 0, sizeof(*ns));
         rst_str_copy(ns->bid, sizeof(ns->bid), bid);
-    }
-
-    int prev_pid = ns->nf_pid;
-    int rc = jp_set_process_freezable(pid, 0);
-    if (rc == 0) {
-        ns->nf_pid = pid;
-        ns->nf_ident = cur_ident;
-        ns->nf_applied = 1;
-        ns->nf_was_fg = 0;
-        ns->nf_fail_logged = 0;
-        ns->nf_last_apply_mono = now_mono;
-        JPLOG(JP_INFO, "%-6s nofreeze pid=%d bid=%s rc=0", "BGK", (int)pid, bid);
     } else {
-        int err = errno;
-        ns->nf_pid = pid;
-        ns->nf_applied = 0;
-        ns->nf_was_fg = 0;
-        ns->nf_last_apply_mono = now_mono;
-        if (prev_pid != pid || !ns->nf_fail_logged) {
-            ns->nf_fail_logged = 1;
-            JPLOG(JP_WARN, "%-6s nofreeze_fail pid=%d bid=%s errno=%d",
-                  "BGK", (int)pid, bid, err);
+        pthread_mutex_unlock(&s_nofreeze_mutex);
+        return; /* 满表不调用 cmd 18 flags=0，防止泄漏 */
+    }
+    errno = 0;
+    rc = jp_set_process_freezable(pid, 0);
+    err = (rc != 0) ? errno : 0;
+    {
+        pid_t prev_pid = ns->nf_pid;
+        if (rc == 0) {
+            ns->nf_pid = pid;
+            ns->nf_ident = cur_ident;
+            ns->nf_applied = 1;
+            ns->nf_was_fg = 0;
+            ns->nf_fail_logged = 0;
+            ns->nf_last_apply_mono = now_mono;
+        } else {
+            ns->nf_pid = pid;
+            ns->nf_applied = 0;
+            ns->nf_was_fg = 0;
+            ns->nf_last_apply_mono = now_mono;
+            if (prev_pid != pid || !ns->nf_fail_logged) {
+                ns->nf_fail_logged = 1;
+                log_fail = 1;
+            }
         }
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+
+    if (rc == 0) {
+        JPLOG(JP_INFO, "%-6s nofreeze pid=%d bid=%s rc=0", "BGK", (int)pid, bid);
+    } else if (log_fail) {
+        JPLOG(JP_WARN, "%-6s nofreeze_fail pid=%d bid=%s errno=%d",
+              "BGK", (int)pid, bid, err);
     }
 }
 
@@ -9530,6 +10503,11 @@ static void bgkill_nofreeze_reconcile_cfg(const char *reason) {
         bgkill_nofreeze_restore_all(reason);
         return;
     }
+    bgkill_nofreeze_state_t to_restore[BGKILL_MAX_RULES];
+    int to_restore_wake[BGKILL_MAX_RULES];
+    int nrestore = 0;
+
+    pthread_mutex_lock(&s_nofreeze_mutex);
     for (int i = g_nbgkill_nofreeze - 1; i >= 0; i--) {
         int keep = 0;
         for (int j = 0; j < g_nbgkill_rules; j++) {
@@ -9540,8 +10518,324 @@ static void bgkill_nofreeze_reconcile_cfg(const char *reason) {
             }
         }
         if (!keep) {
-            bgkill_nofreeze_restore_idx(i, reason);
+            if (nrestore < BGKILL_MAX_RULES) {
+                to_restore[nrestore] = g_bgkill_nofreeze[i];
+                to_restore_wake[nrestore] = (to_restore[nrestore].nf_applied && to_restore[nrestore].nf_pid > 0)
+                    ? pulse_wake_nofreeze_holds_bid_pid_locked(to_restore[nrestore].bid, to_restore[nrestore].nf_pid)
+                    : 0;
+                nrestore++;
+            }
+            bgkill_nofreeze_remove_idx_locked(i);
         }
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+
+    for (int i = 0; i < nrestore; i++) {
+        bgkill_nofreeze_log_and_restore_snap(&to_restore[i], to_restore_wake[i], reason);
+    }
+}
+
+/* ---- v0.11.0: pulse(wake=1, delay_s>0) 等待期防冻结（与 bgkill_nofreeze 双向协同） ---- */
+static void pulse_wake_nofreeze_do_restore(const bgkill_nofreeze_state_t *ns,
+                                           int bgk_holds, const char *reason) {
+    if (!ns) return;
+    const char *trig = reason ? reason : "unknown";
+    int err = 0;
+    jp_nf_restore_res_t res = jp_nofreeze_verify_and_restore_core(ns, 1, bgk_holds, &err);
+    switch (res) {
+        case JP_NF_RES_NONE:
+            return;
+        case JP_NF_RES_OTHER_HOLD:
+            JPLOG(JP_DEBUG, "%-6s wake_nofreeze_restore_skip reason=bgkill_hold pid=%d bid=%s trigger=%s",
+                  "PLS", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_SELF_HOLD:
+            JPLOG(JP_DEBUG, "%-6s wake_nofreeze_restore_skip reason=self_reapplied pid=%d bid=%s trigger=%s",
+                  "PLS", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_ESRCH:
+            JPLOG(JP_DEBUG, "%-6s wake_nofreeze_restore_skip reason=esrch pid=%d bid=%s trigger=%s",
+                  "PLS", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_ID_ERR:
+            JPLOG(JP_WARN, "%-6s wake_nofreeze_restore_skip reason=identity_err errno=%d pid=%d bid=%s trigger=%s",
+                  "PLS", err, (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_IDENTITY:
+            JPLOG(JP_WARN, "%-6s wake_nofreeze_restore_skip reason=identity pid=%d bid=%s trigger=%s",
+                  "PLS", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_PATH:
+            JPLOG(JP_WARN, "%-6s wake_nofreeze_restore_skip reason=path pid=%d bid=%s trigger=%s",
+                  "PLS", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_BID:
+            JPLOG(JP_WARN, "%-6s wake_nofreeze_restore_skip reason=bid pid=%d bid=%s trigger=%s",
+                  "PLS", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_OK:
+            JPLOG(JP_INFO, "%-6s wake_nofreeze_restore pid=%d bid=%s trigger=%s rc=0",
+                  "PLS", (int)ns->nf_pid, ns->bid, trig);
+            return;
+        case JP_NF_RES_SYSCALL_ERR:
+            JPLOG(JP_WARN, "%-6s wake_nofreeze_restore pid=%d bid=%s trigger=%s rc=-1 errno=%d",
+                  "PLS", (int)ns->nf_pid, ns->bid, trig, err);
+            return;
+    }
+}
+
+static void pulse_wake_nofreeze_clear_bid_pid(const char *bid, pid_t pid) {
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int idx = pulse_wake_nofreeze_find_idx_locked(bid);
+    if (idx >= 0 && (pid <= 0 || g_pulse_wake_nofreeze[idx].nf_pid == pid)) {
+        pulse_wake_nofreeze_remove_idx_locked(idx);
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+}
+
+static void pulse_wake_nofreeze_restore_bid(const char *bid, const char *reason) {
+    bgkill_nofreeze_state_t ns;
+    int found = 0, bgk_holds = 0;
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int idx = pulse_wake_nofreeze_find_idx_locked(bid);
+    if (idx >= 0) {
+        ns = g_pulse_wake_nofreeze[idx];
+        pulse_wake_nofreeze_remove_idx_locked(idx);
+        found = 1;
+        if (ns.nf_applied && ns.nf_pid > 0) {
+            bgk_holds = bgkill_nofreeze_holds_bid_pid_locked(ns.bid, ns.nf_pid);
+        }
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+    if (found) {
+        pulse_wake_nofreeze_do_restore(&ns, bgk_holds, reason);
+    }
+}
+
+static void pulse_wake_nofreeze_restore_bid_pid(const char *bid, pid_t pid, const char *reason) {
+    bgkill_nofreeze_state_t ns;
+    int found = 0, bgk_holds = 0;
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int idx = pulse_wake_nofreeze_find_idx_locked(bid);
+    if (idx >= 0 && (pid <= 0 || g_pulse_wake_nofreeze[idx].nf_pid == pid)) {
+        ns = g_pulse_wake_nofreeze[idx];
+        pulse_wake_nofreeze_remove_idx_locked(idx);
+        found = 1;
+        if (ns.nf_applied && ns.nf_pid > 0) {
+            bgk_holds = bgkill_nofreeze_holds_bid_pid_locked(ns.bid, ns.nf_pid);
+        }
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+    if (found) {
+        pulse_wake_nofreeze_do_restore(&ns, bgk_holds, reason);
+    }
+}
+
+static void pulse_wake_nofreeze_restore_all(const char *reason) {
+    for (;;) {
+        bgkill_nofreeze_state_t ns;
+        int found = 0, bgk_holds = 0;
+        pthread_mutex_lock(&s_nofreeze_mutex);
+        if (g_npulse_wake_nofreeze > 0) {
+            int idx = g_npulse_wake_nofreeze - 1;
+            ns = g_pulse_wake_nofreeze[idx];
+            pulse_wake_nofreeze_remove_idx_locked(idx);
+            found = 1;
+            if (ns.nf_applied && ns.nf_pid > 0) {
+                bgk_holds = bgkill_nofreeze_holds_bid_pid_locked(ns.bid, ns.nf_pid);
+            }
+        }
+        pthread_mutex_unlock(&s_nofreeze_mutex);
+        if (!found) break;
+        pulse_wake_nofreeze_do_restore(&ns, bgk_holds, reason);
+    }
+}
+
+static void pulse_wake_nofreeze_reconcile_cfg(const char *reason) {
+    pulse_rule_t rules_snap[PULSE_MAX_RULES];
+    int nrules = 0;
+    int absent = g_pulse_cfg_file_absent;
+    pthread_rwlock_rdlock(&s_rule_lock);
+    nrules = g_npulse_rules;
+    if (nrules > PULSE_MAX_RULES) nrules = PULSE_MAX_RULES;
+    if (nrules > 0) {
+        memcpy(rules_snap, g_pulse_rules, sizeof(pulse_rule_t) * (size_t)nrules);
+    }
+    pthread_rwlock_unlock(&s_rule_lock);
+
+    if (absent || nrules <= 0) {
+        pulse_wake_nofreeze_restore_all(reason);
+        return;
+    }
+
+    bgkill_nofreeze_state_t to_restore[PULSE_MAX_RULES];
+    int to_restore_bgk[PULSE_MAX_RULES];
+    int nrestore = 0;
+
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    for (int i = g_npulse_wake_nofreeze - 1; i >= 0; i--) {
+        int keep = 0;
+        for (int j = 0; j < nrules; j++) {
+            if (rules_snap[j].enabled && rules_snap[j].wake && rules_snap[j].delay_s > 0 &&
+                strcmp(rules_snap[j].bid, g_pulse_wake_nofreeze[i].bid) == 0) {
+                keep = 1;
+                break;
+            }
+        }
+        if (!keep) {
+            if (nrestore < PULSE_MAX_RULES) {
+                to_restore[nrestore] = g_pulse_wake_nofreeze[i];
+                to_restore_bgk[nrestore] = (to_restore[nrestore].nf_applied && to_restore[nrestore].nf_pid > 0)
+                    ? bgkill_nofreeze_holds_bid_pid_locked(to_restore[nrestore].bid, to_restore[nrestore].nf_pid)
+                    : 0;
+                nrestore++;
+            }
+            pulse_wake_nofreeze_remove_idx_locked(i);
+        }
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+
+    for (int i = 0; i < nrestore; i++) {
+        pulse_wake_nofreeze_do_restore(&to_restore[i], to_restore_bgk[i], reason);
+    }
+}
+
+static void pulse_wake_nofreeze_reap_expired(time_t now_mono) {
+    if (now_mono <= 0) now_mono = mono_now();
+    bgkill_nofreeze_state_t expired[PULSE_MAX_RULES];
+    int expired_bgk[PULSE_MAX_RULES];
+    int nexp = 0;
+
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    for (int i = g_npulse_wake_nofreeze - 1; i >= 0; i--) {
+        time_t t0 = g_pulse_wake_nofreeze[i].nf_last_apply_mono;
+        if (t0 > 0 && now_mono >= t0 &&
+            (now_mono - t0) >= (time_t)PULSE_WAKE_NOFREEZE_TTL_SEC) {
+            if (nexp < PULSE_MAX_RULES) {
+                expired[nexp] = g_pulse_wake_nofreeze[i];
+                expired_bgk[nexp] = (expired[nexp].nf_applied && expired[nexp].nf_pid > 0)
+                    ? bgkill_nofreeze_holds_bid_pid_locked(expired[nexp].bid, expired[nexp].nf_pid)
+                    : 0;
+                nexp++;
+            }
+            pulse_wake_nofreeze_remove_idx_locked(i);
+        }
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+
+    for (int i = 0; i < nexp; i++) {
+        pulse_wake_nofreeze_do_restore(&expired[i], expired_bgk[i], "ttl");
+    }
+}
+
+static void pulse_wake_nofreeze_apply(const char *bid, pid_t pid,
+                                      int32_t cur_band, uint32_t cur_state,
+                                      int state_known, time_t now_mono) {
+    if (!bid || bid[0] == '\0' || pid <= 0) return;
+    if (now_mono <= 0) now_mono = mono_now();
+
+    int skip_fast = 0;
+    bgkill_nofreeze_state_t old_ns;
+    int old_need_restore = 0, old_bgk_holds = 0;
+
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    int idx = pulse_wake_nofreeze_find_idx_locked(bid);
+    if (idx >= 0) {
+        bgkill_nofreeze_state_t *existing = &g_pulse_wake_nofreeze[idx];
+        if (existing->nf_pid == pid) {
+            if (pulse_wake_nofreeze_should_skip_locked(existing, pid, now_mono)) {
+                skip_fast = 1;
+            }
+        } else {
+            old_ns = *existing;
+            pulse_wake_nofreeze_remove_idx_locked(idx);
+            if (old_ns.nf_applied && old_ns.nf_pid > 0) {
+                old_need_restore = 1;
+                old_bgk_holds = bgkill_nofreeze_holds_bid_pid_locked(old_ns.bid, old_ns.nf_pid);
+            }
+        }
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+
+    if (old_need_restore) {
+        pulse_wake_nofreeze_do_restore(&old_ns, old_bgk_holds, "pid_change");
+    }
+    if (skip_fast) return;
+
+    if (state_known) {
+        if (jp_is_foreground(cur_band) || jp_memstat_is_truly_frozen(cur_state)) {
+            return;
+        }
+    } else {
+        int32_t live_band = -1;
+        uint32_t live_state = 0;
+        if (jp_read_current_entry(pid, &live_band, &live_state) == 0) {
+            if (jp_is_foreground(live_band) || jp_memstat_is_truly_frozen(live_state)) {
+                return;
+            }
+        } else if (errno == ESRCH) {
+            return;
+        }
+    }
+
+    proc_identity_t cur_ident;
+    if (pulse_get_proc_identity(pid, &cur_ident) != 0 ||
+        !memp_is_main_app_binary(cur_ident.path)) {
+        return;
+    }
+    const char *actual_bid = app_bid_for_path(cur_ident.path);
+    if (!actual_bid || strcmp(actual_bid, bid) != 0) {
+        return;
+    }
+
+    int rc = 0, err = 0, log_fail = 0;
+    pthread_mutex_lock(&s_nofreeze_mutex);
+    idx = pulse_wake_nofreeze_find_idx_locked(bid);
+    if (idx >= 0 && pulse_wake_nofreeze_should_skip_locked(&g_pulse_wake_nofreeze[idx], pid, now_mono)) {
+        pthread_mutex_unlock(&s_nofreeze_mutex);
+        return;
+    }
+    bgkill_nofreeze_state_t *ns = NULL;
+    if (idx >= 0) {
+        ns = &g_pulse_wake_nofreeze[idx];
+    } else if (g_npulse_wake_nofreeze < PULSE_MAX_RULES) {
+        ns = &g_pulse_wake_nofreeze[g_npulse_wake_nofreeze++];
+        memset(ns, 0, sizeof(*ns));
+        rst_str_copy(ns->bid, sizeof(ns->bid), bid);
+    } else {
+        pthread_mutex_unlock(&s_nofreeze_mutex);
+        return; /* 满表不调用 cmd 18 flags=0，防止泄漏 */
+    }
+    errno = 0;
+    rc = jp_set_process_freezable(pid, 0);
+    err = (rc != 0) ? errno : 0;
+    {
+        pid_t prev_pid = ns->nf_pid;
+        if (rc == 0) {
+            ns->nf_pid = pid;
+            ns->nf_ident = cur_ident;
+            ns->nf_applied = 1;
+            ns->nf_was_fg = 0;
+            ns->nf_fail_logged = 0;
+            ns->nf_last_apply_mono = now_mono;
+        } else {
+            ns->nf_pid = pid;
+            ns->nf_applied = 0;
+            ns->nf_was_fg = 0;
+            ns->nf_last_apply_mono = now_mono;
+            if (prev_pid != pid || !ns->nf_fail_logged) {
+                ns->nf_fail_logged = 1;
+                log_fail = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&s_nofreeze_mutex);
+
+    if (rc == 0) {
+        JPLOG(JP_INFO, "%-6s wake_nofreeze pid=%d bid=%s rc=0", "PLS", (int)pid, bid);
+    } else if (log_fail) {
+        JPLOG(JP_WARN, "%-6s wake_nofreeze_fail pid=%d bid=%s errno=%d",
+              "PLS", (int)pid, bid, err);
     }
 }
 
@@ -11017,7 +12311,8 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
                 }
             }
         }
-        /* 2. pulse: 移出待处理队列并标记实时前台态 */
+        /* 2. pulse: 移出待处理队列、恢复等待期 nofreeze 并标记实时前台态 */
+        pulse_wake_nofreeze_restore_bid(ev->bid, "fg");
         for (int q = g_npulse_queue - 1; q >= 0; q--) {
             if (g_pulse_queue[q].pid == ev->pid ||
                 strcmp(g_pulse_queue[q].bid, ev->bid) == 0) {
@@ -11090,6 +12385,39 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
                 }
             }
         }
+        /* v0.11.0: 确认真 FG->BG 瞬间对启用态 wake=1 && delay_s>0 的规则施加等待期防冻结，
+         * 抢在 XNU 25-60s 重冻之前生效（在 s_pulse_mutex 外执行 syscall）。 */
+        if (!from_seed && prev_st == JP_BKS_STATE_FOREGROUND &&
+            !g_pulse_cfg_file_absent && g_npulse_rules > 0) {
+            pulse_rule_t wrule;
+            if (pulse_find_rule(ev->bid, &wrule) && wrule.enabled &&
+                wrule.wake && wrule.delay_s > 0) {
+                int can_apply_nf = 0;
+                time_t now_wall = time(NULL);
+                pthread_mutex_lock(&s_pulse_mutex);
+                pulse_app_state_t *pst = pulse_get_app_state(ev->bid, today_str);
+                if (pst) {
+                    int nf_cd = (wrule.n_min > 0 && pst->last_pulse_mono > 0 &&
+                                 (ev->mono - pst->last_pulse_mono) < (time_t)wrule.n_min * 60);
+                    int nf_dm = (pst->day_count >= wrule.daymax);
+                    int nf_gl = (g_pulse_global_today_count >= PULSE_GLOBAL_DAYMAX);
+                    int nf_unresp = (pst->unresponsive && now_wall < pst->unresponsive_until);
+                    int nf_cir = (pulse_circuit_skip_reason(pst, now_wall, ev->mono) != NULL);
+                    if (!pst->restore_tripped_today && !nf_cd && !nf_dm && !nf_gl &&
+                        !nf_unresp && !nf_cir) {
+                        can_apply_nf = 1;
+                    }
+                }
+                pthread_mutex_unlock(&s_pulse_mutex);
+                if (can_apply_nf) {
+                    uint64_t fp_mb = 0;
+                    if (pulse_get_footprint_mb(ev->pid, &fp_mb) == 0 &&
+                        fp_mb > (uint64_t)wrule.target_mb) {
+                        pulse_wake_nofreeze_apply(ev->bid, ev->pid, -1, 0, 0, ev->mono);
+                    }
+                }
+            }
+        }
         if (!from_seed && need_bg_scan_io) {
             if (appmon_is_slow_bgkill_only(ev->bid)) {
                 bgkill_rule_state_t *bst = bgkill_get_rule_state(ev->bid);
@@ -11156,6 +12484,7 @@ static void appmon_apply_single_event(const appmon_event_t *ev, const char *toda
         }
     } else if (ev->state == JP_BKS_STATE_TERMINATED) {
         bgkill_nofreeze_clear_bid_pid(ev->bid, ev->pid);
+        pulse_wake_nofreeze_clear_bid_pid(ev->bid, ev->pid);
         if (ev->pid > 0) {
             (void)appmon_prev_state_swap(ev->bid, ev->pid, 0);
         } else {
@@ -12393,6 +13722,7 @@ int main(int argc, char *argv[]) {
     }
 
     bgkill_nofreeze_restore_all("shutdown");
+    pulse_wake_nofreeze_restore_all("shutdown");
     appmon_close_pipe();
     act_dedup_flush_all();
     int flag_exists = (access(FLAG_PATH, F_OK) == 0) ? 1 : 0;

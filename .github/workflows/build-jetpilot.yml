@@ -94,6 +94,16 @@ jobs:
             tests/test_v095_changes.c -o /tmp/jp_test_bin/v095_changes_tsan -lpthread
           setarch "$(uname -m)" -R /tmp/jp_test_bin/v095_changes_tsan
 
+          gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -std=gnu11 -D_GNU_SOURCE \
+            -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_v0110_t"' -Itests -Isrc \
+            -include tests/jp_apple_compat.h tests/test_v0110_wake_pulse.c -o /tmp/jp_test_bin/v0110_wake_asan -lpthread
+          /tmp/jp_test_bin/v0110_wake_asan
+
+          gcc -O1 -g -fsanitize=thread -std=gnu11 -D_GNU_SOURCE \
+            -Wall -Wextra -Werror -DCONFIG_DIR='"/tmp/jp_v0110_tsan"' -Itests -Isrc \
+            -include tests/jp_apple_compat.h tests/test_v0110_wake_pulse.c -o /tmp/jp_test_bin/v0110_wake_tsan -lpthread
+          setarch "$(uname -m)" -R /tmp/jp_test_bin/v0110_wake_tsan
+
           gcc -O2 -std=gnu11 -Wall -Wextra -Wno-unused-variable -Wno-unused-function \
             tests/test_e1e4.c -o /tmp/jp_test_bin/e1e4
           /tmp/jp_test_bin/e1e4

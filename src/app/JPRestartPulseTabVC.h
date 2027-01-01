@@ -133,7 +133,10 @@
 
 @property (nonatomic, strong) UITableView *tableView;
 @property (nonatomic, assign) NSInteger currentTarget;
+@property (nonatomic, assign) BOOL currentWake;
 @property (nonatomic, assign) NSInteger currentDelay;
+@property (nonatomic, assign) NSInteger savedNormalDelay;
+@property (nonatomic, assign) NSInteger savedWakeDelay;
 @property (nonatomic, assign) NSInteger currentN;
 @property (nonatomic, assign) NSInteger currentDaymax;
 @property (nonatomic, assign) BOOL isEnabled;

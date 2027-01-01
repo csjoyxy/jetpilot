@@ -53,7 +53,12 @@ if [ -z "$ARTIFACT_PATH" ] && [ "$SKIP_ARTIFACT" -eq 0 ] && [ -f "$REPO_ROOT/src
     if [ "$REPO_ROOT/src/JetPilot.tipa" -ot "$REPO_ROOT/src/jetpilotd.c" ]; then
         stale=1
     else
-        for src_file in "$REPO_ROOT"/src/app/*.m "$REPO_ROOT"/src/app/*.h; do
+        for src_file in \
+            "$REPO_ROOT"/src/*.h \
+            "$REPO_ROOT"/src/entitlements-*.plist \
+            "$REPO_ROOT"/src/app/Info.plist \
+            "$REPO_ROOT"/src/app/*.m \
+            "$REPO_ROOT"/src/app/*.h; do
             if [ -e "$src_file" ] && [ "$REPO_ROOT/src/JetPilot.tipa" -ot "$src_file" ]; then
                 stale=1
                 break
@@ -172,6 +177,7 @@ daemon_required_true = [
     "com.apple.frontboard.launchapplications",
     "com.apple.assertiond.app-state-monitor",
     "com.apple.runningboard.process-state",
+    "com.apple.runningboard.assertions.frontboard",
     "com.apple.backboard.client",
 ]
 
@@ -207,12 +213,15 @@ else:
             d_errs.append(f"key {key!r} must be boolean True (got {daemon_pl.get(key)!r})")
     if "get-task-allow" in daemon_pl:
         d_errs.append(f"forbidden key '\''get-task-allow'\'' present (value={daemon_pl.get('\''get-task-allow'\'')!r})")
+    extra = sorted(set(daemon_pl.keys()) - set(daemon_required_true))
+    if extra:
+        d_errs.append(f"unexpected extra key(s): {extra!r}")
     if d_errs:
         failed = True
         for e in d_errs:
             print(f"[FAIL] entitlements-daemon.plist: {e}")
     else:
-        print(f"[OK] entitlements-daemon.plist verified ({len(daemon_required_true)} required <true/> keys, no get-task-allow)")
+        print(f"[OK] entitlements-daemon.plist verified (exact set of {len(daemon_required_true)} required <true/> keys, no get-task-allow)")
 
 # 3a-2: entitlements-app.plist
 app_pl = load_plist(app_path, "entitlements-app.plist")
@@ -235,12 +244,16 @@ else:
         )
     if "get-task-allow" in app_pl:
         a_errs.append(f"forbidden key '\''get-task-allow'\'' present (value={app_pl.get('\''get-task-allow'\'')!r})")
+    app_allowed = set(app_required_true) | {"application-identifier", "com.apple.security.exception.files.absolute-path.read-write"}
+    extra = sorted(set(app_pl.keys()) - app_allowed)
+    if extra:
+        a_errs.append(f"unexpected extra key(s): {extra!r}")
     if a_errs:
         failed = True
         for e in a_errs:
             print(f"[FAIL] entitlements-app.plist: {e}")
     else:
-        print(f"[OK] entitlements-app.plist verified ({len(app_required_true)} required <true/> keys, application-identifier, read-write path, no get-task-allow)")
+        print(f"[OK] entitlements-app.plist verified (exact set of {len(app_allowed)} keys: {len(app_required_true)} required <true/>, application-identifier, read-write path, no get-task-allow)")
 
 sys.exit(1 if failed else 0)
 ' "$ENTITLEMENTS_DAEMON_FILE" "$ENTITLEMENTS_APP_FILE" || ent_rc=$?

@@ -905,8 +905,11 @@
     [self.paramLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [self.paramLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     NSString *nStr = (self.rule.n == 0) ? @"间隔 不限" : [NSString stringWithFormat:@"间隔 %ld 分", (long)self.rule.n];
-    self.paramLabel.text = [NSString stringWithFormat:@"目标 %ld MB · 等待 %ld 秒\n%@ · 每天 %ld 次",
-                            (long)self.rule.target, (long)self.rule.delay, nStr, (long)self.rule.daymax];
+    self.paramLabel.text = self.rule.wake
+        ? [NSString stringWithFormat:@"目标 %ld MB · 等待 %ld 秒 · 延时唤醒\n%@ · 每天 %ld 次",
+           (long)self.rule.target, (long)self.rule.delay, nStr, (long)self.rule.daymax]
+        : [NSString stringWithFormat:@"目标 %ld MB · 等待 %ld 秒\n%@ · 每天 %ld 次",
+           (long)self.rule.target, (long)self.rule.delay, nStr, (long)self.rule.daymax];
     [self addSubview:self.paramLabel];
 
     self.statusLabel = [UILabel new];
@@ -1177,7 +1180,13 @@
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 
     self.currentTarget = (self.rule.target >= kPulseMinTargetMB && self.rule.target <= kPulseMaxTargetMB) ? self.rule.target : 550;
-    self.currentDelay = (self.rule.delay >= 0 && self.rule.delay <= 20) ? self.rule.delay : 10;
+    self.currentWake = self.rule.wake;
+    NSInteger maxDelay = self.currentWake ? kPulseMaxDelaySWake : kPulseMaxDelayS;
+    self.currentDelay = (self.rule.delay >= kPulseMinDelayS && self.rule.delay <= maxDelay)
+                        ? self.rule.delay
+                        : (self.currentWake ? 60 : 10);
+    self.savedNormalDelay = self.currentWake ? 10 : self.currentDelay;
+    self.savedWakeDelay = self.currentWake ? self.currentDelay : 60;
     self.currentN = (self.rule.n >= kPulseMinNMin && self.rule.n <= kPulseMaxNMin) ? self.rule.n : 10;
     self.currentDaymax = (self.rule.daymax >= 1 && self.rule.daymax <= 100) ? self.rule.daymax : 30;
     self.isEnabled = self.rule.enabled;
@@ -1222,9 +1231,10 @@
             [self presentViewController:err animated:YES completion:nil];
             return;
         }
-        if (self.currentDelay < 0 || self.currentDelay > 20) {
+        NSInteger maxDelay = self.currentWake ? kPulseMaxDelaySWake : kPulseMaxDelayS;
+        if (self.currentDelay < kPulseMinDelayS || self.currentDelay > maxDelay) {
             UIAlertController *err = [UIAlertController alertControllerWithTitle:@"等待时间超出范围"
-                                                                         message:@"后台等待时间必须在 0 到 20 秒之间（0 = 一进后台就判定）"
+                                                                         message:[NSString stringWithFormat:@"后台等待时间必须在 0 到 %ld 秒之间（0 = 一进后台就判定）", (long)maxDelay]
                                                                   preferredStyle:UIAlertControllerStyleAlert];
             [err addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
             [self presentViewController:err animated:YES completion:nil];
@@ -1250,6 +1260,7 @@
 
     self.rule.target = self.currentTarget;
     self.rule.delay = self.currentDelay;
+    self.rule.wake = self.currentWake;
     self.rule.n = self.currentN;
     self.rule.daymax = self.currentDaymax;
     self.rule.enabled = self.isEnabled;
@@ -1281,7 +1292,7 @@
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 2;
     if (section == 1) return 1;
-    if (section == 2) return 4;
+    if (section == 2) return 5;
     if (section == 3) return 1;
     return 0;
 }
@@ -1321,7 +1332,9 @@
         JPRestartConfig *restartCfg = [JPRestartConfig loadFromPath:kRestartConfig];
         JPRestartRule *rst = [restartCfg ruleForBundleId:self.rule.bid];
         BOOL overRestartThr = self.isEnabled && rst && rst.isEnabled && rst.thr > 0 && self.currentTarget >= rst.thr;
-        NSString *baseText = [NSString stringWithFormat:@"后台等待时间：%ld 秒（0 = 一进后台就判定）。\n目标内存：进入后台且物理内存达到此值时，向系统设置一个非致命后台内存水位；系统可在内存紧张时优先回收，不保证占用下降，也不会由我们主动结束 App（系统紧张时仍可能按 jetsam 规则终止）", (long)self.currentDelay];
+        NSString *baseText = self.currentWake
+            ? [NSString stringWithFormat:@"延时唤醒（RBS）：切后台满 %ld 秒后通过零注入短时唤醒释放（最长 10 秒，真冻结自动跳过、切前台瞬间退出、无效 App 自动当日冷却）。\n目标内存：进入后台且物理内存达到此值时，向系统设置一个非致命后台内存水位；系统可在内存紧张时优先回收，不会由我们主动结束 App。", (long)self.currentDelay]
+            : [NSString stringWithFormat:@"后台等待时间：%ld 秒（0 = 一进后台就判定）。\n目标内存：进入后台且物理内存达到此值时，向系统设置一个非致命后台内存水位；系统可在内存紧张时优先回收，不保证占用下降，也不会由我们主动结束 App（系统紧张时仍可能按 jetsam 规则终止）", (long)self.currentDelay];
         if (overRestartThr) {
             label.textColor = UIColor.systemOrangeColor;
             label.text = [NSString stringWithFormat:@"⚠️ 当前目标值不低于该 App 的超内存重启阈值（%ld MB）；守护进程仍会先尝试温和释放，并由超内存重启兜底。\n%@", (long)rst.thr, baseText];
@@ -1371,6 +1384,18 @@
         cell.accessoryView = sw;
         return cell;
     } else if (indexPath.section == 2) {
+        if (indexPath.row == 1) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"延时唤醒（RBS）";
+            cell.textLabel.textColor = self.isEnabled ? UIColor.labelColor : UIColor.secondaryLabelColor;
+            UISwitch *sw = [UISwitch new];
+            sw.on = self.currentWake;
+            sw.enabled = self.isEnabled;
+            [sw addTarget:self action:@selector(wakeSwitchToggled:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+            return cell;
+        }
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
         if (!self.isEnabled) {
             cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
@@ -1388,10 +1413,10 @@
             cell.textLabel.text = @"目标内存";
             cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld MB", (long)self.currentTarget];
             if (self.isEnabled) cell.detailTextLabel.textColor = UIColor.systemBlueColor;
-        } else if (indexPath.row == 1) {
+        } else if (indexPath.row == 2) {
             cell.textLabel.text = @"后台等待时间";
             cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld 秒", (long)self.currentDelay];
-        } else if (indexPath.row == 2) {
+        } else if (indexPath.row == 3) {
             cell.textLabel.text = @"释放最小间隔";
             cell.detailTextLabel.text = (self.currentN == 0) ? @"不限" : [NSString stringWithFormat:@"%ld 分钟", (long)self.currentN];
         } else {
@@ -1414,11 +1439,11 @@
         if (!self.isEnabled) return;
         if (indexPath.row == 0) {
             [self promptEditTarget];
-        } else if (indexPath.row == 1) {
-            [self promptEditDelay];
         } else if (indexPath.row == 2) {
-            [self promptEditN];
+            [self promptEditDelay];
         } else if (indexPath.row == 3) {
+            [self promptEditN];
+        } else if (indexPath.row == 4) {
             [self promptEditDaymax];
         }
     } else if (indexPath.section == 3) {
@@ -1428,6 +1453,23 @@
 
 - (void)masterSwitchToggled:(UISwitch *)sender {
     self.isEnabled = sender.isOn;
+    [self.tableView reloadData];
+}
+
+- (void)wakeSwitchToggled:(UISwitch *)sender {
+    BOOL wasWake = self.currentWake;
+    self.currentWake = sender.isOn;
+    if (!wasWake && self.currentWake) {
+        self.savedNormalDelay = self.currentDelay;
+        self.currentDelay = (self.savedWakeDelay >= kPulseMinDelayS && self.savedWakeDelay <= kPulseMaxDelaySWake)
+                            ? self.savedWakeDelay
+                            : 60;
+    } else if (wasWake && !self.currentWake) {
+        self.savedWakeDelay = self.currentDelay;
+        self.currentDelay = (self.savedNormalDelay >= kPulseMinDelayS && self.savedNormalDelay <= kPulseMaxDelayS)
+                            ? self.savedNormalDelay
+                            : 10;
+    }
     [self.tableView reloadData];
 }
 
@@ -1463,25 +1505,84 @@
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)promptCustomWakeDelay {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"自定义后台等待时间"
+                                                                   message:[NSString stringWithFormat:@"请输入 0 到 %ld 之间的秒数", (long)kPulseMaxDelaySWake]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull textField) {
+        textField.keyboardType = UIKeyboardTypeNumberPad;
+        textField.placeholder = [NSString stringWithFormat:@"秒 (0 - %ld)", (long)kPulseMaxDelaySWake];
+        textField.text = [NSString stringWithFormat:@"%ld", (long)self.currentDelay];
+    }];
+
+    __weak typeof(alert) weakAlert = alert;
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        NSString *txt = [weakAlert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        NSScanner *scanner = [NSScanner scannerWithString:txt];
+        NSInteger val = 0;
+        BOOL validNum = [scanner scanInteger:&val] && [scanner isAtEnd];
+        if (txt.length == 0 || !validNum || val < kPulseMinDelayS || val > kPulseMaxDelaySWake) {
+            UIAlertController *err = [UIAlertController alertControllerWithTitle:@"数值超出范围"
+                                                                         message:[NSString stringWithFormat:@"延时唤醒等待时间必须在 0 到 %ld 秒之间", (long)kPulseMaxDelaySWake]
+                                                                  preferredStyle:UIAlertControllerStyleAlert];
+            [err addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [weakSelf presentViewController:err animated:YES completion:nil];
+            return;
+        }
+        weakSelf.currentDelay = val;
+        weakSelf.savedWakeDelay = val;
+        [weakSelf.tableView reloadData];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)promptEditDelay {
+    NSString *msg = self.currentWake
+        ? @"延时唤醒模式：切后台满设定秒数后短时唤醒释放（0–600 秒）；回前台前不会再动"
+        : @"0 = 一进后台就判定；否则切后台满这么多秒后释放一次；回前台前不会再动";
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"设置后台等待时间"
-                                                                   message:@"0 = 一进后台就判定；否则切后台满这么多秒后释放一次；回前台前不会再动"
+                                                                   message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
-    NSArray<NSNumber *> *options = @[@0, @5, @10, @15, @20];
+    NSArray<NSNumber *> *options = self.currentWake
+        ? @[@30, @60, @120, @180, @300, @600]
+        : @[@0, @5, @10, @15, @20];
     for (NSNumber *opt in options) {
         NSInteger s = [opt integerValue];
-        NSString *suffix = (s == self.currentDelay) ? @"（当前）" : (s == 10 ? @"（默认）" : (s == 0 ? @"（立即）" : @""));
+        NSString *suffix = @"";
+        if (s == self.currentDelay) {
+            suffix = @"（当前）";
+        } else if (self.currentWake && s == 60) {
+            suffix = @"（推荐）";
+        } else if (!self.currentWake && s == 10) {
+            suffix = @"（默认）";
+        } else if (!self.currentWake && s == 0) {
+            suffix = @"（立即）";
+        }
         NSString *title = [NSString stringWithFormat:@"%ld 秒%@", (long)s, suffix];
         [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
             weakSelf.currentDelay = s;
+            if (weakSelf.currentWake) {
+                weakSelf.savedWakeDelay = s;
+            } else {
+                weakSelf.savedNormalDelay = s;
+            }
             [weakSelf.tableView reloadData];
+        }]];
+    }
+    if (self.currentWake) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"自定义（0–600 秒）" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf promptCustomWakeDelay];
+            });
         }]];
     }
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
 
     if (alert.popoverPresentationController) {
-        UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1 inSection:2]];
+        UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:2 inSection:2]];
         if (cell) {
             alert.popoverPresentationController.sourceView = cell;
             alert.popoverPresentationController.sourceRect = cell.bounds;
