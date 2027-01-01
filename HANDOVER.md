@@ -11,8 +11,8 @@
 - **App 模块布局（`src/app/`）**：`main.m`、`JPModels.{h,m}`、`JPDaemonManager.{h,m}`、`JPSLCManager.{h,m}`、`JPSharedViews.{h,m}`、`JPMainTabVC.{h,m}`、`JPRestartPulseTabVC.{h,m}`、`JPBgKillTabVC.{h,m}`。
 - **当前状态**：
   - 线上最新正式 Tag：**`v0.9.7`**（`bb39443`，`main` / `origin/main`；Build `49`，2026-12-23 正式发布）。
-  - 当前处于 **`v0.9.10`（Build `52`）正式版**，下一单为越狱 LaunchDaemon 伴侣。
-- **最后活动时间**：2027-01-01（`v0.9.10` Build `52` 正式发版；非主进程误标修复真机过夜验证通过）。
+  - 当前处于 **`v0.10.0`（Build `55`）正式版**（越狱 LaunchDaemon 托管已真机验证）。
+- **最后活动时间**：2027-01-01（`v0.10.0` Build `55` 正式发版；LaunchDaemon 托管真机五项判定通过）。
 
 ---
 
