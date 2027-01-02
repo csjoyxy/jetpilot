@@ -250,7 +250,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.11.1"
+#define JP_VERSION   "0.11.2"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -12980,6 +12980,278 @@ static int jp_restart_sm_wait_ms(int sm_state, const struct timespec *t_launch,
 
 static int g_launchd_mode = 0;
 
+#define JP_LAUNCHD_SELF_TARGET_BAND     90  /* <=95 红线内，高于后台/冻结/受保护 App (20..75) 与 frida-server (40) */
+#define JP_LAUNCHD_SELF_MIN_MEMLIMIT_MB 32  /* 实测峰值 ~4MB 的 8 倍，保留硬封顶防异常泄漏 */
+#define JP_LAUNCHD_SELF_DRIFT_CD_SEC    60  /* 慢轮漂移补抬冷却（秒） */
+#define JP_LAUNCHD_SELF_DRIFT_MAX_FAIL  3   /* 连续失败 3 次闩锁停试，防刷 syscall/日志 */
+
+#ifndef PROC_DIRTY_TRACK
+#define PROC_DIRTY_TRACK           0x1U
+#define PROC_DIRTY_ALLOW_IDLE_EXIT 0x2U
+#define PROC_DIRTY_IS_DIRTY        0x4U
+#endif
+
+static time_t   s_self_guard_last_drift_mono = 0;
+static int      s_self_guard_drift_fail_streak = 0;
+static int      s_self_guard_drift_latched = 0;
+static uint64_t s_self_guard_reassert_cnt = 0;
+
+#ifdef JP_TEST_SELF_GUARD_HOOKS
+static int (*jp_test_hook_self_dirty_apply)(int *dirty_before_out, int *dirty_after_out) = NULL;
+static int (*jp_test_hook_self_read_band)(int32_t *band_out) = NULL;
+static int (*jp_test_hook_self_set_priority)(int32_t band) = NULL;
+static int (*jp_test_hook_self_get_memlimit)(memorystatus_memlimit_properties_t *out) = NULL;
+static int (*jp_test_hook_self_set_memlimit)(const memorystatus_memlimit_properties_t *in) = NULL;
+#endif
+
+static int jp_self_guard_env_disabled(void) {
+    const char *v = getenv("JP_SELF_GUARD");
+    return (v && strcmp(v, "0") == 0) ? 1 : 0;
+}
+
+static int jp_self_dirty_apply(int *dirty_before_out, int *dirty_after_out) {
+    if (dirty_before_out) *dirty_before_out = -1;
+    if (dirty_after_out) *dirty_after_out = -1;
+#ifdef JP_TEST_SELF_GUARD_HOOKS
+    if (jp_test_hook_self_dirty_apply) {
+        return jp_test_hook_self_dirty_apply(dirty_before_out, dirty_after_out);
+    }
+#endif
+    void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+    if (!h) return -1;
+
+    typedef int (*jp_proc_get_dirty_fn)(pid_t, uint32_t *);
+    typedef int (*jp_proc_set_dirty_fn)(pid_t, bool);
+    jp_proc_get_dirty_fn fn_get = NULL;
+    jp_proc_set_dirty_fn fn_set = NULL;
+    void *sym_get = dlsym(h, "proc_get_dirty");
+    void *sym_set = dlsym(h, "proc_set_dirty");
+    memcpy(&fn_get, &sym_get, sizeof(fn_get));
+    memcpy(&fn_set, &sym_set, sizeof(fn_set));
+
+    if (!fn_get && !fn_set) {
+        dlclose(h);
+        return -1;
+    }
+
+    pid_t me = getpid();
+    int db = -1;
+    int da = -1;
+    if (fn_get) {
+        uint32_t fl = 0;
+        if (fn_get(me, &fl) == 0) {
+            db = (int)fl;
+            da = (int)fl;
+        }
+    }
+
+    int rc = 0;
+    if (fn_set) {
+        if (db < 0 || (((uint32_t)db & PROC_DIRTY_IS_DIRTY) == 0U)) {
+            rc = fn_set(me, true);
+            if (fn_get) {
+                uint32_t fl2 = 0;
+                if (fn_get(me, &fl2) == 0) {
+                    da = (int)fl2;
+                }
+            }
+        }
+    } else {
+        rc = -1;
+    }
+
+    dlclose(h);
+    if (dirty_before_out) *dirty_before_out = db;
+    if (dirty_after_out) *dirty_after_out = da;
+    return rc;
+}
+
+static int jp_self_set_priority_raw(int32_t target_band) {
+#ifdef JP_TEST_SELF_GUARD_HOOKS
+    if (jp_test_hook_self_set_priority) {
+        return jp_test_hook_self_set_priority(target_band);
+    }
+#endif
+    memorystatus_priority_properties_t props = { target_band, 0 };
+    errno = 0;
+    int rc = memorystatus_control(MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES,
+                                  getpid(), 0, &props, sizeof(props));
+    if (rc != 0) {
+        int saved_errno = errno;
+        return saved_errno != 0 ? saved_errno : EIO;
+    }
+    return 0;
+}
+
+static void jp_launchd_self_guard_init(void) {
+    s_self_guard_last_drift_mono = 0;
+    s_self_guard_drift_fail_streak = 0;
+    s_self_guard_drift_latched = 0;
+    s_self_guard_reassert_cnt = 0;
+
+    if (!g_launchd_mode) return;
+    if (jp_self_guard_env_disabled()) {
+        JPLOG(JP_INFO, "SELF_JETSAM launchd=1 disabled=env");
+        return;
+    }
+
+    int dirty_before = -1, dirty_after = -1;
+    int dirty_rc = jp_self_dirty_apply(&dirty_before, &dirty_after);
+
+    int32_t prio_before = -1, prio_after = -1;
+    int prio_rc = 0;
+    int read_rc = 0;
+#ifdef JP_TEST_SELF_GUARD_HOOKS
+    if (jp_test_hook_self_read_band) {
+        read_rc = jp_test_hook_self_read_band(&prio_before);
+    } else
+#endif
+    {
+        read_rc = jp_read_current_band(getpid(), &prio_before);
+    }
+    if (read_rc == 0) {
+        if (prio_before < JP_LAUNCHD_SELF_TARGET_BAND) {
+            prio_rc = jp_self_set_priority_raw(JP_LAUNCHD_SELF_TARGET_BAND);
+            if (prio_rc == 0) {
+                int32_t reread = -1;
+                int rr_rc = 0;
+#ifdef JP_TEST_SELF_GUARD_HOOKS
+                if (jp_test_hook_self_read_band) {
+                    rr_rc = jp_test_hook_self_read_band(&reread);
+                } else
+#endif
+                {
+                    rr_rc = jp_read_current_band(getpid(), &reread);
+                }
+                prio_after = (rr_rc == 0) ? reread : JP_LAUNCHD_SELF_TARGET_BAND;
+            } else {
+                prio_after = prio_before;
+            }
+        } else {
+            prio_after = prio_before;
+            prio_rc = 0;
+        }
+    } else {
+        prio_before = -1;
+        prio_after = -1;
+        prio_rc = -1;
+    }
+
+    memorystatus_memlimit_properties_t ml_before, ml_after;
+    memset(&ml_before, 0, sizeof(ml_before));
+    memset(&ml_after, 0, sizeof(ml_after));
+    int ml_get_rc = 0;
+    int ml_rc = 0;
+#ifdef JP_TEST_SELF_GUARD_HOOKS
+    if (jp_test_hook_self_get_memlimit) {
+        ml_get_rc = jp_test_hook_self_get_memlimit(&ml_before);
+    } else
+#endif
+    {
+        ml_get_rc = pulse_get_memlimit_props(getpid(), &ml_before);
+    }
+    if (ml_get_rc == 0) {
+        ml_after = ml_before;
+        memorystatus_memlimit_properties_t ml_new = ml_before;
+        int need_set = 0;
+        if (ml_before.memlimit_active > 0 &&
+            ml_before.memlimit_active < JP_LAUNCHD_SELF_MIN_MEMLIMIT_MB) {
+            ml_new.memlimit_active = JP_LAUNCHD_SELF_MIN_MEMLIMIT_MB;
+            need_set = 1;
+        }
+        if (ml_before.memlimit_inactive > 0 &&
+            ml_before.memlimit_inactive < JP_LAUNCHD_SELF_MIN_MEMLIMIT_MB) {
+            ml_new.memlimit_inactive = JP_LAUNCHD_SELF_MIN_MEMLIMIT_MB;
+            need_set = 1;
+        }
+        if (need_set) {
+#ifdef JP_TEST_SELF_GUARD_HOOKS
+            if (jp_test_hook_self_set_memlimit) {
+                ml_rc = jp_test_hook_self_set_memlimit(&ml_new);
+            } else
+#endif
+            {
+                ml_rc = pulse_set_memlimit_props(getpid(), &ml_new);
+            }
+            if (ml_rc == 0) {
+                memorystatus_memlimit_properties_t ml_reread;
+                memset(&ml_reread, 0, sizeof(ml_reread));
+                int rr_ml = 0;
+#ifdef JP_TEST_SELF_GUARD_HOOKS
+                if (jp_test_hook_self_get_memlimit) {
+                    rr_ml = jp_test_hook_self_get_memlimit(&ml_reread);
+                } else
+#endif
+                {
+                    rr_ml = pulse_get_memlimit_props(getpid(), &ml_reread);
+                }
+                ml_after = (rr_ml == 0) ? ml_reread : ml_new;
+            }
+        }
+    } else {
+        ml_rc = ml_get_rc;
+    }
+
+    char pb_s[24], pa_s[24], db_s[24], da_s[24], ab_s[32], aa_s[32], ib_s[32], ia_s[32];
+    if (read_rc == 0) {
+        snprintf(pb_s, sizeof(pb_s), "%d", (int)prio_before);
+        snprintf(pa_s, sizeof(pa_s), "%d", (int)prio_after);
+    } else {
+        snprintf(pb_s, sizeof(pb_s), "NA");
+        snprintf(pa_s, sizeof(pa_s), "NA");
+    }
+    if (dirty_before >= 0) snprintf(db_s, sizeof(db_s), "0x%x", (unsigned)dirty_before);
+    else                   snprintf(db_s, sizeof(db_s), "NA");
+    if (dirty_after >= 0)  snprintf(da_s, sizeof(da_s), "0x%x", (unsigned)dirty_after);
+    else                   snprintf(da_s, sizeof(da_s), "NA");
+    if (ml_get_rc == 0) {
+        snprintf(ab_s, sizeof(ab_s), "%d/0x%x", (int)ml_before.memlimit_active, (unsigned)ml_before.memlimit_active_attr);
+        snprintf(aa_s, sizeof(aa_s), "%d/0x%x", (int)ml_after.memlimit_active, (unsigned)ml_after.memlimit_active_attr);
+        snprintf(ib_s, sizeof(ib_s), "%d/0x%x", (int)ml_before.memlimit_inactive, (unsigned)ml_before.memlimit_inactive_attr);
+        snprintf(ia_s, sizeof(ia_s), "%d/0x%x", (int)ml_after.memlimit_inactive, (unsigned)ml_after.memlimit_inactive_attr);
+    } else {
+        snprintf(ab_s, sizeof(ab_s), "NA");
+        snprintf(aa_s, sizeof(aa_s), "NA");
+        snprintf(ib_s, sizeof(ib_s), "NA");
+        snprintf(ia_s, sizeof(ia_s), "NA");
+    }
+    JPLOG(JP_INFO, "SELF_JETSAM launchd=1 prio=%s->%s dirty=%s->%s active=%s->%s inactive=%s->%s rc=%d/%d/%d",
+          pb_s, pa_s, db_s, da_s, ab_s, aa_s, ib_s, ia_s, dirty_rc, prio_rc, ml_rc);
+}
+
+static int jp_launchd_self_guard_on_drift(int32_t cur_band, time_t now_mono) {
+    if (!g_launchd_mode || jp_self_guard_env_disabled() || s_self_guard_drift_latched) {
+        return 0;
+    }
+    if (cur_band >= JP_LAUNCHD_SELF_TARGET_BAND) {
+        s_self_guard_drift_fail_streak = 0;
+        return 0;
+    }
+    if (s_self_guard_last_drift_mono > 0 &&
+        now_mono >= s_self_guard_last_drift_mono &&
+        (now_mono - s_self_guard_last_drift_mono) < JP_LAUNCHD_SELF_DRIFT_CD_SEC) {
+        return 0;
+    }
+    s_self_guard_last_drift_mono = now_mono;
+    int rc = jp_self_set_priority_raw(JP_LAUNCHD_SELF_TARGET_BAND);
+    if (rc == 0) {
+        s_self_guard_drift_fail_streak = 0;
+        s_self_guard_reassert_cnt++;
+        JPLOG(JP_INFO, "SELF_JETSAM reassert cur=%d->%d n=%llu",
+              (int)cur_band, JP_LAUNCHD_SELF_TARGET_BAND,
+              (unsigned long long)s_self_guard_reassert_cnt);
+        return 1;
+    }
+    s_self_guard_drift_fail_streak++;
+    if (s_self_guard_drift_fail_streak >= JP_LAUNCHD_SELF_DRIFT_MAX_FAIL) {
+        s_self_guard_drift_latched = 1;
+    }
+    JPLOG(JP_WARN, "SELF_JETSAM reassert_fail cur=%d target=%d err=%d(%s) latched=%d",
+          (int)cur_band, JP_LAUNCHD_SELF_TARGET_BAND,
+          rc, jp_errno_tag(rc), s_self_guard_drift_latched);
+    return -1;
+}
+
 /* --launchd 模式下决定进程退出码：
  *   - 非 launchd 模式：恒返回 0（完全保持 TrollStore 既有语义）；
  *   - launchd 模式：
@@ -13192,6 +13464,7 @@ int main(int argc, char *argv[]) {
     mempressure_init();  /* 前台 App 内存压力触发初始化 (v0.7.0) */
     /* E4: 启动探测定向查询命令，决定快轮初始模式（三级兜底见 fast_scan_probe） */
     fast_scan_probe();
+    jp_launchd_self_guard_init();
     {
         int init_cfg_chg = 0;
         (void)load_config(&init_cfg_chg);
@@ -13480,10 +13753,14 @@ int main(int argc, char *argv[]) {
              * restart/bgkill/pulse 的 rst_ensure_app_procs 同轮直接复用。 */
             s_napp_procs = 0;
             s_app_proc_epoch = s_round_epoch;
+            pid_t self_pid = getpid();
             for (int i = 0; i < count; i++) {
                 pid_t pid = list[i].pid;
                 int32_t cur = list[i].priority;
                 if (pid <= 0) continue;
+                if (g_launchd_mode && pid == self_pid) {
+                    (void)jp_launchd_self_guard_on_drift(cur, now_mono_start);
+                }
 
                 char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
                 g_self.n_pidpath++;

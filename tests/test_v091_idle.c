@@ -40,6 +40,7 @@ static int jp_test_ferror(FILE *fp);
 
 #define JP_TEST_LOG_SINK 1
 #define JP_TEST_CUSTOM_NOTIFY_SUSPEND 1
+#define JP_TEST_SELF_GUARD_HOOKS 1
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -2706,8 +2707,48 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
               strstr(xml, "<false/>") != NULL &&
               strstr(xml, "<integer>5</integer>") != NULL &&
               strstr(xml, "<integer>10</integer>") != NULL &&
+              strstr(xml, "<key>ProcessType</key>") != NULL &&
+              strstr(xml, "<string>Standard</string>") != NULL &&
+              strstr(xml, "<key>EnablePressuredExit</key>") != NULL &&
+              strstr(xml, "<key>EnableTransactions</key>") != NULL &&
               strstr(xml, "PathState") == NULL,
-              "12.2 generated XML contains all required keys and zero PathState");
+              "12.2 generated XML contains all required keys + v2 guard keys and zero PathState");
+        CHECK(jp_jb_plist_has_v2_guard_keys(xml, strlen(xml)) == 1,
+              "12.2 generated XML passes jp_jb_plist_has_v2_guard_keys");
+
+        const char *xml_legacy_v0100 =
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+            "<key>Label</key><string>com.lili.jetpilotd</string>"
+            "<key>ProgramArguments</key><array><string>/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd</string>"
+            "<string>--launchd</string></array><key>RunAtLoad</key><true/>"
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"
+            "<key>ThrottleInterval</key><integer>5</integer></dict></plist>";
+        const char *xml_bad_epe =
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+            "<key>Label</key><string>com.lili.jetpilotd</string>"
+            "<key>ProgramArguments</key><array><string>/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd</string>"
+            "<string>--launchd</string></array><key>RunAtLoad</key><true/>"
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"
+            "<key>ThrottleInterval</key><integer>5</integer>"
+            "<key>ProcessType</key><string>Standard</string>"
+            "<key>EnablePressuredExit</key><true/>"
+            "<key>EnableTransactions</key><false/></dict></plist>";
+        const char *xml_bad_pt =
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>"
+            "<key>Label</key><string>com.lili.jetpilotd</string>"
+            "<key>ProgramArguments</key><array><string>/var/containers/Bundle/Application/U1/JetPilot.app/jetpilotd</string>"
+            "<string>--launchd</string></array><key>RunAtLoad</key><true/>"
+            "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"
+            "<key>ThrottleInterval</key><integer>5</integer>"
+            "<key>ProcessType</key><string>Background</string>"
+            "<key>EnablePressuredExit</key><false/>"
+            "<key>EnableTransactions</key><false/></dict></plist>";
+        CHECK(jp_jb_validate_plist_xml(xml_legacy_v0100, strlen(xml_legacy_v0100), NULL, 0) == 0 &&
+              jp_jb_plist_has_v2_guard_keys(xml_legacy_v0100, strlen(xml_legacy_v0100)) == 0,
+              "12.2 legacy v0.10.0 XML validates structurally but lacks v2 guard keys");
+        CHECK(jp_jb_plist_has_v2_guard_keys(xml_bad_epe, strlen(xml_bad_epe)) == 0 &&
+              jp_jb_plist_has_v2_guard_keys(xml_bad_pt, strlen(xml_bad_pt)) == 0,
+              "12.2 wrong v2 guard key values rejected by jp_jb_plist_has_v2_guard_keys");
 
         /* Dirty / injection daemon paths rejected */
         const char *bad_paths[] = {
@@ -3005,6 +3046,10 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
                 "<plist version=\"1.0\">\n"
                 "<dict>\n"
+                "\t<key>EnablePressuredExit</key>\n"
+                "\t<false/>\n"
+                "\t<key>EnableTransactions</key>\n"
+                "\t<false/>\n"
                 "\t<key>ExitTimeOut</key>\n"
                 "\t<integer>10</integer>\n"
                 "\t<key>GroupName</key>\n"
@@ -3016,6 +3061,8 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
                 "\t</dict>\n"
                 "\t<key>Label</key>\n"
                 "\t<string>com.lili.jetpilotd</string>\n"
+                "\t<key>ProcessType</key>\n"
+                "\t<string>Standard</string>\n"
                 "\t<key>ProgramArguments</key>\n"
                 "\t<array>\n"
                 "\t\t<string>%s</string>\n"
@@ -3145,6 +3192,42 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
                   jp_jb_program_matches_expected(vpl_var, other_var, u1_var) == 0,
                   "12.3c same UUID different app Other.app vs JetPilot.app -> STALE_PATH");
 
+            /* 5) Legacy v0.10.0 plist (missing v2 guard keys) triggers STALE_PATH for smooth upgrade (NOT SYNCED, NOT CORRUPT) */
+            static const char kLegacyV0100PlistFmt[] =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\">\n"
+                "<dict>\n"
+                "\t<key>ExitTimeOut</key>\n"
+                "\t<integer>10</integer>\n"
+                "\t<key>GroupName</key>\n"
+                "\t<string>wheel</string>\n"
+                "\t<key>KeepAlive</key>\n"
+                "\t<dict>\n"
+                "\t\t<key>SuccessfulExit</key>\n"
+                "\t\t<false/>\n"
+                "\t</dict>\n"
+                "\t<key>Label</key>\n"
+                "\t<string>com.lili.jetpilotd</string>\n"
+                "\t<key>ProgramArguments</key>\n"
+                "\t<array>\n"
+                "\t\t<string>%s</string>\n"
+                "\t\t<string>--launchd</string>\n"
+                "\t</array>\n"
+                "\t<key>RunAtLoad</key>\n"
+                "\t<true/>\n"
+                "\t<key>ThrottleInterval</key>\n"
+                "\t<integer>5</integer>\n"
+                "\t<key>UserName</key>\n"
+                "\t<string>root</string>\n"
+                "</dict>\n"
+                "</plist>\n";
+            snprintf(xml_patched, sizeof(xml_patched), kLegacyV0100PlistFmt, u1_var);
+            jb_test_write_file(pl_rw, xml_patched, 0644);
+            CHECK(jp_jb_inspect_plist(pl_rw, u1_var, actual, sizeof(actual)) == JP_JB_PLIST_STALE_PATH &&
+                  strcmp(actual, u1_var) == 0,
+                  "12.3c legacy v0.10.0 plist without v2 guard keys -> STALE_PATH (smooth upgrade, not CORRUPT)");
+
             /* Restore pl_rw to clean bin2 before subsequent remove checks */
             CHECK(jp_jb_write_plist_atomic_ex(pl_rw, bin2, 0, apps_rw, apps_rw) == 0,
                   "12.3c restore pl_rw to bin2");
@@ -3234,14 +3317,22 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
                   strstr(m_beg, "jp_jb_write_plist_atomic_diag(") != NULL &&
                   strstr(m_beg, "jp_jb_remove_plist_diag(") != NULL &&
                   strstr(m_beg, "flag_absent") != NULL &&
-                  strstr(m_beg, "jp_launchd_exit_code(") != NULL,
-                  "12.5 jetpilotd.c main() has --launchd, --jb-write-plist, --jb-remove-plist, diag calls, flag_absent, jp_launchd_exit_code(");
+                  strstr(m_beg, "jp_launchd_exit_code(") != NULL &&
+                  strstr(m_beg, "jp_launchd_self_guard_init()") != NULL &&
+                  strstr(m_beg, "jp_launchd_self_guard_on_drift(") != NULL,
+                  "12.5 jetpilotd.c main() has --launchd, --jb-write-plist, --jb-remove-plist, diag calls, flag_absent, jp_launchd_exit_code(, self_guard hooks");
+            CHECK(strstr(jsrc, "RTLD_DEFAULT") == NULL,
+                  "12.5 src/jetpilotd.c forbids RTLD_DEFAULT (POSIX dlopen libSystem.B.dylib only)");
 
             /* jp_jb_launchd.h */
             CHECK(strstr(jbh, "fopen(") == NULL &&
                   strstr(jbh, "system(") == NULL &&
-                  strstr(jbh, "popen(") == NULL,
-                  "12.5 jp_jb_launchd.h has zero fopen/system/popen");
+                  strstr(jbh, "popen(") == NULL &&
+                  strstr(jbh, "EnablePressuredExit") != NULL &&
+                  strstr(jbh, "EnableTransactions") != NULL &&
+                  strstr(jbh, "ProcessType") != NULL &&
+                  strstr(jbh, "jp_jb_plist_has_v2_guard_keys(") != NULL,
+                  "12.5 jp_jb_launchd.h has zero fopen/system/popen and includes v2 guard keys + helper");
             const char *bp_beg = strstr(jbh, "jp_jb_build_plist_xml(");
             const char *bp_end = bp_beg ? strstr(bp_beg, "\n}\n") : NULL;
             CHECK(bp_beg && bp_end, "12.5 locate jp_jb_build_plist_xml body");
@@ -3387,6 +3478,244 @@ static void test_task_20270101_jb_launchd_and_slc(void) {
     printf("[12] task-20270101-01 JB LaunchDaemon companion + SLC skip logs OK\n");
 }
 
+/* ---- 12.6 jp_launchd_self_guard white-box behavior mocks & tests ---- */
+static int g_sg_dirty_calls = 0;
+static int g_sg_dirty_before = -1;
+static int g_sg_dirty_after = -1;
+static int g_sg_dirty_rc = 0;
+
+static int32_t g_sg_band = 10;
+static int g_sg_read_band_rc = 0;
+static int g_sg_set_prio_calls = 0;
+static int g_sg_set_prio_rc = 0;
+static int32_t g_sg_last_set_band = -1;
+
+static memorystatus_memlimit_properties_t g_sg_ml;
+static int g_sg_get_ml_rc = 0;
+static int g_sg_set_ml_calls = 0;
+static int g_sg_set_ml_rc = 0;
+static memorystatus_memlimit_properties_t g_sg_last_set_ml;
+
+static void sg_mock_reset(void) {
+    g_sg_dirty_calls = 0;
+    g_sg_dirty_before = -1;
+    g_sg_dirty_after = -1;
+    g_sg_dirty_rc = 0;
+    g_sg_band = 10;
+    g_sg_read_band_rc = 0;
+    g_sg_set_prio_calls = 0;
+    g_sg_set_prio_rc = 0;
+    g_sg_last_set_band = -1;
+    memset(&g_sg_ml, 0, sizeof(g_sg_ml));
+    g_sg_get_ml_rc = 0;
+    g_sg_set_ml_calls = 0;
+    g_sg_set_ml_rc = 0;
+    memset(&g_sg_last_set_ml, 0, sizeof(g_sg_last_set_ml));
+}
+
+static int sg_mock_dirty_apply(int *dirty_before_out, int *dirty_after_out) {
+    g_sg_dirty_calls++;
+    if (dirty_before_out) *dirty_before_out = g_sg_dirty_before;
+    if (dirty_after_out) *dirty_after_out = g_sg_dirty_after;
+    return g_sg_dirty_rc;
+}
+
+static int sg_mock_read_band(int32_t *band_out) {
+    if (g_sg_read_band_rc != 0) return g_sg_read_band_rc;
+    if (band_out) *band_out = g_sg_band;
+    return 0;
+}
+
+static int sg_mock_set_priority(int32_t band) {
+    g_sg_set_prio_calls++;
+    g_sg_last_set_band = band;
+    if (g_sg_set_prio_rc != 0) return g_sg_set_prio_rc;
+    g_sg_band = band;
+    return 0;
+}
+
+static int sg_mock_get_memlimit(memorystatus_memlimit_properties_t *out) {
+    if (g_sg_get_ml_rc != 0) return g_sg_get_ml_rc;
+    if (out) *out = g_sg_ml;
+    return 0;
+}
+
+static int sg_mock_set_memlimit(const memorystatus_memlimit_properties_t *in) {
+    g_sg_set_ml_calls++;
+    if (in) g_sg_last_set_ml = *in;
+    if (g_sg_set_ml_rc != 0) return g_sg_set_ml_rc;
+    if (in) g_sg_ml = *in;
+    return 0;
+}
+
+static void test_task_20270102_02_launchd_self_guard(void) {
+    printf("[12.6] Testing launchd=1 self-guard (dirty + prio + memlimit + drift throttle)...\n");
+
+    jp_test_hook_self_dirty_apply  = sg_mock_dirty_apply;
+    jp_test_hook_self_read_band    = sg_mock_read_band;
+    jp_test_hook_self_set_priority = sg_mock_set_priority;
+    jp_test_hook_self_get_memlimit = sg_mock_get_memlimit;
+    jp_test_hook_self_set_memlimit = sg_mock_set_memlimit;
+    unsetenv("JP_SELF_GUARD");
+
+    /* (a) launchd=0: zero action, zero logs, g_set_fail_total untouched */
+    {
+        sg_mock_reset();
+        test_logs_reset();
+        g_set_fail_total = 0;
+        g_launchd_mode = 0;
+        g_sg_band = 10;
+        g_sg_ml.memlimit_active = 6;
+        g_sg_ml.memlimit_active_attr = 0x1;
+        g_sg_ml.memlimit_inactive = 6;
+        g_sg_ml.memlimit_inactive_attr = 0x1;
+
+        jp_launchd_self_guard_init();
+        CHECK(g_sg_dirty_calls == 0 && g_sg_set_prio_calls == 0 && g_sg_set_ml_calls == 0 &&
+              test_logs_count_substr("SELF_JETSAM") == 0 && g_set_fail_total == 0,
+              "12.6(a) launchd=0 performs zero writes, zero SELF_JETSAM logs, zero fail counters");
+    }
+
+    /* (b) launchd=1: normal raise to 90 + dirty + memlimit floor 32MB preserving attrs */
+    {
+        sg_mock_reset();
+        test_logs_reset();
+        g_launchd_mode = 1;
+        g_sg_band = 10;
+        g_sg_dirty_before = 0x3;
+        g_sg_dirty_after = 0x5;
+        g_sg_dirty_rc = 0;
+        g_sg_ml.memlimit_active = 6;
+        g_sg_ml.memlimit_active_attr = 0x1;
+        g_sg_ml.memlimit_inactive = 6;
+        g_sg_ml.memlimit_inactive_attr = 0x1;
+
+        jp_launchd_self_guard_init();
+        char log_line[1024] = {0};
+        CHECK(g_sg_dirty_calls == 1 && g_sg_set_prio_calls == 1 && g_sg_last_set_band == 90 &&
+              g_sg_set_ml_calls == 1 &&
+              g_sg_last_set_ml.memlimit_active == 32 && g_sg_last_set_ml.memlimit_active_attr == 0x1 &&
+              g_sg_last_set_ml.memlimit_inactive == 32 && g_sg_last_set_ml.memlimit_inactive_attr == 0x1,
+              "12.6(b) launchd=1 raises prio->90, sets dirty, floors active/inactive->32 preserving attr 0x1");
+        CHECK(test_logs_find_last("SELF_JETSAM launchd=1 prio=10->90 dirty=0x3->0x5 active=6/0x1->32/0x1 inactive=6/0x1->32/0x1 rc=0/0/0",
+                                  log_line, sizeof(log_line)),
+              "12.6(b) SELF_JETSAM log line matches exact expected fields");
+    }
+
+    /* (c) never lower band (>=90) & never lower existing large/unlimited memlimit */
+    {
+        sg_mock_reset();
+        test_logs_reset();
+        g_launchd_mode = 1;
+        g_sg_band = 180;
+        g_sg_dirty_before = -1;
+        g_sg_dirty_after = -1;
+        g_sg_dirty_rc = EINVAL;
+        g_sg_ml.memlimit_active = -1;
+        g_sg_ml.memlimit_active_attr = 0x0;
+        g_sg_ml.memlimit_inactive = 64;
+        g_sg_ml.memlimit_inactive_attr = 0x1;
+
+        jp_launchd_self_guard_init();
+        char log_line[1024] = {0};
+        CHECK(g_sg_set_prio_calls == 0 && g_sg_set_ml_calls == 0 &&
+              test_logs_find_last("prio=180->180", log_line, sizeof(log_line)),
+              "12.6(c) prio=180, active=-1, inactive=64 -> zero SET_PRIORITY & zero SET_MEMLIMIT");
+    }
+
+    /* (d) only one side < 32 raises only the low side */
+    {
+        sg_mock_reset();
+        test_logs_reset();
+        g_launchd_mode = 1;
+        g_sg_band = 0;
+        g_sg_ml.memlimit_active = 64;
+        g_sg_ml.memlimit_active_attr = 0x1;
+        g_sg_ml.memlimit_inactive = 8;
+        g_sg_ml.memlimit_inactive_attr = 0x0;
+
+        jp_launchd_self_guard_init();
+        CHECK(g_sg_set_prio_calls == 1 && g_sg_last_set_band == 90 &&
+              g_sg_set_ml_calls == 1 &&
+              g_sg_last_set_ml.memlimit_active == 64 && g_sg_last_set_ml.memlimit_active_attr == 0x1 &&
+              g_sg_last_set_ml.memlimit_inactive == 32 && g_sg_last_set_ml.memlimit_inactive_attr == 0x0,
+              "12.6(d) prio=0, active=64/0x1, inactive=8/0x0 -> raises only inactive to 32/0x0");
+    }
+
+    /* (e) JP_SELF_GUARD=0 escape hatch */
+    {
+        sg_mock_reset();
+        test_logs_reset();
+        g_launchd_mode = 1;
+        g_sg_band = 10;
+        g_sg_ml.memlimit_active = 6;
+        g_sg_ml.memlimit_inactive = 6;
+        setenv("JP_SELF_GUARD", "0", 1);
+
+        jp_launchd_self_guard_init();
+        char log_line[1024] = {0};
+        CHECK(g_sg_dirty_calls == 0 && g_sg_set_prio_calls == 0 && g_sg_set_ml_calls == 0 &&
+              test_logs_find_last("SELF_JETSAM launchd=1 disabled=env", log_line, sizeof(log_line)),
+              "12.6(e) JP_SELF_GUARD=0 skips all writes and logs disabled=env");
+        unsetenv("JP_SELF_GUARD");
+    }
+
+    /* (f) failure isolation + slow-scan drift reassert throttle + clock rollback + 3-fail latch */
+    {
+        sg_mock_reset();
+        test_logs_reset();
+        g_set_fail_total = 0;
+        g_launchd_mode = 1;
+        g_sg_band = 10;
+        g_sg_set_prio_rc = EPERM;
+        g_sg_ml.memlimit_active = 64;
+        g_sg_ml.memlimit_inactive = 64;
+
+        jp_launchd_self_guard_init();
+        CHECK(g_sg_set_prio_calls == 1 && g_set_fail_total == 0,
+              "12.6(f) EPERM on self SET_PRIORITY does not pollute g_set_fail_total");
+
+        /* Drift throttle + clock rollback on success */
+        g_sg_set_prio_calls = 0;
+        g_sg_set_prio_rc = 0;
+        CHECK(jp_launchd_self_guard_on_drift(10, 1000) == 1 && s_self_guard_reassert_cnt == 1,
+              "12.6(f) drift cur=10 @ t=1000 triggers reassert #1");
+        CHECK(jp_launchd_self_guard_on_drift(10, 1030) == 0 && s_self_guard_reassert_cnt == 1 && g_sg_set_prio_calls == 1,
+              "12.6(f) drift cur=10 @ t=1030 throttled within 60s cooldown");
+        CHECK(jp_launchd_self_guard_on_drift(10, 1060) == 1 && s_self_guard_reassert_cnt == 2 && g_sg_set_prio_calls == 2,
+              "12.6(f) drift cur=10 @ t=1060 triggers reassert #2 after 60s");
+        CHECK(jp_launchd_self_guard_on_drift(10, 1050) == 1 && s_self_guard_reassert_cnt == 3 && g_sg_set_prio_calls == 3,
+              "12.6(f) drift cur=10 @ t=1050 (<1060 clock rollback) still triggers without deadlock");
+
+        /* 3 consecutive EPERM failures -> latch on 3rd, 4th skips kernel call */
+        test_logs_reset();
+        g_sg_set_prio_calls = 0;
+        g_sg_set_prio_rc = EPERM;
+        CHECK(jp_launchd_self_guard_on_drift(10, 2000) == -1 && s_self_guard_drift_latched == 0,
+              "12.6(f) drift fail #1 returns -1, not yet latched");
+        CHECK(jp_launchd_self_guard_on_drift(10, 2060) == -1 && s_self_guard_drift_latched == 0,
+              "12.6(f) drift fail #2 returns -1, not yet latched");
+        CHECK(jp_launchd_self_guard_on_drift(10, 2120) == -1 && s_self_guard_drift_latched == 1,
+              "12.6(f) drift fail #3 returns -1 and sets latched=1");
+        char fail_line[1024] = {0};
+        CHECK(test_logs_find_last("SELF_JETSAM reassert_fail", fail_line, sizeof(fail_line)) &&
+              strstr(fail_line, "latched=1") != NULL,
+              "12.6(f) drift fail #3 logs SELF_JETSAM reassert_fail ... latched=1");
+        CHECK(jp_launchd_self_guard_on_drift(10, 2200) == 0 && g_sg_set_prio_calls == 3 && g_set_fail_total == 0,
+              "12.6(f) drift attempt #4 after latch returns 0 with zero extra kernel calls");
+    }
+
+    /* Cleanup hooks & state */
+    jp_test_hook_self_dirty_apply  = NULL;
+    jp_test_hook_self_read_band    = NULL;
+    jp_test_hook_self_set_priority = NULL;
+    jp_test_hook_self_get_memlimit = NULL;
+    jp_test_hook_self_set_memlimit = NULL;
+    g_launchd_mode = 0;
+    unsetenv("JP_SELF_GUARD");
+    printf("  [12.6] launchd=1 self-guard white-box behavior tests (a)-(f) OK\n");
+}
+
 int main(void) {
     test_f1_config_stat_gate();
     test_f2_missing_config_preserve_and_logs();
@@ -3400,6 +3729,7 @@ int main(void) {
     test_task_20261225_app_static_anchors();
     test_task_20261229_stability_pack();
     test_task_20270101_jb_launchd_and_slc();
+    test_task_20270102_02_launchd_self_guard();
 
     unlink(CONFIG_PATH);
     unlink(FLAG_PATH);

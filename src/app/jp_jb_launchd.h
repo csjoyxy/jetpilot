@@ -446,6 +446,42 @@ out:
     return rc;
 }
 
+static inline int jp_jb_plist_has_v2_guard_keys(const char *xml, size_t xml_len) {
+    if (!xml || xml_len == 0 || xml_len > JP_JB_PLIST_MAX_BYTES) return 0;
+    if (memchr(xml, '\0', xml_len) != NULL) return 0;
+
+    char *buf = (char *)malloc(xml_len + 1);
+    if (!buf) return 0;
+    memcpy(buf, xml, xml_len);
+    buf[xml_len] = '\0';
+
+    int ok = 0;
+    const char *pl_beg = strstr(buf, "<plist version=\"1.0\">");
+    const char *pl_end = pl_beg ? strstr(pl_beg, "</plist>") : NULL;
+    if (!pl_beg || !pl_end || pl_end <= pl_beg) goto out;
+
+    const char *pt_k = strstr(pl_beg, "<key>ProcessType</key>");
+    if (!pt_k || pt_k >= pl_end) goto out;
+    const char *pt_v = jp_jb_skip_ws(pt_k + strlen("<key>ProcessType</key>"));
+    if (strncmp(pt_v, "<string>Standard</string>", 25) != 0) goto out;
+
+    const char *epe_k = strstr(pl_beg, "<key>EnablePressuredExit</key>");
+    if (!epe_k || epe_k >= pl_end) goto out;
+    const char *epe_v = jp_jb_skip_ws(epe_k + strlen("<key>EnablePressuredExit</key>"));
+    if (strncmp(epe_v, "<false/>", 8) != 0) goto out;
+
+    const char *et_k = strstr(pl_beg, "<key>EnableTransactions</key>");
+    if (!et_k || et_k >= pl_end) goto out;
+    const char *et_v = jp_jb_skip_ws(et_k + strlen("<key>EnableTransactions</key>"));
+    if (strncmp(et_v, "<false/>", 8) != 0) goto out;
+
+    ok = 1;
+
+out:
+    free(buf);
+    return ok;
+}
+
 static inline int jp_jb_build_plist_xml(const char *daemon_bin_path,
                                         char *out_buf, size_t out_sz,
                                         const char *allowed_prefix) {
@@ -480,6 +516,12 @@ static inline int jp_jb_build_plist_xml(const char *daemon_bin_path,
         "\t<string>root</string>\n"
         "\t<key>GroupName</key>\n"
         "\t<string>wheel</string>\n"
+        "\t<key>ProcessType</key>\n"
+        "\t<string>Standard</string>\n"
+        "\t<key>EnablePressuredExit</key>\n"
+        "\t<false/>\n"
+        "\t<key>EnableTransactions</key>\n"
+        "\t<false/>\n"
         "</dict>\n"
         "</plist>\n",
         JP_JB_PLIST_LABEL,
@@ -491,7 +533,8 @@ static inline int jp_jb_build_plist_xml(const char *daemon_bin_path,
         out_buf[0] = '\0';
         return -1;
     }
-    if (jp_jb_validate_plist_xml(out_buf, (size_t)n, NULL, 0) != 0) {
+    if (jp_jb_validate_plist_xml(out_buf, (size_t)n, NULL, 0) != 0 ||
+        jp_jb_plist_has_v2_guard_keys(out_buf, (size_t)n) != 1) {
         out_buf[0] = '\0';
         return -1;
     }
@@ -614,6 +657,7 @@ static inline jp_jb_plist_state_t jp_jb_inspect_plist(const char *plist_path,
         free(buf);
         return JP_JB_PLIST_CORRUPT;
     }
+    int has_v2 = jp_jb_plist_has_v2_guard_keys(buf, total);
     free(buf);
 
     if (actual_prog_out && actual_prog_sz > 0) {
@@ -621,6 +665,10 @@ static inline jp_jb_plist_state_t jp_jb_inspect_plist(const char *plist_path,
         if (plen >= actual_prog_sz) plen = actual_prog_sz - 1;
         memcpy(actual_prog_out, prog0, plen);
         actual_prog_out[plen] = '\0';
+    }
+
+    if (!has_v2) {
+        return JP_JB_PLIST_STALE_PATH;
     }
 
     if (expected_daemon_bin != NULL) {
