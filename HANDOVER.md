@@ -11,8 +11,8 @@
 - **App 模块布局（`src/app/`）**：`main.m`、`JPModels.{h,m}`、`JPDaemonManager.{h,m}`、`JPSLCManager.{h,m}`、`JPSharedViews.{h,m}`、`JPMainTabVC.{h,m}`、`JPRestartPulseTabVC.{h,m}`、`JPBgKillTabVC.{h,m}`。
 - **当前状态**：
   - 线上最新正式 Tag：**`v0.9.7`**（`bb39443`，`main` / `origin/main`；Build `49`，2026-12-23 正式发布）。
-  - 当前处于 **`v0.11.1`（Build `57`）正式版**（fp_end 日志已真机验证；B1 autolaunch 搁置观察一周，2027-01-02 定）。
-- **最后活动时间**：2027-01-02（`v0.11.1` Build `57` 正式发版；fp_end 两轮真机带值、CI ldid 步 1 秒）。
+  - 当前处于 **`v0.11.2`（Build `58`）正式版**（守护自身防杀三层真机实证：plist 三键退出 idle-exit 名单、band 40→90、memlimit 18→32；B1 autolaunch 搁置观察一周，2027-01-02 定）。
+- **最后活动时间**：2027-01-02（`v0.11.2` Build `58` 正式发版；SELF_JETSAM prio=40->90 dirty=0x0 rc=22/0/0 为设计内正常）。
 
 ---
 
