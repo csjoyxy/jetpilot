@@ -600,7 +600,7 @@ static void test_item1_post_restore_yield(void) {
         if (cst) {
             pulse_set_tracked_pid(cst, 6101);
             cst->in_bg = 1;
-            cst->bg_start_mono = ts_now.tv_sec - 2;
+            cst->bg_start_mono = (ts_now.tv_sec > 2) ? (ts_now.tv_sec - 2) : 1;
             cst->ctrl_day_count = 0;
         }
         g_pulse_ctrl_global_today_count = 0;

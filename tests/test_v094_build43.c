@@ -780,11 +780,12 @@ static void test_o1_gate_and_n_pidpath(void) {
     seed_bid_cache(wx_dir, wx_bid);
     seed_bid_cache(ot_dir, ot_bid);
 
+    time_t bg_ts = (now_mono > 10) ? (now_mono - 10) : ((now_mono > 1) ? (now_mono - 1) : 1);
     g_npulse_rules = 1;
     rst_str_copy(g_pulse_rules[0].bid, sizeof(g_pulse_rules[0].bid), wx_bid);
     g_pulse_rules[0].enabled = 1;
     g_pulse_rules[0].target_mb = 400;
-    g_pulse_rules[0].delay_s = 5;
+    g_pulse_rules[0].delay_s = (now_mono > 10) ? 5 : 0;
     g_pulse_rules[0].n_min = 15;
     g_pulse_rules[0].daymax = 6;
 
@@ -793,9 +794,9 @@ static void test_o1_gate_and_n_pidpath(void) {
     rst_str_copy(st->bid, sizeof(st->bid), wx_bid);
     st->tracked_pid = 4001;
     st->in_bg = 1;
-    st->bg_start_mono = now_mono - 10;
-    st->last_fg_seen_mono = now_mono - 10;
-    st->first_bg_seen_mono = now_mono - 10;
+    st->bg_start_mono = bg_ts;
+    st->last_fg_seen_mono = bg_ts;
+    st->first_bg_seen_mono = bg_ts;
     pulse_get_local_date_str(st->day_date, sizeof(st->day_date));
 
     /* Happy path: 1 probed PID -> O(1) succeeds with 0 get_list() calls & n_pidpath==1 */

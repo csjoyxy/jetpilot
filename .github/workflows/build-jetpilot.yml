@@ -142,8 +142,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache ldid binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/ldid
+          key: ldid-macos-x86_64-v2.1.5-procursus8-d15baf446b79
+
       - name: Install ldid
-        run: brew install ldid
+        timeout-minutes: 3
+        env:
+          LDID_URL: https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64
+          LDID_SHA256: d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6
+        run: |
+          set -euo pipefail
+          LDID_DIR="$HOME/.local/bin"
+          LDID_BIN="$LDID_DIR/ldid"
+          mkdir -p "$LDID_DIR"
+          if [ ! -f "$LDID_BIN" ] || ! printf '%s  %s\n' "$LDID_SHA256" "$LDID_BIN" | shasum -a 256 -c - >/dev/null 2>&1; then
+            rm -f "$LDID_BIN" "$LDID_BIN.tmp"
+            curl --fail --location --show-error --silent \
+              --connect-timeout 15 --max-time 60 \
+              --retry 3 --retry-delay 2 --retry-all-errors \
+              -o "$LDID_BIN.tmp" "$LDID_URL"
+            printf '%s  %s\n' "$LDID_SHA256" "$LDID_BIN.tmp" | shasum -a 256 -c -
+            mv "$LDID_BIN.tmp" "$LDID_BIN"
+          else
+            echo "Using SHA-256 verified cached ldid binary"
+          fi
+          chmod 755 "$LDID_BIN"
+          xattr -d com.apple.quarantine "$LDID_BIN" 2>/dev/null || true
+          echo "$LDID_DIR" >> "$GITHUB_PATH"
+          file "$LDID_BIN" | grep -q "Mach-O 64-bit executable x86_64"
+          ldid_out="$("$LDID_BIN" 2>&1 || true)"
+          printf '%s\n' "$ldid_out" | head -n 5
+          printf '%s\n' "$ldid_out" | grep -q "Link Identity Editor"
 
       - name: Check release gate
         run: bash scripts/check-release.sh

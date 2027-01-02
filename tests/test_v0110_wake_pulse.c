@@ -73,6 +73,23 @@ static int test_logs_count_substr(const char *sub) {
     return n;
 }
 
+static int test_logs_count_token_in_line(const char *line_sub, const char *tok) {
+    int n = 0;
+    size_t tlen = strlen(tok);
+    if (tlen == 0) return 0;
+    pthread_mutex_lock(&s_log_mutex);
+    for (int i = 0; i < g_test_log_count; i++) {
+        if (!strstr(g_test_logs[i], line_sub)) continue;
+        const char *p = g_test_logs[i];
+        while ((p = strstr(p, tok)) != NULL) {
+            n++;
+            p += tlen;
+        }
+    }
+    pthread_mutex_unlock(&s_log_mutex);
+    return n;
+}
+
 /* ---- Thread-safe Darwin/XNU/RBS mock layer ---- */
 static pthread_mutex_t s_mock_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -132,6 +149,7 @@ static int g_mock_rbs_invalidate_seq = 0;
 static int g_mock_cpu_read_last_seq = 0;
 static int g_mock_cpu_read_total = 0;
 static int g_mock_cpu_read_calls_after_inv = 0;
+static pid_t g_mock_kill_after_cpu_start_pid = 0;
 
 static mock_proc_t *mock_find_proc_locked(pid_t pid) {
     for (int i = 0; i < g_mock_nprocs; i++) {
@@ -171,6 +189,7 @@ static void mock_clear_all(void) {
     g_mock_cpu_read_last_seq = 0;
     g_mock_cpu_read_total = 0;
     g_mock_cpu_read_calls_after_inv = 0;
+    g_mock_kill_after_cpu_start_pid = 0;
     pthread_mutex_unlock(&s_mock_mutex);
 }
 
@@ -330,6 +349,12 @@ int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize
         memset(ti, 0, sizeof(*ti));
         ti->pti_total_user = mp->cpu_ns;
         ti->pti_total_system = 1000000ULL;
+        if (g_mock_cpu_read_total == 1 &&
+            g_mock_kill_after_cpu_start_pid > 0 &&
+            (pid_t)pid == g_mock_kill_after_cpu_start_pid) {
+            mp->bsdinfo_ok = 0;
+            mp->pidpath_ok = 0;
+        }
         pthread_mutex_unlock(&s_mock_mutex);
         return (int)sizeof(*ti);
     }
@@ -722,6 +747,25 @@ static void test_2_pulse_cfg_parsing(void) {
     printf("[2] pulse.txt 6/7-token wake & delay_s parsing + deadline OK\n");
 }
 
+/* Pure small-CLOCK_MONOTONIC window helpers (v0.11.1) */
+static void jp_test_pick_reval_window(time_t real_mono, int *out_delay_s, time_t *out_bg_start) {
+    if (real_mono > 200) {
+        *out_delay_s = 120;
+        *out_bg_start = real_mono - 125;
+    } else if (real_mono > 15) {
+        *out_delay_s = 10;
+        *out_bg_start = real_mono - 12;
+    } else {
+        *out_delay_s = 0;
+        *out_bg_start = (real_mono > 1) ? (real_mono - 1) : 1;
+    }
+}
+
+static time_t jp_test_safe_bg_start(time_t real_mono, time_t pref_elapsed) {
+    if (real_mono > pref_elapsed) return real_mono - pref_elapsed;
+    return (real_mono > 1) ? (real_mono - 1) : 1;
+}
+
 /* [3] pulse_next_wait_ms, pulse_check_candidate & pulse_revalidate_conditions */
 static void test_3_candidate_revalidate_wait(void) {
     reset_env();
@@ -771,16 +815,20 @@ static void test_3_candidate_revalidate_wait(void) {
      * would make bg_start_mono <= 0 and hit the not-tracked sentinel; shrink
      * the delay/elapsed pair so bg_start stays positive on any uptime. */
     time_t real_mono = mono_now();
-    time_t reval_elapsed = 125;
-    if (real_mono <= 200) {
-        write_file_str(PULSE_CONFIG_PATH,
-            "bid:com.tencent.xin on target=400 n=0 daymax=10 delay_s=10 wake=1\n");
-        CHECK(pulse_load_config() == 0, "load wake=1 delay_s=10 rule (small mono)");
-        reval_elapsed = 12;
+    int reval_delay_s = 120;
+    time_t reval_bg_start = 0;
+    jp_test_pick_reval_window(real_mono, &reval_delay_s, &reval_bg_start);
+    if (reval_delay_s != 120) {
+        char cfg_line[128];
+        snprintf(cfg_line, sizeof(cfg_line),
+                 "bid:com.tencent.xin on target=400 n=0 daymax=10 delay_s=%d wake=1\n",
+                 reval_delay_s);
+        write_file_str(PULSE_CONFIG_PATH, cfg_line);
+        CHECK(pulse_load_config() == 0, "load wake=1 small-mono delay rule");
     }
-    st->bg_start_mono = real_mono - reval_elapsed;
-    st->last_fg_seen_mono = real_mono - reval_elapsed;
-    st->first_bg_seen_mono = real_mono - reval_elapsed;
+    st->bg_start_mono = reval_bg_start;
+    st->last_fg_seen_mono = reval_bg_start;
+    st->first_bg_seen_mono = reval_bg_start;
     CHECK(pulse_revalidate_conditions(534, "com.tencent.xin", &fp) == 1,
           "wake=1 revalidate allows 0x7 under pressure=1");
 
@@ -848,6 +896,85 @@ static void test_3_candidate_revalidate_wait(void) {
     st->first_bg_seen_mono = mono - 151;
     int w_past = pulse_next_wait_ms(mono, 60, &open, &reason);
     CHECK(open == 0 && w_past == 60000, "past wake deadline (150s) closes gate");
+
+    /* [3b] Exhaustive small-CLOCK_MONOTONIC helper invariants & live fallback branch checks */
+    {
+        const time_t samples[] = { 1, 2, 5, 10, 12, 15, 16, 61, 62, 63, 124, 125, 200, 201, 50000 };
+        size_t ns = sizeof(samples) / sizeof(samples[0]);
+        for (size_t i = 0; i < ns; i++) {
+            time_t m = samples[i];
+            int ds = -1;
+            time_t bg = 0;
+            jp_test_pick_reval_window(m, &ds, &bg);
+            CHECK(bg >= 1 && (m - bg) >= ds && (m - bg) < (ds + 30),
+                  "3b jp_test_pick_reval_window invariant holds for all small/large uptime");
+            time_t sbg = jp_test_safe_bg_start(m, 62);
+            CHECK(sbg >= 1 && (m - sbg) >= 0 && (m - sbg) < 90,
+                  "3b jp_test_safe_bg_start invariant holds for all small/large uptime");
+        }
+
+        /* Live branch verification: delay_s=0 fallback config end-to-end */
+        write_file_str(PULSE_CONFIG_PATH,
+            "bid:com.tencent.xin on target=400 n=0 daymax=10 delay_s=0 wake=1\n");
+        CHECK(pulse_load_config() == 0, "3b load delay_s=0 wake=1 fallback rule");
+        time_t rm0 = mono_now();
+        time_t bg0 = (rm0 > 1) ? (rm0 - 1) : 1;
+        st->suspended_this_bg = 0;
+        st->bg_start_mono = bg0;
+        st->last_fg_seen_mono = bg0;
+        st->first_bg_seen_mono = bg0;
+        g_mock_pressure_level = 1;
+        g_mock_pressure_rc = 0;
+        mock_set_proc(534, 75, 0x7U, wx_bin, 487, 1000, 1, 9001);
+        CHECK(pulse_revalidate_conditions(534, "com.tencent.xin", &fp) == 1,
+              "3b delay_s=0 live revalidate allows 0x7");
+        mock_set_proc(534, 75, 0x3U, wx_bin, 487, 1000, 1, 9001);
+        CHECK(pulse_revalidate_conditions(534, "com.tencent.xin", &fp) == 0 &&
+              st->suspended_this_bg == 1,
+              "3b delay_s=0 live revalidate rejects 0x3 and latches suspended_this_bg");
+        st->suspended_this_bg = 0;
+        CHECK(pulse_check_candidate(&g_pulse_rules[0], st, 534, 75, wx_bin, rm0, &fp, &skip_ctrl) == 0 &&
+              st->suspended_this_bg == 1,
+              "3b delay_s=0 live candidate rejects 0x3 and latches suspended_this_bg");
+
+        /* Live branch verification: delay_s=10 small-offset fallback config */
+        write_file_str(PULSE_CONFIG_PATH,
+            "bid:com.tencent.xin on target=400 n=0 daymax=10 delay_s=10 wake=1\n");
+        CHECK(pulse_load_config() == 0, "3b load delay_s=10 wake=1 fallback rule");
+        time_t rm10 = mono_now();
+        if (rm10 > 15) {
+            time_t bg10 = rm10 - 12;
+            st->suspended_this_bg = 0;
+            st->bg_start_mono = bg10;
+            st->last_fg_seen_mono = bg10;
+            st->first_bg_seen_mono = bg10;
+            mock_set_proc(534, 75, 0x7U, wx_bin, 487, 1000, 1, 9001);
+            CHECK(pulse_revalidate_conditions(534, "com.tencent.xin", &fp) == 1,
+                  "3b delay_s=10 live revalidate allows 0x7");
+            mock_set_proc(534, 75, 0x3U, wx_bin, 487, 1000, 1, 9001);
+            CHECK(pulse_revalidate_conditions(534, "com.tencent.xin", &fp) == 0 &&
+                  st->suspended_this_bg == 1,
+                  "3b delay_s=10 live revalidate rejects 0x3 and latches suspended_this_bg");
+        }
+        /* Parameterized candidate check for delay_s=10 with small mono=16 (bg=4) */
+        st->suspended_this_bg = 0;
+        st->bg_start_mono = 4;
+        st->last_fg_seen_mono = 4;
+        st->first_bg_seen_mono = 4;
+        mock_set_proc(534, 75, 0x7U, wx_bin, 487, 1000, 1, 9001);
+        CHECK(pulse_check_candidate(&g_pulse_rules[0], st, 534, 75, wx_bin, 16, &fp, &skip_ctrl) == 1,
+              "3b delay_s=10 candidate allows 0x7 at small mono=16");
+        mock_set_proc(534, 75, 0x3U, wx_bin, 487, 1000, 1, 9001);
+        CHECK(pulse_check_candidate(&g_pulse_rules[0], st, 534, 75, wx_bin, 16, &fp, &skip_ctrl) == 0 &&
+              st->suspended_this_bg == 1,
+              "3b delay_s=10 candidate rejects 0x3 at small mono=16");
+
+        /* Restore delay_s=120 rule cleanly */
+        write_file_str(PULSE_CONFIG_PATH,
+            "bid:com.tencent.xin on target=400 n=0 daymax=10 delay_s=120 wake=1\n");
+        CHECK(pulse_load_config() == 0, "3b restore delay_s=120 rule");
+        st->suspended_this_bg = 0;
+    }
 
     printf("[3] pulse_next_wait_ms & candidate/revalidate gates OK\n");
 }
@@ -1262,6 +1389,13 @@ static void cb_trigger_gone(mock_proc_t *mp, int call_idx) {
         mp->pidpath_ok = 0;
     }
 }
+static void cb_trigger_overridden_suspended(mock_proc_t *mp, int call_idx) {
+    if (call_idx == 3) {
+        mp->fp_bytes = 435ULL * 1024ULL * 1024ULL;
+        g_mock_memlimit_props.memlimit_inactive = 1500;
+        mp->state = JP_MEMSTAT_SUSPENDED;
+    }
+}
 
 /* TSan stress thread */
 typedef struct {
@@ -1307,7 +1441,7 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 534);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
     }
     g_mock_fp_step_cb = cb_drop_to_398;
     run_worker_once("com.tencent.xin", 534, 487);
@@ -1318,8 +1452,8 @@ static void test_5_worker_wake_pulse(void) {
     CHECK(g_mock_memlimit_props.memlimit_inactive == 2048, "5a-1 restored original memlimit");
     CHECK(mock_count_freeze_calls(534, 1) == 1, "5a-1 restored freezable=1");
     CHECK(test_logs_count_substr("end=TARGET_REACHED") == 1 &&
-          test_logs_count_substr("wake=1 wake_ms=") == 1,
-          "5a-1 summary logs TARGET_REACHED and wake=1 wake_ms=");
+          test_logs_count_substr("fp_end=398 wake=1 wake_ms=") == 1,
+          "5a-1 summary logs TARGET_REACHED and fp_end=398 wake=1 wake_ms=");
 
     /* 5a-2: Normal wake -> WAKE_STABLE (fp=487 -> 420 flat 2s, target=350) */
     reset_env();
@@ -1334,7 +1468,7 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 535);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
     }
     g_mock_fp_step_cb = cb_drop_to_420_flat;
     run_worker_once("com.tencent.xin", 535, 487);
@@ -1343,8 +1477,8 @@ static void test_5_worker_wake_pulse(void) {
     CHECK(g_mock_memlimit_props.memlimit_inactive == 2048, "5a-2 restored original memlimit");
     CHECK(mock_count_freeze_calls(535, 1) == 1, "5a-2 restored freezable=1");
     CHECK(test_logs_count_substr("end=WAKE_STABLE") == 1 &&
-          test_logs_count_substr("wake=1 wake_ms=") == 1,
-          "5a-2 summary logs WAKE_STABLE and wake=1 wake_ms=");
+          test_logs_count_substr("fp_end=420 wake=1 wake_ms=") == 1,
+          "5a-2 summary logs WAKE_STABLE and fp_end=420 wake=1 wake_ms=");
 
     /* 5a-3 (P2-3): 1 MB / 500 ms gradual drop (487 -> 486..481 over 6 ticks, then flat 2.0s at 481) */
     reset_env();
@@ -1360,15 +1494,15 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 542);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
     }
     g_mock_fp_step_cb = cb_gradual_drop;
     run_worker_once("com.tencent.xin", 542, 487);
     CHECK(g_mock_gradual_ticks_seen == 10,
           "5a-3 gradual 1MB/500ms drop does not early-exit at 2.5-3.0s; exits after 2.0s flat at tick 10");
     CHECK(test_logs_count_substr("end=WAKE_STABLE") == 1 &&
-          test_logs_count_substr("wake=1 wake_ms=") == 1,
-          "5a-3 exits with WAKE_STABLE after true 2.0s flat at 481MB");
+          test_logs_count_substr("fp_end=481 wake=1 wake_ms=") == 1,
+          "5a-3 exits with WAKE_STABLE and fp_end=481 after true 2.0s flat at 481MB");
     CHECK(g_mock_rbs_acquire_calls == 1 && g_mock_rbs_invalidate_calls == 1,
           "5a-3 acquire=1 invalidate=1");
 
@@ -1385,7 +1519,7 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 536);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
     }
     g_mock_fp_step_cb = cb_switch_to_fg;
     run_worker_once("com.tencent.xin", 536, 487);
@@ -1393,7 +1527,9 @@ static void test_5_worker_wake_pulse(void) {
           "5b acquire=1 invalidate=1 on ABORT_FG");
     CHECK(g_mock_memlimit_props.memlimit_inactive == 2048, "5b memlimit restored on ABORT_FG");
     CHECK(mock_count_freeze_calls(536, 1) == 1, "5b freezable=1 restored on ABORT_FG");
-    CHECK(test_logs_count_substr("end=ABORT_FG") == 1, "5b logged end=ABORT_FG");
+    CHECK(test_logs_count_substr("end=ABORT_FG") == 1 &&
+          test_logs_count_substr("fp_end=487 wake=1 wake_ms=") == 1,
+          "5b logged end=ABORT_FG and fp_end=487 wake=1 wake_ms=");
     {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         CHECK(st->total_pulses == 0 && st->no_drop_pulses == 0 &&
@@ -1415,7 +1551,7 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 537);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
     }
     g_mock_rbs_acquire_fail = 1;
     run_worker_once("com.tencent.xin", 537, 487);
@@ -1443,7 +1579,7 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 538);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
     }
     g_mock_rbs_unsuspend_on_acquire = 0; /* stays 0x7 */
     run_worker_once("com.tencent.xin", 538, 487);
@@ -1466,9 +1602,12 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 539);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
         run_worker_once("com.tencent.xin", 539, 487);
     }
+    CHECK(test_logs_count_substr("end=WINDOW_END") == 2 &&
+          test_logs_count_substr("fp_end=487 wake=1 wake_ms=") == 2,
+          "5e stubborn WINDOW_END logs fp_end=487 wake=1 wake_ms= on both rounds");
     {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         CHECK(st->total_pulses == 2 && st->no_drop_pulses == 2 && st->unresponsive == 1 &&
@@ -1488,15 +1627,16 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 540);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
     }
     g_mock_fp_step_cb = cb_active_fast_target;
     run_worker_once("com.tencent.xin", 540, 487);
     CHECK(g_mock_rbs_acquire_calls == 0 && g_mock_rbs_invalidate_calls == 0,
           "5f S=0 active process skips RBS acquire/invalidate");
     CHECK(test_logs_count_substr("window=60s") == 1 &&
+          test_logs_count_substr("ovr_rf=0 fp_end=350") == 1 &&
           test_logs_count_substr("wake=1 wake_ms=") == 0,
-          "5f S=0 active process uses standard 60s format without wake=1 suffix");
+          "5f S=0 active process uses standard 60s format with ovr_rf=0 fp_end=350 and no wake=1 suffix");
 
     /* 5g: TSan concurrency stress (main thread churns bgkill_nofreeze + pulse_load_config while worker wakes/releases) */
     reset_env();
@@ -1517,7 +1657,7 @@ static void test_5_worker_wake_pulse(void) {
         if (st) {
             pulse_set_tracked_pid(st, 541);
             st->in_bg = 1;
-            st->bg_start_mono = mono_now() - 62;
+            st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
         }
         pthread_mutex_unlock(&s_pulse_mutex);
         g_mock_fp_step_cb = cb_drop_to_398;
@@ -1540,11 +1680,13 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 543);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
     }
     g_mock_fp_step_cb = cb_trigger_pid_reused;
     run_worker_once("com.tencent.xin", 543, 487);
-    CHECK(test_logs_count_substr("end=PID_REUSED") == 1, "5h-1 logged end=PID_REUSED");
+    CHECK(test_logs_count_substr("end=PID_REUSED") == 1 &&
+          test_logs_count_substr("fp_end=487 wake=1 wake_ms=") == 1,
+          "5h-1 logged end=PID_REUSED and fp_end=487 wake=1 wake_ms=");
     CHECK(g_mock_rbs_invalidate_calls == 1, "5h-1 invalidate called exactly once on PID_REUSED");
     CHECK(g_mock_rbs_invalidate_seq > 0 && g_mock_cpu_read_last_seq > g_mock_rbs_invalidate_seq &&
           g_mock_cpu_read_calls_after_inv == 1,
@@ -1561,17 +1703,90 @@ static void test_5_worker_wake_pulse(void) {
         pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
         pulse_set_tracked_pid(st, 544);
         st->in_bg = 1;
-        st->bg_start_mono = mono_now() - 62;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
     }
     g_mock_fp_step_cb = cb_trigger_gone;
     run_worker_once("com.tencent.xin", 544, 487);
-    CHECK(test_logs_count_substr("end=GONE") == 1, "5h-2 logged end=GONE");
+    CHECK(test_logs_count_substr("end=GONE") == 1 &&
+          test_logs_count_substr("fp_end=487 wake=1 wake_ms=") == 1,
+          "5h-2 logged end=GONE and fp_end=487 wake=1 wake_ms=");
     CHECK(g_mock_rbs_invalidate_calls == 1, "5h-2 invalidate called exactly once on GONE");
     CHECK(g_mock_rbs_invalidate_seq > 0 && g_mock_cpu_read_last_seq > g_mock_rbs_invalidate_seq &&
           g_mock_cpu_read_calls_after_inv == 1,
           "5h-2 GONE invalidates RBS assertion before closing cpu_end read");
 
-    printf("[5] pulse_worker_thread wake-pulse 5a-5h OK\n");
+    /* 5i-1 (v0.11.1): OVERRIDDEN takes fp_ovr as fp_end */
+    reset_env();
+    seed_bid_cache(wx_dir, "com.tencent.xin");
+    write_file_str(PULSE_CONFIG_PATH,
+        "bid:com.tencent.xin on target=350 n=0 daymax=10 delay_s=60 wake=1\n");
+    pulse_load_config();
+    mock_set_proc(545, 75, 0x7U, wx_bin, 487, 1000, 1, 54501);
+    pulse_get_local_date_str(today, sizeof(today));
+    {
+        pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
+        pulse_set_tracked_pid(st, 545);
+        st->in_bg = 1;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
+    }
+    g_mock_fp_step_cb = cb_trigger_overridden_suspended;
+    run_worker_once("com.tencent.xin", 545, 487);
+    CHECK(test_logs_count_substr("end=OVERRIDDEN") == 1 &&
+          test_logs_count_substr("fp_ovr=435") == 1 &&
+          test_logs_count_substr("fp_end=435 wake=1 wake_ms=") == 1,
+          "5i-1 OVERRIDDEN logs fp_ovr=435 and fp_end=435 wake=1 wake_ms=");
+
+    /* 5i-2 (v0.11.1): DIAG_BASIC emits DIAG event=PULSE v=2 with fp_end and single day=/hh= */
+    reset_env();
+    atomic_store_explicit(&g_diag_level, DIAG_BASIC, memory_order_release);
+    diag_reset_day();
+    seed_bid_cache(wx_dir, "com.tencent.xin");
+    write_file_str(PULSE_CONFIG_PATH,
+        "bid:com.tencent.xin on target=350 n=0 daymax=10 delay_s=60 wake=1\n");
+    pulse_load_config();
+    mock_set_proc(546, 75, 0x7U, wx_bin, 487, 1000, 1, 54601);
+    pulse_get_local_date_str(today, sizeof(today));
+    {
+        pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
+        pulse_set_tracked_pid(st, 546);
+        st->in_bg = 1;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
+    }
+    g_mock_fp_step_cb = cb_drop_to_420_flat;
+    run_worker_once("com.tencent.xin", 546, 487);
+    CHECK(test_logs_count_substr("DIAG event=PULSE v=2") == 1 &&
+          test_logs_count_substr("end=WAKE_STABLE") == 1 &&
+          test_logs_count_substr("fp_end=420 wake=1 wake_ms=") == 1 &&
+          test_logs_count_token_in_line("DIAG event=PULSE v=2", "day=") == 1 &&
+          test_logs_count_token_in_line("DIAG event=PULSE v=2", "hh=") == 1,
+          "5i-2 DIAG_BASIC logs DIAG event=PULSE v=2 with fp_end=420 and single day=/hh=");
+    atomic_store_explicit(&g_diag_level, DIAG_OFF, memory_order_release);
+    diag_reset_day();
+
+    /* 5i-3 (v0.11.1): GONE before tick-1 footprint sample logs fp_end=NA */
+    reset_env();
+    seed_bid_cache(wx_dir, "com.tencent.xin");
+    write_file_str(PULSE_CONFIG_PATH,
+        "bid:com.tencent.xin on target=350 n=0 daymax=10 delay_s=60 wake=1\n");
+    pulse_load_config();
+    mock_set_proc(547, 75, 0x7U, wx_bin, 487, 1000, 1, 54701);
+    pulse_get_local_date_str(today, sizeof(today));
+    {
+        pulse_app_state_t *st = pulse_get_app_state("com.tencent.xin", today);
+        pulse_set_tracked_pid(st, 547);
+        st->in_bg = 1;
+        st->bg_start_mono = jp_test_safe_bg_start(mono_now(), 62);
+    }
+    pthread_mutex_lock(&s_mock_mutex);
+    g_mock_kill_after_cpu_start_pid = 547;
+    pthread_mutex_unlock(&s_mock_mutex);
+    run_worker_once("com.tencent.xin", 547, 487);
+    CHECK(test_logs_count_substr("end=GONE") == 1 &&
+          test_logs_count_substr("fp_end=NA wake=1 wake_ms=") == 1 &&
+          g_mock_rbs_invalidate_calls == 1,
+          "5i-3 pre-tick-1 GONE logs fp_end=NA wake=1 wake_ms= and invalidates RBS once");
+
+    printf("[5] pulse_worker_thread wake-pulse 5a-5i OK\n");
 }
 
 /* [6] Source, plist, check-release.sh & App ObjC mechanical static assertions */
@@ -1583,8 +1798,9 @@ static void test_6_static_anchors(void) {
     char *mm     = read_repo_file("src/app/JPModels.m");
     char *rph    = read_repo_file("src/app/JPRestartPulseTabVC.h");
     char *rpm    = read_repo_file("src/app/JPRestartPulseTabVC.m");
+    char *wf     = read_repo_file(".github/workflows/build-jetpilot.yml");
 
-    CHECK(rbs_h && plist && chksh && mh && mm && rph && rpm, "read all authorized source files");
+    CHECK(rbs_h && plist && chksh && mh && mm && rph && rpm && wf, "read all authorized source files");
     if (rbs_h) {
         CHECK(strstr(rbs_h, "com.apple.frontboard") != NULL, "jp_rbs_wake.h has com.apple.frontboard");
         CHECK(strstr(rbs_h, "Bootstrap-Background") != NULL, "jp_rbs_wake.h has Bootstrap-Background");
@@ -1635,8 +1851,23 @@ static void test_6_static_anchors(void) {
               "JPRestartPulseTabVC.m implements wake UI, reversible delay save & async custom delay sheet");
     }
 
-    free(rbs_h); free(plist); free(chksh); free(mh); free(mm); free(rph); free(rpm);
-    printf("[6] Source, plist, release-script & App UI static assertions OK\n");
+    if (wf) {
+        CHECK(strstr(wf, "runs-on: macos-26-intel") != NULL,
+              "workflow keeps runs-on: macos-26-intel");
+        CHECK(strstr(wf, "brew install ldid") == NULL,
+              "workflow removes brew install ldid");
+        CHECK(strstr(wf, "ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64") != NULL,
+              "workflow pins official ProcursusTeam ldid v2.1.5-procursus8 x86_64 release");
+        CHECK(strstr(wf, "d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6") != NULL,
+              "workflow pins exact ldid SHA-256 digest");
+        CHECK(strstr(wf, "shasum -a 256 -c -") != NULL &&
+              strstr(wf, "timeout-minutes: 3") != NULL &&
+              strstr(wf, "actions/cache@v4") != NULL,
+              "workflow enforces shasum verification, timeout-minutes: 3 and actions/cache@v4");
+    }
+
+    free(rbs_h); free(plist); free(chksh); free(mh); free(mm); free(rph); free(rpm); free(wf);
+    printf("[6] Source, plist, release-script, workflow & App UI static assertions OK\n");
 }
 
 int main(void) {

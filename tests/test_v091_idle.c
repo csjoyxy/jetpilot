@@ -2235,8 +2235,10 @@ static void test_task_20261229_stability_pack(void) {
         }
 
         /* Expiry self-heal + PID reuse reset */
-        ax->thrash_slow_until = mono_now() - 1;
-        CHECK(jp_nonmain_is_throttled(ax, mono_now()) == 0 &&
+        time_t t_exp = mono_now();
+        if (t_exp < 2) t_exp = 2;
+        ax->thrash_slow_until = t_exp - 1;
+        CHECK(jp_nonmain_is_throttled(ax, t_exp) == 0 &&
               ax->thrash_slow_until == 0 && ax->thrash_logged == 0,
               "11.2 expired throttle self-heals and clears thrash_logged");
 
@@ -2391,7 +2393,7 @@ static void test_task_20261229_stability_pack(void) {
     g_pulse_app_states[4].day_count = 5;
     g_pulse_app_states[4].circuit_level = CIRCUIT_COOLDOWN;
     g_pulse_app_states[4].tripped_until = now_w - 60;
-    g_pulse_app_states[4].tripped_until_mono = now_m - 60;
+    g_pulse_app_states[4].tripped_until_mono = (now_m > 60) ? (now_m - 60) : ((now_m > 1) ? (now_m - 1) : 1);
     pthread_mutex_unlock(&s_pulse_mutex);
 
     FILE *tf1 = tmpfile();

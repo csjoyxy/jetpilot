@@ -250,7 +250,7 @@ extern int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags,
 #define BANDS_TAKEN_PATH CONFIG_DIR "/bands.req.taken"
 #define BANDS_PATH       CONFIG_DIR "/bands.txt"
 #define BANDS_TMP_PATH   CONFIG_DIR "/bands.txt.tmp"
-#define JP_VERSION   "0.11.0"
+#define JP_VERSION   "0.11.1"
 #ifndef JP_COMMIT
 #define JP_COMMIT    "dev"
 #endif
@@ -7854,7 +7854,15 @@ static void *pulse_worker_thread(void *arg) {
 
     if (jp_locked_now()) was_locked = 1;
 
-    /* DIAG2: off 保留 v=1 行逐字不变；basic 及以上改写 v=2；wake=1 仅在末尾追加 wake=1 wake_ms=%lld */
+    /* v0.11.0: 统一终局 footprint（与下方 pulse_no_drop_judge 同源；无任何窗内/窗后采样时诚实记 NA） */
+    int has_fp_end = (last_sec > 0 || has_fp15 || has_fp30 || has_fp60);
+    uint64_t fp_final = (ovr_t > 0 && strcmp(end_reason, "OVERRIDDEN") == 0) ? fp_ovr
+                        : (has_fp60 ? fp60 : (has_fp30 ? fp30 : (has_fp15 ? fp15 : last_fp)));
+    char fp_end_str[32];
+    if (has_fp_end) snprintf(fp_end_str, sizeof(fp_end_str), "%llu", (unsigned long long)fp_final);
+    else snprintf(fp_end_str, sizeof(fp_end_str), "NA");
+
+    /* DIAG2 + v0.11.0: off 保留 v=1 原字段，basic 及以上改写 v=2；fp_end=%s 固定输出在 ovr_rf / diag_budget 后、wake_tail 前；wake=1 仅在末尾追加 wake=1 wake_ms=%lld */
     char wake_tail[48] = {0};
     if (wake_used) {
         snprintf(wake_tail, sizeof(wake_tail), " wake=1 wake_ms=%lld", (long long)wake_ms);
@@ -7867,16 +7875,17 @@ static void *pulse_worker_thread(void *arg) {
         diag_sec_str(s_arm, sizeof(s_arm), (time_t)diag_arm_t_s);
         diag_sec_str(s_band, sizeof(s_band), (diag_band_in >= 0) ? (time_t)diag_band_in : (time_t)-1);
         DIAGLOG(DIAG_BASIC,
-                "DIAG event=PULSE v=2 bid=%s round=%d band_in=%s bg_lag=%s bg_lag_max=%s first_observe=%s gate_t=%s arm_t=%s L=%llu t_reach=%s cpu_ms=%s end=%s restore=%s diag_dropped=%d diag_latch=%d diag_budget=%d%s",
+                "DIAG event=PULSE v=2 bid=%s round=%d band_in=%s bg_lag=%s bg_lag_max=%s first_observe=%s gate_t=%s arm_t=%s L=%llu t_reach=%s cpu_ms=%s end=%s restore=%s diag_dropped=%d diag_latch=%d diag_budget=%d fp_end=%s%s",
                 bid, diag_round, s_band, bg_lag_str, bg_lag_max_str, s_first, s_gate, s_arm,
                 (unsigned long long)L, t_reach_str, cpu_ms_str, end_reason,
-                restore_verdict_str, diag_dropped_now(), diag_latch_now(), diag_budget_now(), wake_tail);
+                restore_verdict_str, diag_dropped_now(), diag_latch_now(), diag_budget_now(),
+                fp_end_str, wake_tail);
     } else {
-        JPLOG(JP_INFO, "PULSE app=%s pid=%d fp0=%llu L=%llu t_reach=%s fp15=%s fp30=%s fp60=%s cpu_ms=%s end=%s restore=%s bg_lag=%s locked=%d ovr_t=%s fp_ovr=%s reassert=%s ovr_rf=%d%s",
+        JPLOG(JP_INFO, "PULSE app=%s pid=%d fp0=%llu L=%llu t_reach=%s fp15=%s fp30=%s fp60=%s cpu_ms=%s end=%s restore=%s bg_lag=%s locked=%d ovr_t=%s fp_ovr=%s reassert=%s ovr_rf=%d fp_end=%s%s",
               bid, (int)pid, (unsigned long long)fp0, (unsigned long long)L,
               t_reach_str, fp15_str, fp30_str, fp60_str, cpu_ms_str, end_reason, restore_verdict_str,
               bg_lag_str, was_locked,
-              ovr_t_str, fp_ovr_str, reassert_str, ovr_read_fail, wake_tail);
+              ovr_t_str, fp_ovr_str, reassert_str, ovr_read_fail, fp_end_str, wake_tail);
     }
 
     /* DIAG2: full 级 PLS_OVERRIDE / PLS_STAGE / PLS_SAMPLE 在 worker 收尾一次性
@@ -7950,9 +7959,7 @@ static void *pulse_worker_thread(void *arg) {
         /* PID_REUSED、GONE 均不计入「没降」统计 (S7) */
         /* SUSPENDED 也不计入 total 和 no_drop，也不触发 unresponsive (C2-T) */
         /* CPU_FAIL (读 CPU 失败) 也不计入 total 和 no_drop，不触发 unresponsive (M1) */
-        /* 卡 P-4 + Build 34: 有 ovr_t 且以 OVERRIDDEN 结束取最新 fp_ovr; 提前结束回落 last_fp（绝不回落 fp0） */
-        uint64_t fp_final = (ovr_t > 0 && strcmp(end_reason, "OVERRIDDEN") == 0) ? fp_ovr
-                            : (has_fp60 ? fp60 : (has_fp30 ? fp30 : (has_fp15 ? fp15 : last_fp)));
+        /* 卡 P-4 + Build 34 + v0.11.0: 复用上方已算好的唯一 fp_final（OVERRIDDEN 取 fp_ovr，否则 fp60>fp30>fp15>last_fp） */
         /* 卡 P-4 + Build 34: 用户切回前台 (fg_ovr) 不计入判定；<5s 短窗系统打断 (short_sys_ovr) 不计入 no_drop 惩罚，
          * 但若短窗内确实产生有效降幅 (>5MB) 仍清零 no_drop_pulses 连击计数 */
         if (strcmp(end_reason, "GONE") != 0 && !gone_post_restore &&
